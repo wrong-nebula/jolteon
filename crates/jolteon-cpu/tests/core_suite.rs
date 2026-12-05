@@ -420,3 +420,32 @@ fn test_radiance_hdr_roundtrip_and_ibl_render() {
     let out = render_scene(&scene, &cfg);
     assert!(out.audit.strict_pass, "HDRI render failed strict: {:?}", out.audit.failures);
 }
+
+#[test]
+fn fast_raster_tests_cutout_alpha_from_either_side() {
+    use jolteon_ir::{Texture2D, Vec2, LOBE_ALPHA_MASK, LOBE_DOUBLE_SIDED};
+
+    let mut scene = Scene::default();
+    scene.textures.push(Texture2D::from_rgba8(
+        "cutout", 2, 1, vec![255, 255, 255, 0, 255, 255, 255, 255], true,
+    ));
+    let mut material = Material::preset("clay");
+    material.pbr.flags |= LOBE_ALPHA_MASK | LOBE_DOUBLE_SIDED;
+    material.textures.base_color = Some(0);
+    let material = scene.add_material(material);
+    let mesh = scene.add_mesh(jolteon_cpu::fixtures::make_plane("card", 2.));
+    let mut card = SceneObject::new(1, "card", mesh);
+    card.material_override = Some(material);
+    scene.add_object(card);
+    let cfg = RenderConfig {
+        width: 48, height: 48, transparent_bg: true, engine: RenderEngineKind::Fast, ..Default::default()
+    };
+    for elevation in [-60., 60.] {
+        scene.camera.frame_aabb(scene.hero_bounds(false, 0), 0.8, 0., elevation, 1.);
+        for (u, visible) in [(0.25, false), (0.75, true)] {
+            std::sync::Arc::make_mut(&mut scene.meshes[mesh]).uvs.fill(Vec2::new(u, 0.5));
+            let output = render_scene(&scene, &cfg);
+            assert_eq!(output.buffers.alpha[24 * 48 + 24] > 0.5, visible);
+        }
+    }
+}

@@ -7,7 +7,7 @@
 //! - Half-Res SSILVB (`u32` 32-sector visibility bitmask AO + 1-bounce colored GI + bent normal)
 //! - Selective Half-Res Screen-Space Reflections (`roughness < 0.35`, IBL fallback)
 
-use crate::bsdf::{eval_bsdf, fresnel_dielectric, fresnel_f82_tint, ggx_ess, SurfacePoint};
+use crate::bsdf::{eval_bsdf, fresnel_dielectric, fresnel_f82_tint, ggx_ess, passes_alpha_mask, SurfacePoint};
 use crate::env::BakedEnv;
 use crate::postfx::RenderBuffers;
 use crate::sampler::{interleaved_gradient_noise, parallel_for_chunks, vogel_disk_sample};
@@ -25,6 +25,8 @@ struct ProjectedTri {
     sy: [f32; 3],
     /// Reverse-Z depth `z_near / z` in `(0, 1]` (`1.0` = near, `0.0` = inf).
     rev_z: [f32; 3],
+    // Original face coordinates at the clipped triangle vertices.
+    bary: [Vec2; 3],
     min_x: i32,
     max_x: i32,
     min_y: i32,
@@ -111,7 +113,7 @@ impl ShadowMap {
                     if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
                         let z = w0 * rz[0] + w1 * rz[1] + w2 * rz[2];
                         let idx = py as usize * size + px as usize;
-                        if z > depth[idx] {
+                        if z > depth[idx] && passes_alpha_mask(scene, tri, w1, w2) {
                             depth[idx] = z;
                         }
                     }
@@ -212,6 +214,8 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
         let poly_in = [to_view(p0), to_view(p1), to_view(p2)];
         // Sutherland-Hodgman near-plane clip (`vz >= z_near`) -> 0, 3, or 4 vertices
         let mut poly = [Vec3::ZERO; 4];
+        let basis = [Vec2::ZERO, Vec2::new(1., 0.), Vec2::new(0., 1.)];
+        let mut bary = [Vec2::ZERO; 4];
         let mut n_poly = 0usize;
         for i in 0..3 {
             let a = poly_in[i];
@@ -219,11 +223,13 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
             let a_in = a.z >= zn;
             let b_in = b.z >= zn;
             if a_in {
+                bary[n_poly] = basis[i];
                 poly[n_poly] = a;
                 n_poly += 1;
             }
             if a_in != b_in {
                 let t = (zn - a.z) / (b.z - a.z);
+                bary[n_poly] = basis[i] + (basis[(i + 1) % 3] - basis[i]) * t;
                 poly[n_poly] = a + (b - a) * t;
                 n_poly += 1;
             }
@@ -267,6 +273,7 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                 sx: [pv0.0, pv1.0, pv2.0],
                 sy: [pv0.1, pv1.1, pv2.1],
                 rev_z: [pv0.2, pv1.2, pv2.2],
+                bary: [bary[0], bary[k], bary[k + 1]],
                 min_x, max_x, min_y, max_y,
                 tri_idx: ti,
             });
@@ -311,6 +318,8 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
             let area = edge_fn(pt.sx[0], pt.sy[0], pt.sx[1], pt.sy[1], pt.sx[2], pt.sy[2]);
             let inv_area = 1.0 / area;
             let tri_tag = (pt.tri_idx as u64) + 1;
+            let tri = &bvh.tris[pt.tri_idx as usize];
+            let masked = scene.materials[tri.mat_idx as usize].pbr.flags & jolteon_ir::LOBE_ALPHA_MASK != 0;
 
             for py in by0..=by1 {
                 let fy = py as f32 + 0.5;
@@ -325,6 +334,16 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                         let packed = ((rz.to_bits() as u64) << 32) | tri_tag;
                         let li = row_off + (px - x0) as usize;
                         if packed > local_vz[li] {
+                            if masked {
+                                let weights = match scene.camera.projection {
+                                    CameraProjection::Perspective => [
+                                        w0 * pt.rev_z[0] / rz, w1 * pt.rev_z[1] / rz, w2 * pt.rev_z[2] / rz,
+                                    ],
+                                    CameraProjection::Orthographic { .. } => [w0, w1, w2],
+                                };
+                                let bary = pt.bary[0] * weights[0] + pt.bary[1] * weights[1] + pt.bary[2] * weights[2];
+                                if !passes_alpha_mask(scene, tri, bary.x, bary.y) { continue; }
+                            }
                             local_vz[li] = packed;
                         }
                     }
