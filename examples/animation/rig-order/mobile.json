@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "name": "Mobile",
+  "materials": [{"name":"card","color":[0.25,0.65,0.8,1],"two_sided":true}],
+  "meshes": [{
+    "name": "Mobile",
+    "positions": [[-1,0,0],[-0.5,0,0],[-0.75,0.6,0],[0.5,0,0],[1,0,0],[0.75,0.6,0]],
+    "faces": {
+      "blue_card": {"vertices":[0,1,2],"material":0,"uv":[]},
+      "second_card": {"vertices":[3,4,5],"material":0,"uv":[]}
+    },
+    "weights": [{"1":1},{"1":1},{"1":1},{"2":1},{"2":1},{"2":1}]
+  }],
+  "bones": [
+    {"name":"bar","translation":[0,0,0]},
+    {"name":"left","parent":0,"translation":[-0.75,0,0]},
+    {"name":"right","parent":0,"translation":[0.75,0,0]}
+  ],
+  "clips": {"lift":[{"bone":1,"curves":{"translation":{"keys":[
+    {"time":0,"value":[-0.75,0,0]},{"time":0.5,"value":[-0.75,0.3,0]},{"time":1,"value":[-0.75,0,0]}
+  ]}}}]},
+  "looping":["lift"]
+}

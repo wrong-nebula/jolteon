@@ -81,6 +81,17 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        #[cfg(all(feature = "animation", not(target_arch = "wasm32")))]
+        "animation" => {
+            if matches!(args.get(1).map(String::as_str), None | Some("-h" | "--help")) {
+                println!("{}", jolteon_animation::USAGE);
+                return ExitCode::SUCCESS;
+            }
+            match jolteon_animation::run(&args[1..]) {
+                Ok(report) => { println!("{report}"); ExitCode::SUCCESS }
+                Err(error) => { eprintln!("{error}"); ExitCode::from(2) }
+            }
+        }
         "spec" => {
             if args.iter().any(|a| a == "--gbnf") {
                 println!("{}", gbnf_grammar());
@@ -100,6 +111,8 @@ fn main() -> ExitCode {
 }
 
 fn print_usage() {
+    #[cfg(all(feature = "animation", not(target_arch = "wasm32")))]
+    println!("Animation commands: jolteon animation --help");
     println!(
         r#"jolteon v0.1.0 — Headless pure-Rust/WASM EEVEE-Lite + Cycles-Lite renderer
 Usage:

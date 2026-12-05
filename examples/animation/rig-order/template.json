@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "name": "MobileTemplate",
+  "materials": [{"name":"card"}],
+  "meshes": [{"name":"Card","positions":[[0,0,0],[1,0,0],[0,1,0]],
+    "faces":{"card":{"vertices":[0,1,2],"material":0,"uv":[]}}}],
+  "bones": [
+    {"name":"bar","translation":[0,0,0]},
+    {"name":"right","parent":0,"translation":[0.75,0,0]},
+    {"name":"left","parent":0,"translation":[-0.75,0,0]}
+  ]
+}
