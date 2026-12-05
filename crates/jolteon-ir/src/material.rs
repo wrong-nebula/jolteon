@@ -189,6 +189,8 @@ impl UvTransform {
 /// Texture bindings for a material (1:1 parity with Forma & Hullyeah `.glb` PBR outputs).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MaterialTextures {
+    /// glTF coordinate sets for color, metallic/roughness, occlusion, emissive and normal.
+    pub channels: [usize; 5],
     pub base_color: Option<u32>,
     /// glTF metallicRoughnessTexture (G = roughness, B = metallic; R may carry AO in Hullyeah ORM).
     pub metallic_roughness: Option<u32>,

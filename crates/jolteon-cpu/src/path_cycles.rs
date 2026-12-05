@@ -712,7 +712,8 @@ fn trace_path(
         let geom_n = tri.geom_normal();
         let front = ray.dir.dot(geom_n) <= 0.0;
         let mat = &scene.materials[tri.mat_idx as usize];
-        let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, geom_n, interp_n, tan, uv, front);
+        let coords = crate::bsdf::texture_coords(tri, scene, hit.u, hit.v, uv);
+        let mut sp = SurfacePoint::resolve_mode(mat, &scene.textures, pos, geom_n, interp_n, tan, coords, front, false);
 
         // Optional Filter Glossy on secondary bounces
         if cfg.filter_glossy && bounce > 0 && min_rough_clamp > sp.roughness {

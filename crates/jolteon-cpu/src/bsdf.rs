@@ -23,7 +23,7 @@ pub fn passes_alpha_mask(scene: &Scene, tri: &WorldTri, u: f32, v: f32) -> bool 
     if (mat.pbr.flags & LOBE_ALPHA_MASK) == 0 {
         return true;
     }
-    let uv = tri.interp_uv(scene, u, v);
+    let uv = tri.interp_uv_channel(scene, u, v, mat.textures.channels[0]);
     let uv_x = mat.textures.uv_transform.apply([uv.x, uv.y]);
     let mut alpha = mat.pbr.opacity;
     if let Some(ti) = mat.textures.base_color {
@@ -99,6 +99,12 @@ pub struct SurfacePoint {
     pub flags: u32,
 }
 
+pub(crate) fn texture_coords(tri: &WorldTri, scene: &Scene, u: f32, v: f32, uv0: Vec2) -> [Vec2; 5] {
+    scene.materials[tri.mat_idx as usize].textures.channels.map(|ch| {
+        if ch == 0 { uv0 } else { tri.interp_uv_channel(scene, u, v, ch) }
+    })
+}
+
 impl SurfacePoint {
     /// Resolve material textures (including Hullyeah's `normalTexture`, `occlusionTexture`, ORM, `baseColorTexture`).
     pub fn resolve(
@@ -111,7 +117,7 @@ impl SurfacePoint {
         uv: Vec2,
         front_face: bool,
     ) -> Self {
-        Self::resolve_mode(mat, textures, pos, geom_n, interp_n, tangent, uv, front_face, false)
+        Self::resolve_mode(mat, textures, pos, geom_n, interp_n, tangent, [uv; 5], front_face, false)
     }
 
     /// Lean Real-Time resolve: bilinear base color, single-texel nearest auxiliary maps, no unused ONB/aniso sqrt.
@@ -126,30 +132,33 @@ impl SurfacePoint {
         uv: Vec2,
         front_face: bool,
     ) -> Self {
-        Self::resolve_mode(mat, textures, pos, geom_n, interp_n, tangent, uv, front_face, true)
+        Self::resolve_mode(mat, textures, pos, geom_n, interp_n, tangent, [uv; 5], front_face, true)
     }
 
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    fn resolve_mode(
+    pub(crate) fn resolve_mode(
         mat: &Material,
         textures: &[Texture2D],
         pos: Vec3,
         geom_n: Vec3,
         interp_n: Vec3,
         tangent: [f32; 4],
-        uv: Vec2,
+        coords: [Vec2; 5],
         front_face: bool,
         fast_rt: bool,
     ) -> Self {
         let p: &OpenPbrParams = &mat.pbr;
-        let uv_arr = mat.textures.uv_transform.apply([uv.x, uv.y]);
-        let uv_x = Vec2::new(uv_arr[0], uv_arr[1]);
+        let coords = coords.map(|uv| {
+            let [u, v] = mat.textures.uv_transform.apply([uv.x, uv.y]);
+            Vec2::new(u, v)
+        });
 
         let mut base_color = Vec3::from_array(p.base_color) * p.base_weight;
         let mut opacity = p.opacity;
         if let Some(ti) = mat.textures.base_color {
             if let Some(tex) = textures.get(ti as usize) {
+                let uv_x = coords[0];
                 let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
                 base_color *= s.xyz();
                 opacity *= s.w;
@@ -161,6 +170,7 @@ impl SurfacePoint {
         let mut baked_ao = 1.0f32;
         if let Some(ti) = mat.textures.metallic_roughness {
             if let Some(tex) = textures.get(ti as usize) {
+                let uv_x = coords[1];
                 let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
                 roughness *= s.y;
                 metalness *= s.z;
@@ -168,6 +178,7 @@ impl SurfacePoint {
         }
         if let Some(ti) = mat.textures.occlusion {
             if let Some(tex) = textures.get(ti as usize) {
+                let uv_x = coords[2];
                 let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
                 let strength = mat.textures.occlusion_strength.clamp(0.0, 1.0);
                 baked_ao = 1.0 + strength * (s.x - 1.0);
@@ -181,6 +192,7 @@ impl SurfacePoint {
         };
         if let Some(ti) = mat.textures.emissive {
             if let Some(tex) = textures.get(ti as usize) {
+                let uv_x = coords[3];
                 let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
                 emission = if emission.max_elem() > 0.0 {
                     emission * s.xyz()
@@ -194,6 +206,7 @@ impl SurfacePoint {
         let mut n = interp_n.normalize();
         if let Some(ti) = mat.textures.normal {
             if let Some(tex) = textures.get(ti as usize) {
+                let uv_x = coords[4];
                 let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
                 let nx = (s.x * 2.0 - 1.0) * mat.textures.normal_scale;
                 let ny = (s.y * 2.0 - 1.0) * mat.textures.normal_scale;
@@ -240,7 +253,7 @@ impl SurfacePoint {
             geom_n: gn,
             shading_n: sn,
             onb,
-            uv: uv_x,
+            uv: coords[0],
             base_color: base_color.clamp(0.0, 1.0),
             metalness: metalness.clamp(0.0, 1.0),
             diffuse_roughness: p.base_diffuse_roughness.clamp(0.0, 1.0),

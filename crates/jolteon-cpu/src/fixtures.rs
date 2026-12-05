@@ -29,7 +29,7 @@ pub fn make_box(name: &str, sx: f32, sy: f32, sz: f32) -> Mesh {
         indices.push([base, base + 2, base + 3]);
     }
     let tri_materials = vec![0; indices.len()];
-    let mut m = Mesh { name: name.into(), positions, normals, uvs, tangents: Vec::new(), indices, tri_materials, bounds: Default::default() };
+    let mut m = Mesh { name: name.into(), positions, normals, uvs, tangents: Vec::new(), indices, tri_materials, ..Mesh::default() };
     m.ensure_tangents();
     m.recompute_bounds();
     m
@@ -68,7 +68,7 @@ pub fn make_sphere(name: &str, radius: f32, segs: u32, rings: u32) -> Mesh {
         }
     }
     let tri_materials = vec![0; indices.len()];
-    let mut m = Mesh { name: name.into(), positions, normals, uvs, tangents: Vec::new(), indices, tri_materials, bounds: Default::default() };
+    let mut m = Mesh { name: name.into(), positions, normals, uvs, tangents: Vec::new(), indices, tri_materials, ..Mesh::default() };
     m.ensure_tangents();
     m.recompute_bounds();
     m
@@ -124,7 +124,7 @@ pub fn make_cylinder(name: &str, radius: f32, height: f32, segs: u32) -> Mesh {
         }
     }
     let tri_materials = vec![0; indices.len()];
-    let mut m = Mesh { name: name.into(), positions, normals, uvs, tangents: Vec::new(), indices, tri_materials, bounds: Default::default() };
+    let mut m = Mesh { name: name.into(), positions, normals, uvs, tangents: Vec::new(), indices, tri_materials, ..Mesh::default() };
     m.ensure_tangents();
     m.recompute_bounds();
     m
@@ -162,7 +162,7 @@ pub fn make_torus(name: &str, major_r: f32, minor_r: f32, segs_u: u32, segs_v: u
         }
     }
     let tri_materials = vec![0; indices.len()];
-    let mut m = Mesh { name: name.into(), positions, normals, uvs, tangents: Vec::new(), indices, tri_materials, bounds: Default::default() };
+    let mut m = Mesh { name: name.into(), positions, normals, uvs, tangents: Vec::new(), indices, tri_materials, ..Mesh::default() };
     m.ensure_tangents();
     m.recompute_bounds();
     m
@@ -180,7 +180,7 @@ pub fn make_plane(name: &str, size: f32) -> Mesh {
     let normals = vec![Vec3::Z; 4];
     let uvs = vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(0.0, 1.0)];
     let indices = vec![[0, 1, 2], [0, 2, 3]];
-    let mut m = Mesh { name: name.into(), positions, normals, uvs, tangents: Vec::new(), indices, tri_materials: vec![0, 0], bounds: Default::default() };
+    let mut m = Mesh { name: name.into(), positions, normals, uvs, tangents: Vec::new(), indices, tri_materials: vec![0, 0], ..Mesh::default() };
     m.ensure_tangents();
     m.recompute_bounds();
     m
@@ -229,7 +229,7 @@ pub fn make_studio_cyclorama(name: &str, size: f32) -> Mesh {
         indices.push([b, b + 3, b + 2]);
     }
     let tri_materials = vec![0; indices.len()];
-    let mut m = Mesh { name: name.into(), positions, normals, uvs, tangents: Vec::new(), indices, tri_materials, bounds: Default::default() };
+    let mut m = Mesh { name: name.into(), positions, normals, uvs, tangents: Vec::new(), indices, tri_materials, ..Mesh::default() };
     m.ensure_tangents();
     m.recompute_bounds();
     m

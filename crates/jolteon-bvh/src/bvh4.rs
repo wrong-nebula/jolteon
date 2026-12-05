@@ -79,13 +79,24 @@ impl WorldTri {
 
     #[inline(always)]
     pub fn interp_uv(&self, scene: &Scene, u: f32, v: f32) -> Vec2 {
+        self.interp_uv_channel(scene, u, v, 0)
+    }
+
+    pub fn interp_uv_channel(&self, scene: &Scene, u: f32, v: f32, channel: usize) -> Vec2 {
         let obj = &scene.objects[self.obj_idx as usize];
         let mesh = &scene.meshes[obj.mesh_idx];
+        let coords = match channel {
+            0 => &mesh.uvs,
+            _ => match mesh.extra_uvs.get(&channel) {
+                Some(coords) => coords,
+                None => return Vec2::ZERO,
+            },
+        };
         let [i0, i1, i2] = mesh.indices[self.local_tri_idx as usize];
         let wb = (1.0 - u - v).max(0.0);
-        let uv0 = mesh.uvs.get(i0 as usize).copied().unwrap_or(Vec2::ZERO);
-        let uv1 = mesh.uvs.get(i1 as usize).copied().unwrap_or(Vec2::ZERO);
-        let uv2 = mesh.uvs.get(i2 as usize).copied().unwrap_or(Vec2::ZERO);
+        let uv0 = coords.get(i0 as usize).copied().unwrap_or(Vec2::ZERO);
+        let uv1 = coords.get(i1 as usize).copied().unwrap_or(Vec2::ZERO);
+        let uv2 = coords.get(i2 as usize).copied().unwrap_or(Vec2::ZERO);
         Vec2::new(
             uv0.x * wb + uv1.x * u + uv2.x * v,
             uv0.y * wb + uv1.y * u + uv2.y * v,

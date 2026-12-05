@@ -7,6 +7,8 @@ pub struct Mesh {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
     pub uvs: Vec<Vec2>,
+    /// Additional glTF TEXCOORD sets keyed by channel number.
+    pub extra_uvs: std::collections::BTreeMap<usize, Vec<Vec2>>,
     /// Optional tangent `[tx, ty, tz, handedness]` (matches glTF `TANGENT` / Hullyeah normal baking).
     pub tangents: Vec<[f32; 4]>,
     pub indices: Vec<[u32; 3]>,
@@ -61,6 +63,10 @@ impl Mesh {
     }
 
     pub fn ensure_tangents(&mut self) {
+        self.ensure_material_tangents(&[]);
+    }
+
+    fn ensure_material_tangents(&mut self, materials: &[Material]) {
         if self.tangents.len() == self.positions.len() && !self.tangents.is_empty() {
             return;
         }
@@ -69,14 +75,20 @@ impl Mesh {
         let n_verts = self.positions.len();
         let mut tan1 = vec![Vec3::ZERO; n_verts];
         let mut tan2 = vec![Vec3::ZERO; n_verts];
-        for &[i0, i1, i2] in &self.indices {
+        for (face, &[i0, i1, i2]) in self.indices.iter().enumerate() {
+            let coords = self.tri_materials.get(face)
+                .and_then(|&id| materials.get(id as usize))
+                .filter(|m| m.textures.normal.is_some())
+                .and_then(|m| self.extra_uvs.get(&m.textures.channels[4]))
+                .filter(|set| set.len() == n_verts)
+                .unwrap_or(&self.uvs);
             let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
             let e1 = self.positions[i1] - self.positions[i0];
             let e2 = self.positions[i2] - self.positions[i0];
-            let du1 = self.uvs[i1].x - self.uvs[i0].x;
-            let dv1 = self.uvs[i1].y - self.uvs[i0].y;
-            let du2 = self.uvs[i2].x - self.uvs[i0].x;
-            let dv2 = self.uvs[i2].y - self.uvs[i0].y;
+            let du1 = coords[i1].x - coords[i0].x;
+            let dv1 = coords[i1].y - coords[i0].y;
+            let du2 = coords[i2].x - coords[i0].x;
+            let dv2 = coords[i2].y - coords[i0].y;
             let det = du1 * dv2 - du2 * dv1;
             if det.abs() > 1e-10 {
                 let r = 1.0 / det;
@@ -586,7 +598,7 @@ impl Scene {
     pub fn add_mesh(&mut self, mut mesh: Mesh) -> usize {
         mesh.ensure_normals();
         mesh.ensure_uvs();
-        mesh.ensure_tangents();
+        mesh.ensure_material_tangents(&self.materials);
         mesh.recompute_bounds();
         let idx = self.meshes.len();
         self.meshes.push(std::sync::Arc::new(mesh));

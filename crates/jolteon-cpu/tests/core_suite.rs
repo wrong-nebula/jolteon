@@ -420,3 +420,77 @@ fn test_radiance_hdr_roundtrip_and_ibl_render() {
     let out = render_scene(&scene, &cfg);
     assert!(out.audit.strict_pass, "HDRI render failed strict: {:?}", out.audit.failures);
 }
+
+#[test]
+fn fast_raster_tests_cutout_alpha_from_either_side() {
+    use jolteon_ir::{Texture2D, Vec2, LOBE_ALPHA_MASK, LOBE_DOUBLE_SIDED};
+
+    let mut scene = Scene::default();
+    scene.textures.push(Texture2D::from_rgba8(
+        "cutout", 2, 1, vec![255, 255, 255, 0, 255, 255, 255, 255], true,
+    ));
+    let mut material = Material::preset("clay");
+    material.pbr.flags |= LOBE_ALPHA_MASK | LOBE_DOUBLE_SIDED;
+    material.textures.base_color = Some(0);
+    let material = scene.add_material(material);
+    let mesh = scene.add_mesh(jolteon_cpu::fixtures::make_plane("card", 2.));
+    let mut card = SceneObject::new(1, "card", mesh);
+    card.material_override = Some(material);
+    scene.add_object(card);
+    let cfg = RenderConfig {
+        width: 48, height: 48, transparent_bg: true, engine: RenderEngineKind::Fast, ..Default::default()
+    };
+    for channel in [0, 1] {
+        scene.materials[material as usize].textures.channels[0] = channel;
+        for elevation in [-60., 60.] {
+            scene.camera.frame_aabb(scene.hero_bounds(false, 0), 0.8, 0., elevation, 1.);
+            for (u, visible) in [(0.25, false), (0.75, true)] {
+                let card = std::sync::Arc::make_mut(&mut scene.meshes[mesh]);
+                let primary_u = if channel == 0 { u } else { 1. - u };
+                card.uvs.fill(Vec2::new(primary_u, 0.5));
+                card.extra_uvs.insert(1, vec![Vec2::new(u, 0.5); card.positions.len()]);
+                let output = render_scene(&scene, &cfg);
+                assert_eq!(output.buffers.alpha[24 * 48 + 24] > 0.5, visible);
+            }
+        }
+    }
+}
+
+#[test]
+fn render_sign_with_material_uv_set() {
+    use jolteon_ir::Vec2;
+    let mut scene = Scene::default();
+    jolteon_cpu::loaders::load_glb(&mut scene, include_bytes!("../../../examples/two-uv-sign.glb"), "sign").unwrap();
+    let mesh = &scene.meshes[0];
+    assert_eq!(mesh.extra_uvs[&1][1], Vec2::new(1., 1.));
+    let material = mesh.tri_materials[0] as usize;
+    assert_eq!(scene.materials[material].textures.channels[0], 1);
+    scene.camera.frame_aabb(scene.hero_bounds(false, 0), 0.85, 0., 0., 1.);
+    for engine in [RenderEngineKind::Fast, RenderEngineKind::Realtime, RenderEngineKind::Path] {
+        let cfg = RenderConfig { width: 48, height: 48, spp: 2, engine, ..Default::default() };
+        for channel in [0, 1] {
+            scene.materials[material].textures.channels[0] = channel;
+            let output = render_scene(&scene, &cfg);
+            let c = output.buffers.albedo[24 * 48 + 24];
+            assert_eq!(c.x > c.z, channel == 1, "{engine:?} set {channel} center {c:?}");
+        }
+    }
+}
+
+#[test]
+fn generated_tangents_follow_the_normal_map_uv_set() {
+    use jolteon_ir::Vec2;
+    let mut scene = Scene::default();
+    let mut material = Material::preset("clay");
+    material.textures.normal = Some(0);
+    material.textures.channels[4] = 1;
+    let mat_id = scene.add_material(material);
+    let mut mesh = jolteon_cpu::fixtures::make_plane("quad", 2.);
+    mesh.tangents.clear();
+    mesh.tri_materials.fill(mat_id);
+    mesh.extra_uvs.insert(1, mesh.uvs.iter().map(|uv| Vec2::new(uv.y, uv.x)).collect());
+    let id = scene.add_mesh(mesh);
+    for t in &scene.meshes[id].tangents {
+        assert!(t[1] > 0.99, "the second set maps increasing U to world Y, got {t:?}");
+    }
+}

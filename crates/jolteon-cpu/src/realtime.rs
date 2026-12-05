@@ -209,7 +209,8 @@ pub fn render_realtime_frame_into(
                 };
                 let geom_n = tri.geom_normal();
                 let front = ray.dir.dot(geom_n) <= 0.0;
-                let mut sp = SurfacePoint::resolve_realtime(mat, &scene.textures, pos, geom_n, interp_n, tan, uv, front);
+                let coords = crate::bsdf::texture_coords(tri, scene, hit.u, hit.v, uv);
+                let mut sp = SurfacePoint::resolve_mode(mat, &scene.textures, pos, geom_n, interp_n, tan, coords, front, true);
                 let wo = (-ray.dir).normalize();
                 let nov_raw = sp.shading_n.dot(wo);
                 if nov_raw < 0.05 {
@@ -947,7 +948,8 @@ pub fn shade_bvh_hit_fast(
     let geom_n = tri.geom_normal();
     let front = ray.dir.dot(geom_n) <= 0.0;
     let mat = &scene.materials[tri.mat_idx as usize];
-    let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, geom_n, interp_n, tan, uv, front);
+    let coords = crate::bsdf::texture_coords(tri, scene, hit.u, hit.v, uv);
+    let mut sp = SurfacePoint::resolve_mode(mat, &scene.textures, pos, geom_n, interp_n, tan, coords, front, false);
     let wo = (-ray.dir).normalize();
     sp.clamp_view_normal(wo);
 

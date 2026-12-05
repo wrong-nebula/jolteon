@@ -550,6 +550,11 @@ fn load_gltf_core<'a>(
     // Deduplicate textures by `(src_image_idx, is_srgb)` and share `Arc<Vec<u8>>` with 0 copies!
     let mut src_to_scene_lin: Vec<Option<u32>> = vec![None; images.len()];
     let mut src_to_scene_srgb: Vec<Option<u32>> = vec![None; images.len()];
+    let texture_channel = |info: &JVal| {
+        info.get("extensions").and_then(|v| v.get("KHR_texture_transform"))
+            .and_then(|v| v.get("texCoord")).or_else(|| info.get("texCoord"))
+            .and_then(JVal::as_usize).unwrap_or(0)
+    };
     let mut register_tex = |scene: &mut Scene, tex_idx: usize, is_srgb: bool| -> Option<u32> {
         let src_i = textures_j.get(tex_idx)?.get("source")?.as_usize()?;
         let cache = if is_srgb { &mut src_to_scene_srgb } else { &mut src_to_scene_lin };
@@ -604,6 +609,7 @@ fn load_gltf_core<'a>(
             }
             if let Some(bct) = pmr.get("baseColorTexture") {
                 if let Some(ti) = bct.get("index").and_then(|v| v.as_usize()) {
+                    mtex.channels[0] = texture_channel(bct);
                     mtex.base_color = register_tex(scene, ti, true);
                 }
                 if let Some(tt) = bct.get("extensions").and_then(|e| e.get("KHR_texture_transform")) {
@@ -613,6 +619,7 @@ fn load_gltf_core<'a>(
             }
             if let Some(mrt) = pmr.get("metallicRoughnessTexture") {
                 if let Some(ti) = mrt.get("index").and_then(|v| v.as_usize()) {
+                    mtex.channels[1] = texture_channel(mrt);
                     mtex.metallic_roughness = register_tex(scene, ti, false);
                 }
                 if !has_uv_xform {
@@ -625,6 +632,7 @@ fn load_gltf_core<'a>(
         }
         if let Some(nt) = mj.get("normalTexture") {
             if let Some(ti) = nt.get("index").and_then(|v| v.as_usize()) {
+                mtex.channels[4] = texture_channel(nt);
                 mtex.normal = register_tex(scene, ti, false);
             }
             if let Some(sc) = nt.get("scale").and_then(|v| v.as_f32()) {
@@ -638,6 +646,7 @@ fn load_gltf_core<'a>(
         }
         if let Some(ot) = mj.get("occlusionTexture") {
             if let Some(ti) = ot.get("index").and_then(|v| v.as_usize()) {
+                mtex.channels[2] = texture_channel(ot);
                 mtex.occlusion = register_tex(scene, ti, false);
             }
             if let Some(st) = ot.get("strength").and_then(|v| v.as_f32()) {
@@ -650,6 +659,7 @@ fn load_gltf_core<'a>(
         }
         if let Some(et) = mj.get("emissiveTexture") {
             if let Some(ti) = et.get("index").and_then(|v| v.as_usize()) {
+                mtex.channels[3] = texture_channel(et);
                 mtex.emissive = register_tex(scene, ti, true);
             }
         }
@@ -711,6 +721,32 @@ fn load_gltf_core<'a>(
     }
 
     // Helper to read typed accessor slices on demand from `bin_src` (zero full-file buffer for disk `.glb`!)
+    // UVs may be floats or normalized unsigned integers, including interleaved accessors.
+    let read_texcoords = |index: usize, count: usize| -> Option<Vec<Vec2>> {
+        let acc = accessors.get(index)?;
+        if count == 0 || acc.get("count")?.as_usize()? != count
+            || acc.get("type")?.as_str()? != "VEC2" || acc.get("sparse").is_some() {
+            return None;
+        }
+        let normalized = acc.get("normalized").and_then(JVal::as_bool).unwrap_or(false);
+        let width = match (acc.get("componentType")?.as_usize()?, normalized) {
+            (5121, true) => 1, (5123, true) => 2, (5126, false) => 4, _ => return None,
+        };
+        let view = buffer_views.get(acc.get("bufferView")?.as_usize()?)?;
+        let stride = view.get("byteStride").and_then(JVal::as_usize).unwrap_or(2 * width);
+        if stride < 2 * width { return None; }
+        let offset = acc.get("byteOffset").and_then(JVal::as_usize).unwrap_or(0);
+        let len = (count - 1).checked_mul(stride)?.checked_add(2 * width)?;
+        if offset.checked_add(len)? > view.get("byteLength")?.as_usize()? { return None; }
+        let start = view.get("byteOffset").and_then(JVal::as_usize).unwrap_or(0).checked_add(offset)?;
+        let raw = bin_src.read_range(view.get("buffer").and_then(JVal::as_usize).unwrap_or(0), start, len)?;
+        let scalar = |p| match width {
+            1 => raw[p] as f32 / 255.,
+            2 => u16::from_le_bytes([raw[p], raw[p+1]]) as f32 / 65535.,
+            _ => f32::from_le_bytes([raw[p], raw[p+1], raw[p+2], raw[p+3]]),
+        };
+        Some((0..count).map(|i| Vec2::new(scalar(i * stride), scalar(i * stride + width))).collect())
+    };
     let read_accessor_f32 = |acc_idx: usize, comps: usize| -> Vec<f32> {
         let Some(acc) = accessors.get(acc_idx) else { return Vec::new(); };
         let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
@@ -818,9 +854,23 @@ fn load_gltf_core<'a>(
             let v_count = pos_raw.len() / 3;
             if v_count == 0 { continue; }
             let nrm_raw = attrs.get("NORMAL").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 3)).unwrap_or_default();
-            let uv_raw = attrs.get("TEXCOORD_0").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 2)).unwrap_or_default();
+            let mut primary_uv = Vec::new();
+            if let JVal::Obj(attributes) = attrs {
+                for (semantic, index) in attributes {
+                    let Some(channel) = semantic.strip_prefix("TEXCOORD_").and_then(|n| n.parse::<usize>().ok()) else { continue };
+                    let index = index.as_usize().ok_or("gltf: invalid UV accessor index")?;
+                    let coords = read_texcoords(index, v_count).ok_or_else(|| format!("gltf: invalid {semantic} on {mname}"))?;
+                    if channel == 0 {
+                        primary_uv = coords;
+                    } else {
+                        let set = mesh.extra_uvs.entry(channel).or_default();
+                        set.resize(mesh.positions.len(), Vec2::ZERO);
+                        set.extend(coords);
+                    }
+                }
+            }
             let tan_raw = attrs.get("TANGENT").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 4)).unwrap_or_default();
-            if !uv_raw.is_empty() { any_uv = true; }
+            if !primary_uv.is_empty() { any_uv = true; }
 
             let base_v = mesh.positions.len() as u32;
             for v in 0..v_count {
@@ -834,8 +884,8 @@ fn load_gltf_core<'a>(
                     if mesh.uvs.len() < base_v as usize + v {
                         mesh.uvs.resize(base_v as usize + v, Vec2::ZERO);
                     }
-                    if uv_raw.len() >= (v + 1) * 2 {
-                        mesh.uvs.push(Vec2::new(uv_raw[v * 2], uv_raw[v * 2 + 1]));
+                    if let Some(uv) = primary_uv.get(v) {
+                        mesh.uvs.push(*uv);
                     } else {
                         mesh.uvs.push(Vec2::ZERO);
                     }
@@ -859,6 +909,9 @@ fn load_gltf_core<'a>(
                 mesh.indices.push([base_v + tri[0], base_v + tri[1], base_v + tri[2]]);
                 mesh.tri_materials.push(mat_idx);
             }
+        }
+        for coords in mesh.extra_uvs.values_mut() {
+            coords.resize(mesh.positions.len(), Vec2::ZERO);
         }
         // Only keep normals if actually present in glTF
         if mesh.normals.len() != mesh.positions.len() { mesh.normals.clear(); }
