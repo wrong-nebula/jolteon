@@ -1,0 +1,5 @@
+[
+  {"op":"duplicate_clip","source":"sway","clip":"sway-small"},
+  {"op":"patch_component","clip":"sway-small","joint":"tip","path":"translation","axis":"x",
+   "keys":[{"time":0.5,"value":0.1}]}
+]

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/jolteon-animation",
     "crates/jolteon-ir",
     "crates/jolteon-bvh",
     "crates/jolteon-cpu",

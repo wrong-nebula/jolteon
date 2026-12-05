@@ -1,0 +1,23 @@
+[package]
+name = "jolteon-animation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+glam = { version = "0.33", features = ["serde"] }
+earcutr = "0.5"
+jolteon-cpu = { path = "../jolteon-cpu" }
+base64 = "0.22"
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "extensions"] }
+jolteon-ir = { path = "../jolteon-ir" }
+bevy_mikktspace = "1"
+png = "0.18"
+font8x8 = "0.3.1"
+cap-std = "4"
+cap-tempfile = "4"
+
+[dev-dependencies]
+tempfile = "3"
