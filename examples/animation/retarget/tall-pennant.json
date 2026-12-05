@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "name": "TallPennant",
+  "materials": [{"name":"cloth","color":[0.89,0.57,0.15,1],"two_sided":true}],
+  "meshes": [{
+    "name": "TallPennant",
+    "positions": [[-0.12,0,0],[0.12,0,0],[0.12,1.5,0],[-0.12,1.5,0],[0.85,1.12,0]],
+    "faces": {
+      "stem": {"vertices":[0,1,2,3],"material":0,"uv":[]},
+      "flag": {"vertices":[2,4,3],"material":0,"uv":[]}
+    },
+    "weights": [{"0":1},{"0":1},{"1":1},{"1":1},{"1":1}]
+  }],
+  "bones": [
+    {"name":"mast","parent":null,"translation":[0,0,0]},
+    {"name":"flag","parent":0,"translation":[0,1.5,0]}
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "version": 2,
+  "name": "Pennant",
+  "materials": [{"name":"cloth","color":[0.22,0.64,0.81,1],"two_sided":true}],
+  "meshes": [{
+    "name": "Pennant",
+    "positions": [[-0.12,0,0],[0.12,0,0],[0.12,1,0],[-0.12,1,0],[0.65,0.76,0]],
+    "faces": {
+      "stem": {"vertices":[0,1,2,3],"material":0,"uv":[]},
+      "flag": {"vertices":[2,4,3],"material":0,"uv":[]}
+    },
+    "weights": [{"0":1},{"0":1},{"1":1},{"1":1},{"1":1}]
+  }],
+  "bones": [
+    {"name":"base","parent":null,"translation":[0,0,0]},
+    {"name":"tip","parent":0,"translation":[0,1,0]}
+  ],
+  "clips": {
+    "sway": [{"bone":1,"curves":{"translation":{"interpolation":"LINEAR","keys":[
+      {"time":0,"value":[0,1,0]},{"time":0.5,"value":[0.4,1,0]},{"time":1,"value":[0,1,0]}
+    ]}}}],
+    "gentle": [{"bone":1,"curves":{"translation":{"interpolation":"LINEAR","keys":[
+      {"time":0,"value":[0,1,0]},{"time":0.5,"value":[0.1,1,0]},{"time":1,"value":[0,1,0]}
+    ]}}}]
+  },
+  "looping":["sway","gentle"]
+}
