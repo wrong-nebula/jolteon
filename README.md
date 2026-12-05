@@ -56,6 +56,8 @@ jolteon render asset.blend --mode pt --spp 16 --out asset.png
 
 ---
 
+For skinned GLB playback, joint measurements and side-by-side clip reviews, see the [optional native animation commands](docs/animation.md).
+
 ## Live Render Gallery
 
 Every image below is rendered live by `./target/release/jolteon` on Apple M1 Metal 3 with OpenPBR v1.1.2 materials, analytical EaryChow AgX tone mapping, and `MetalRR` ray reconstruction (`strict=PASS`):
