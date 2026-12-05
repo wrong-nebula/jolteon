@@ -14,7 +14,9 @@ name = "jolteon-mcp"
 path = "src/mcp.rs"
 
 [features]
+uv = ["dep:jolteon-animation", "jolteon-animation/uv"]
 default = []
+animation = ["dep:jolteon-animation"]
 gpu = ["dep:jolteon-gpu"]
 
 [dependencies]
@@ -23,3 +25,6 @@ jolteon-bvh = { path = "../jolteon-bvh" }
 jolteon-cpu = { path = "../jolteon-cpu" }
 jolteon-dsl = { path = "../jolteon-dsl" }
 jolteon-gpu = { path = "../jolteon-gpu", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+jolteon-animation = { path = "../jolteon-animation", optional = true }

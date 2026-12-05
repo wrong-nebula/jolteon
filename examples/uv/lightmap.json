@@ -1,0 +1,5 @@
+[
+  {"op":"add_channel","copy":0},
+  {"op":"average_island_scale","channel":1},
+  {"op":"pack","channel":1,"resolution":256,"margin":4}
+]
