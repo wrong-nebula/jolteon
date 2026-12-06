@@ -447,7 +447,16 @@ pub fn render_path_cycles_with_mode(
     tile_coords.sort_by_key(|&(tx, ty)| morton2d(tx as u32, ty as u32));
 
     use std::sync::Mutex;
-    let buf_ptr = &mut buf as *mut RenderBuffers as usize;
+    use crate::sampler::PixelPlane;
+    let albedo_plane = PixelPlane::new(&mut buf.albedo);
+    let alpha_plane = PixelPlane::new(&mut buf.alpha);
+    let beauty_plane = PixelPlane::new(&mut buf.beauty);
+    let bypass_denoise_plane = PixelPlane::new(&mut buf.bypass_denoise);
+    let depth_plane = PixelPlane::new(&mut buf.depth);
+    let normal_plane = PixelPlane::new(&mut buf.normal);
+    let obj_id_plane = PixelPlane::new(&mut buf.obj_id);
+    let roughness_plane = PixelPlane::new(&mut buf.roughness);
+    let variance_plane = PixelPlane::new(&mut buf.variance);
     let tile_stats = Mutex::new(Vec::<(Vec<f64>, f64, u64, u64, Vec<f32>, u64)>::new());
 
     parallel_for_chunks(tile_coords.len(), |ti| {
@@ -464,12 +473,21 @@ pub fn render_path_cycles_with_mode(
         let mut tile_errs = Vec::with_capacity((x1 - x0) * (y1 - y0));
         let mut tile_conv = 0u64;
 
-        // SAFETY: tiles partition `[0..w) × [0..h)` disjointly.
-        let b_ref = unsafe { &mut *(buf_ptr as *mut RenderBuffers) };
-
         for py in y0..y1 {
+            // SAFETY: Tile bounds assign disjoint row segments to workers until this pass joins.
+            let start = py * w + x0;
+            let len = x1 - x0;
+            let albedo = unsafe { albedo_plane.span(start, len) };
+            let alpha = unsafe { alpha_plane.span(start, len) };
+            let beauty = unsafe { beauty_plane.span(start, len) };
+            let bypass_denoise = unsafe { bypass_denoise_plane.span(start, len) };
+            let depth = unsafe { depth_plane.span(start, len) };
+            let normal = unsafe { normal_plane.span(start, len) };
+            let obj_id = unsafe { obj_id_plane.span(start, len) };
+            let roughness = unsafe { roughness_plane.span(start, len) };
+            let variance = unsafe { variance_plane.span(start, len) };
             for px in x0..x1 {
-                let idx = py * w + px;
+                let column = px - x0;
                 let mut samples = PixelSamples::default();
                 let mut alpha_acc = 0.0f32;
 
@@ -489,12 +507,12 @@ pub fn render_path_cycles_with_mode(
 
                     if s == 0 {
                         if let Some((alb, nrm, dep, oid, rgh, bypass)) = primary_info {
-                            b_ref.albedo[idx] = alb;
-                            b_ref.normal[idx] = nrm;
-                            b_ref.depth[idx] = dep;
-                            b_ref.obj_id[idx] = oid;
-                            b_ref.roughness[idx] = rgh;
-                            b_ref.bypass_denoise[idx] = bypass;
+                            albedo[column] = alb;
+                            normal[column] = nrm;
+                            depth[column] = dep;
+                            obj_id[column] = oid;
+                            roughness[column] = rgh;
+                            bypass_denoise[column] = bypass;
                         }
                     }
 
@@ -506,9 +524,9 @@ pub fn render_path_cycles_with_mode(
                     }
                 }
 
-                b_ref.beauty[idx] = samples.mean;
-                b_ref.alpha[idx] = (alpha_acc / samples.count as f32).clamp(0.0, 1.0);
-                b_ref.variance[idx] = samples.variance_of_mean(samples.luminance_m2);
+                beauty[column] = samples.mean;
+                alpha[column] = (alpha_acc / samples.count as f32).clamp(0.0, 1.0);
+                variance[column] = samples.variance_of_mean(samples.luminance_m2);
                 let pixel_err = samples.relative_error();
                 if cfg.adaptive_threshold <= 0.0 || pixel_err.is_some_and(|error| error < cfg.adaptive_threshold) {
                     tile_conv += 1;
