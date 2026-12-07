@@ -90,6 +90,7 @@ Coordinates are **Z-up, meters**. Chain object modifiers with `|`; sum lights/en
 - `mat("preset_or_name", base=(r,g,b), metallic=, rough=, aniso=, ior=, trans=, dispersion=, shader="...", coat=, coat_rough=, fuzz=, irid=, emission=)`
 - `place(x=, y=, z=)` | `ground(z=0)` | `move(x, y, z)` | `rot(rx, ry, rz)` (degrees) | `scale(s)`
 - `shadow_catcher(true|false)` | `hero(true|false)`
+- `vcol(neon="Neon", strength=3, rough=, metal=)`: glTF `COLOR_0` always multiplies the base colour; this makes objects/materials named `Neon*` emit their own vertex colour
 
 ### Lighting & Environment (`+`)
 - `env("studio_soft"|"studio_3point"|"product_dark_rim"|"arch_overcast"|"clear_day_sky"|"golden_hour_sky"|"sky"|"/path/to/env.hdr", ev=0, rot=0, sun_el=42, sun_az=35)`

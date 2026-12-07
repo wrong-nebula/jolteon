@@ -32,6 +32,7 @@ Object Pipe (|):
   Surface shaders: assignments to base, rough, metallic, coat, ior, dispersion, trans_color, emission; inputs pos, normal, uv. Example: grain=noise(pos*6); rough=0.1+0.5*grain
   place(x=, y=, z=) | ground(z=0) | move(x,y,z) | rot(rx,ry,rz) | scale(s)
   shadow_catcher(true|false) | hero(true|false)
+  vcol(neon="Neon", strength=3, rough=, metal=)  vertex-coloured models: objects/materials named neon* emit their own COLOR_0 (strength kept, else strength=); optional rough/metal for every material
 Lighting & Environment:
   env("studio_soft"|"studio_3point"|"product_dark_rim"|"arch_overcast"|"clear_day_sky"|"golden_hour_sky"|"sky"|"path.exr|.hdr|.png|.jpg", ev=0, rot=0, bg_blur=0, bg_ev=0, sun_el=42, sun_az=35)
   area_light("key", size=(2.5,1.5), ev=4.2, power=, temp=5600, color=(r,g,b), pos=(x,y,z)) | aim(target, az=38, el=42, dist=5)
@@ -996,6 +997,43 @@ impl Session {
                 for &oi in ids.iter() {
                     if let Some(o) = self.scene.objects.get_mut(oi) {
                         o.material_override = Some(mid);
+                    }
+                }
+                Ok(())
+            }
+            ("vcol", PipeTarget::Objects(ids)) => {
+                // Vertex-colour rules: objects or materials whose name starts with `neon` (case-insensitive) emit
+                // their own COLOR_0 when their emission is off or a white placeholder (strength kept, else `strength`).
+                let prefix = args.str_kw("neon").unwrap_or("neon").to_ascii_lowercase();
+                let default_strength = args.f32_kw("strength").unwrap_or(3.0);
+                let rough = args.f32_kw("rough").or_else(|| args.f32_kw("roughness"));
+                let metal = args.f32_kw("metal").or_else(|| args.f32_kw("metallic"));
+                let mut seen = std::collections::BTreeSet::new();
+                for &oi in ids.iter() {
+                    let Some(o) = self.scene.objects.get(oi) else { continue };
+                    let obj_neon = !prefix.is_empty() && o.name.to_ascii_lowercase().starts_with(&prefix);
+                    let mut mats: Vec<u32> = match o.material_override {
+                        Some(m) => vec![m],
+                        None => self.scene.meshes[o.mesh_idx].tri_materials.clone(),
+                    };
+                    mats.sort_unstable();
+                    mats.dedup();
+                    for mi in mats {
+                        let Some(mat) = self.scene.materials.get_mut(mi as usize) else { continue };
+                        if seen.insert(mi) {
+                            if let Some(r) = rough { mat.pbr.specular_roughness = r; }
+                            if let Some(m) = metal { mat.pbr.base_metalness = m; }
+                        }
+                        let neon = obj_neon || (!prefix.is_empty() && mat.name.to_ascii_lowercase().starts_with(&prefix));
+                        if neon && mat.vcol_emission == 0.0 {
+                            let p = &mat.pbr;
+                            let lit = p.emission_luminance > 0.0 && p.emission_color.iter().any(|&c| c > 1e-5);
+                            let white = p.emission_color.iter().all(|&c| c > 0.95);
+                            if !lit || white {
+                                mat.vcol_emission = if lit { p.emission_luminance } else { default_strength };
+                            }
+                        }
+                        mat.pbr.recompute_flags();
                     }
                 }
                 Ok(())
