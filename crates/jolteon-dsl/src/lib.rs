@@ -40,7 +40,7 @@ Lighting & Environment:
   clear_lights()
 Camera & Render:
   camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22)
-  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, ssr=true, ssilvb=true, transparent=false, include_hulls=false, lod=0, seed=42, strict=true)"#
+  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, noise_threshold=0.02, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, ssr=true, ssilvb=true, transparent=false, include_hulls=false, lod=0, seed=42, strict=true)"#
 }
 
 /// GBNF grammar for constrained decoding (`jolteon spec --gbnf`).
@@ -850,6 +850,7 @@ impl Session {
                 if let Some(w) = args.f32_kw("w") { self.config.width = (w as u32).clamp(32, 4096); }
                 if let Some(h) = args.f32_kw("h") { self.config.height = (h as u32).clamp(32, 4096); }
                 if let Some(spp) = args.f32_kw("spp") { self.config.spp = (spp as u32).clamp(1, 4096); }
+                if let Some(t) = args.f32_kw("noise_threshold") { self.config.adaptive_threshold = t.max(0.0); }
                 if let Some(taa) = args.f32_kw("taa") { self.config.taa_frames = (taa as u32).clamp(1, 32); }
                 if let Some(csm) = args.f32_kw("csm") { self.config.csm_cascades = (csm as u32).clamp(1, 4); }
                 if let Some(fxaa) = args.bool_kw("fxaa") { self.config.fxaa_enabled = fxaa; }

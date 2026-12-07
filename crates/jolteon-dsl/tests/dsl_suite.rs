@@ -82,3 +82,33 @@ fn a_failed_decode_does_not_install_partial_materials_or_consume_undo() {
     assert!(!session.vars.contains_key("hinge"));
     assert!(session.undo().is_err());
 }
+
+#[test]
+fn noise_threshold_sets_adaptive_sampling_and_noise_ok_limit() {
+    let scene = r#"
+        stage = studio_cyclorama(size=20, color=(0.8, 0.8, 0.8), rough=0.85)
+        hero = box(0.4, 0.3, 0.5, z0=0) | mat("plastic", base=(0.86, 0.84, 0.78), rough=0.5)
+        rig = env("studio_soft", ev=0) + area_light("key", size=(2.5, 1.5), ev=4.2) | aim(hero, az=38, el=42)
+        cam = camera(fov=35) | frame(hero, fill=0.6, az=35, el=20)
+    "#;
+    let run = |render: &str| {
+        let mut sess = Session::new();
+        let out = sess.eval(&format!("{scene}\n{render}"), false);
+        (sess.config.adaptive_threshold, out.summary)
+    };
+
+    // 1. Default threshold at 16 spp -> must fail NOISE_OK
+    let (thr, summary) = run(r#"render(engine="pt", res=(96, 72), spp=16, strict=false)"#);
+    assert_eq!(thr, 0.02);
+    assert!(summary.contains("NOISE_OK"), "{summary}");
+
+    // 2. Raised threshold -> NOISE_OK limit follows it
+    let (thr, summary) = run(r#"render(engine="pt", res=(96, 72), spp=16, noise_threshold=0.2, strict=false)"#);
+    assert_eq!(thr, 0.2);
+    assert!(!summary.contains("NOISE_OK"), "{summary}");
+
+    // 3. 0 -> adaptive sampling and NOISE_OK off
+    let (thr, summary) = run(r#"render(engine="pt", res=(96, 72), spp=16, noise_threshold=0, strict=false)"#);
+    assert_eq!(thr, 0.0);
+    assert!(!summary.contains("NOISE_OK"), "{summary}");
+}

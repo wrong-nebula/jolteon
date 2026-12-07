@@ -73,7 +73,7 @@ jolteon eval scene.jolt --backend auto --out beauty.png --exr beauty.exr
    - `hero_vis<100%` → check the named occluder in the oracle output and adjust azimuth `az` / elevation `el`.
    - `black` too high or `Y_p50` too low → raise `env(..., ev=...)`, add a key/rim `area_light`, or set `auto_ev=true`.
    - `blown` too high → reduce light `ev`/`power` or switch `tone="agx"`.
-   - Low `conv` (noisy path trace) → enable `--backend gpu` (activates `7 KB` `MetalRR` automatically with `denoise="atrous"`) or increase `spp`.
+   - Low `conv` (noisy path trace) → enable `--backend gpu` (activates `7 KB` `MetalRR` automatically with `denoise="atrous"`) or increase `spp`. `noise_threshold` (Cycles Noise Threshold) sets when a pixel stops sampling, and `NOISE_OK` fails above `5×` it; raise it when a denoiser cleans the frame, or set `0` to sample every pixel to `spp` with no `NOISE_OK`.
 
 ---
 
@@ -100,7 +100,7 @@ Coordinates are **Z-up, meters**. Chain object modifiers with `|`; sum lights/en
 
 ### Camera & Render
 - `camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22)`
-- `render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, ssr=true, ssilvb=true, transparent=false, include_hulls=false, lod=0, seed=42, strict=true)`
+- `render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, noise_threshold=0.02, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, ssr=true, ssilvb=true, transparent=false, include_hulls=false, lod=0, seed=42, strict=true)`
 
 ---
 
