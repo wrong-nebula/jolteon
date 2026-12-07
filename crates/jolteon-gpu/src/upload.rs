@@ -913,7 +913,7 @@ pub fn pack_scene_metadata_only(
         }
     }
 
-    // 4. Environment (disable redundant 2D CDF NEE for constant/solid or pitch-black skies!)
+    // 4. Environment (base HDR + contiguous 5-mip prefiltered specular pyramid; disable redundant 2D CDF NEE for constant/black skies)
     let mut sh_l2 = [[0.0f32; 4]; 9];
     for i in 0..9 {
         sh_l2[i] = [env.sh_l2[i].x, env.sh_l2[i].y, env.sh_l2[i].z, 0.0];
@@ -921,6 +921,19 @@ pub fn pack_scene_metadata_only(
     let skip_env_nee = matches!(scene.env.preset, jolteon_ir::EnvPreset::Solid(_))
         || env.pixels.iter().all(|p| p.luminance() <= 1e-5);
     let env_tw = if skip_env_nee { 0.0f32 } else { env.total_weight };
+    let mip0_offset = env.pixels.len() as u32;
+    let (mip0_w, mip0_h) = env.spec_mips.first().map_or((0, 0), |m| (m.0 as u32, m.1 as u32));
+    let num_mips = env.spec_mips.len() as u32;
+    let total_mip_px: usize = env.spec_mips.iter().map(|m| m.2.len()).sum();
+    let mut env_pixels: Vec<[f32; 4]> = Vec::with_capacity(env.pixels.len() + total_mip_px);
+    for c in &env.pixels {
+        env_pixels.push([c.x, c.y, c.z, 0.0]);
+    }
+    for (_, _, mip_pix) in &env.spec_mips {
+        for c in mip_pix {
+            env_pixels.push([c.x, c.y, c.z, 0.0]);
+        }
+    }
     let env_header = GpuEnvHeader {
         sh_l2,
         dims: [
@@ -929,10 +942,9 @@ pub fn pack_scene_metadata_only(
             env_tw.to_bits(),
             env.rotation_rad.to_bits(),
         ],
-        mip_info: [0; 4],
-        _pad: [0; 4],
+        mip_info: [mip0_offset, mip0_w, mip0_h, num_mips],
+        _pad: [env.bg_blur.to_bits(), env.bg_exposure_scale.to_bits(), 0, 0],
     };
-    let env_pixels: Vec<[f32; 4]> = env.pixels.iter().map(|c| [c.x, c.y, c.z, 0.0]).collect();
 
     PackedNonGeometryArrays {
         materials,
@@ -986,10 +998,17 @@ pub fn build_frame_params(
     } else {
         0.0
     };
+    let sh_spp = if cfg.shadow_samples > 0 {
+        cfg.shadow_samples.clamp(1, 16)
+    } else if cfg.engine == jolteon_ir::RenderEngineKind::Fast {
+        2
+    } else {
+        1
+    };
     GpuFrameParams {
         path_clamp: [0.0, cfg.indirect_clamp, 0.0, adaptive_thr],
         lens: [cam.aperture_radius(), cam.focus_distance, cam.aperture_blades as f32, cam.aperture_rotation],
-        aperture_scale: [1.0 / cam.aperture_ratio.max(0.01), 0.0, 0.0, 0.0],
+        aperture_scale: [1.0 / cam.aperture_ratio.max(0.01), sh_spp as f32, 0.0, 0.0],
         cam_pos_near: [cam.pos.x, cam.pos.y, cam.pos.z, cam.z_near],
         cam_right_hw: [r.x, r.y, r.z, half_w],
         cam_up_hh: [u.x, u.y, u.z, half_h],

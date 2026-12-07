@@ -113,6 +113,7 @@ mod imp {
         queue: CommandQueue,
         lib: Library,
         pso_realtime: OnceCell<ComputePipeline>,
+        pso_shadow_denoise: OnceCell<ComputePipeline>,
         pso_pathtrace: OnceCell<ComputePipeline>,
         pso_tonemap_cas: OnceCell<ComputePipeline>,
         pso_sr_analysis: OnceCell<ComputePipeline>,
@@ -199,6 +200,7 @@ mod imp {
                 queue,
                 lib,
                 pso_realtime: OnceCell::new(),
+                pso_shadow_denoise: OnceCell::new(),
                 pso_pathtrace: OnceCell::new(),
                 pso_tonemap_cas: OnceCell::new(),
                 pso_sr_analysis: OnceCell::new(),
@@ -229,6 +231,7 @@ mod imp {
         }
 
         fn pso_realtime(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_realtime, "kernel_realtime") }
+        fn pso_shadow_denoise(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_shadow_denoise, "kernel_shadow_denoise") }
         fn pso_pathtrace(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_pathtrace, "kernel_pathtrace") }
         fn pso_tonemap_cas(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_tonemap_cas, "kernel_tonemap_cas") }
         fn pso_sr_analysis(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_sr_analysis, "kernel_sr_analysis") }
@@ -259,6 +262,9 @@ mod imp {
                 }
                 RenderEngineKind::Realtime => {
                     let _ = self.pso_realtime();
+                    if cfg.denoise != DenoiseMode::Off {
+                        let _ = self.pso_shadow_denoise();
+                    }
                     let scale = cfg.rt_render_scale.clamp(0.5, 1.0);
                     let rw = scaled_extent(cfg.width, scale);
                     let rh = scaled_extent(cfg.height, scale);
@@ -271,6 +277,9 @@ mod imp {
                 }
                 RenderEngineKind::Fast => {
                     let _ = self.pso_realtime();
+                    if cfg.denoise != DenoiseMode::Off {
+                        let _ = self.pso_shadow_denoise();
+                    }
                 }
             }
         }
@@ -516,6 +525,11 @@ mod imp {
         history_buf: Buffer,
         mv_buf: Buffer,
         prev_nd_buf: Buffer,
+        shadow_vis_a: Buffer,
+        shadow_vis_b: Buffer,
+        direct_unocc: Buffer,
+        sd_np1: Buffer,
+        sd_np2: Buffer,
         sr_ctrl0: Buffer,
         sr_ctrl1: Buffer,
         sr_ycc_m1: Buffer,
@@ -562,6 +576,17 @@ mod imp {
             let history_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<[f32; 4]>())?;
             let mv_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<[f32; 2]>())?;
             let prev_nd_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<[f32; 4]>())?;
+            let shadow_vis_a = ctx.device.new_buffer_empty(n * 8)?; // half4
+            let shadow_vis_b = ctx.device.new_buffer_empty(n * 8)?; // half4
+            let direct_unocc = ctx.device.new_buffer_empty(n * 8)?; // half4
+            let sd_np1 = ctx.device.new_buffer_from_slice(&[GpuNeuralParams {
+                dims: [render_w, render_h, 1, 0],
+                jit_flags: [0.0; 4],
+            }])?;
+            let sd_np2 = ctx.device.new_buffer_from_slice(&[GpuNeuralParams {
+                dims: [render_w, render_h, 2, 1],
+                jit_flags: [0.0; 4],
+            }])?;
             let sr_ctrl0 = ctx.device.new_buffer_empty(n * 8)?;    // half4
             let sr_ctrl1 = ctx.device.new_buffer_empty(n * 8)?;    // half4
             let sr_ycc_m1 = ctx.device.new_buffer_empty(n * 8)?;   // half4
@@ -577,6 +602,11 @@ mod imp {
                 history_buf,
                 mv_buf,
                 prev_nd_buf,
+                shadow_vis_a,
+                shadow_vis_b,
+                direct_unocc,
+                sd_np1,
+                sd_np2,
                 sr_ctrl0,
                 sr_ctrl1,
                 sr_ycc_m1,
@@ -1013,6 +1043,8 @@ mod imp {
                 let mv_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<[f32; 2]>())?;
 
                 let pso_rt = ctx.pso_realtime()?;
+                let run_shadow_denoise = gpu_scene.num_lights > 0 && cfg.denoise != DenoiseMode::Off;
+                let pso_sd = if run_shadow_denoise { Some(ctx.pso_shadow_denoise()?) } else { None };
                 let use_metal_sr = cfg.engine == RenderEngineKind::Realtime && (rw != cfg.width || rh != cfg.height);
                 if use_metal_sr {
                     let pso_sr_analysis = ctx.pso_sr_analysis()?;
@@ -1042,7 +1074,7 @@ mod imp {
                         } else {
                             (&sess.sr_hist_a, &sess.sr_hist_b)
                         };
-                        let rt_args: [Arg<'_>; 16] = [
+                        let rt_args: [Arg<'_>; 18] = [
                             Arg::Accel(&gpu_scene.accel),
                             Arg::Buffer(&gpu_scene.verts),
                             Arg::Buffer(&gpu_scene.tri_indices),
@@ -1059,6 +1091,26 @@ mod imp {
                             Arg::Buffer(&sess.history_buf),
                             Arg::Buffer(&sess.mv_buf),
                             Arg::Buffer(&gpu_scene.shader_ops),
+                            Arg::Buffer(&sess.shadow_vis_a),
+                            Arg::Buffer(&sess.direct_unocc),
+                        ];
+                        let sd1_args: [Arg<'_>; 7] = [
+                            Arg::Buffer(&sess.sd_np1),
+                            Arg::Buffer(&sess.out_buf),
+                            Arg::Buffer(&sess.shadow_vis_a),
+                            Arg::Buffer(&sess.shadow_vis_b),
+                            Arg::Buffer(&sess.direct_unocc),
+                            Arg::Buffer(&sess.shadow_vis_a),
+                            Arg::Buffer(&sess.history_buf),
+                        ];
+                        let sd2_args: [Arg<'_>; 7] = [
+                            Arg::Buffer(&sess.sd_np2),
+                            Arg::Buffer(&sess.out_buf),
+                            Arg::Buffer(&sess.shadow_vis_b),
+                            Arg::Buffer(&sess.shadow_vis_a),
+                            Arg::Buffer(&sess.direct_unocc),
+                            Arg::Buffer(&sess.shadow_vis_a),
+                            Arg::Buffer(&sess.history_buf),
                         ];
                         let sr1_args: [Arg<'_>; 10] = [
                             Arg::Buffer(&sess.np_buf),
@@ -1089,12 +1141,23 @@ mod imp {
                             Arg::Buffer(&sess.out_buf),
                             Arg::Buffer(&sess.prev_nd_buf),
                         ];
-                        ctx.queue.dispatch_2d_chain_sync(&[
-                            (pso_rt, &rt_args, rw as usize, rh as usize),
-                            (pso_sr_analysis, &sr1_args, rw as usize, rh as usize),
-                            (pso_sr_resolve, &sr2_args, cfg.width as usize, cfg.height as usize),
-                            (pso_copy_prev_nd, &cp_args, rw as usize, rh as usize),
-                        ])?;
+                        if let Some(sd) = pso_sd {
+                            ctx.queue.dispatch_2d_chain_sync(&[
+                                (pso_rt, &rt_args, rw as usize, rh as usize),
+                                (sd, &sd1_args, rw as usize, rh as usize),
+                                (sd, &sd2_args, rw as usize, rh as usize),
+                                (pso_sr_analysis, &sr1_args, rw as usize, rh as usize),
+                                (pso_sr_resolve, &sr2_args, cfg.width as usize, cfg.height as usize),
+                                (pso_copy_prev_nd, &cp_args, rw as usize, rh as usize),
+                            ])?;
+                        } else {
+                            ctx.queue.dispatch_2d_chain_sync(&[
+                                (pso_rt, &rt_args, rw as usize, rh as usize),
+                                (pso_sr_analysis, &sr1_args, rw as usize, rh as usize),
+                                (pso_sr_resolve, &sr2_args, cfg.width as usize, cfg.height as usize),
+                                (pso_copy_prev_nd, &cp_args, rw as usize, rh as usize),
+                            ])?;
+                        }
                         sess.ping_pong = !sess.ping_pong;
                     }
                     // Unpack low-res AOVs for audit, and overwrite beauty with MetalSR output!
@@ -1143,7 +1206,18 @@ mod imp {
                     return Ok(RenderOutput { buffers: rb, rgba8: sr_rgba8, audit, summary });
                 }
 
-                // Chain all TAA/Fast passes into ONE GPU command buffer (zero inter-frame CPU sync stalls).
+                // Chain all TAA/Fast + penumbra-adaptive shadow-denoise passes into ONE GPU command buffer.
+                let shadow_vis_a = ctx.device.new_buffer_empty(n * 8)?;
+                let shadow_vis_b = ctx.device.new_buffer_empty(n * 8)?;
+                let direct_unocc = ctx.device.new_buffer_empty(n * 8)?;
+                let sd_np1 = ctx.device.new_buffer_from_slice(&[GpuNeuralParams {
+                    dims: [rw, rh, 1, 0],
+                    jit_flags: [0.0; 4],
+                }])?;
+                let sd_np2 = ctx.device.new_buffer_from_slice(&[GpuNeuralParams {
+                    dims: [rw, rh, 2, 1],
+                    jit_flags: [0.0; 4],
+                }])?;
                 let mut fp_bufs: Vec<Buffer> = Vec::with_capacity(frames as usize);
                 for f in 0..frames {
                     let jit = if frames > 1 {
@@ -1169,7 +1243,7 @@ mod imp {
                     );
                     fp_bufs.push(ctx.device.new_buffer_from_slice(&[fp])?);
                 }
-                let arg_sets: Vec<[Arg<'_>; 16]> = fp_bufs
+                let arg_sets: Vec<[Arg<'_>; 18]> = fp_bufs
                     .iter()
                     .map(|fb| {
                         [
@@ -1189,13 +1263,38 @@ mod imp {
                             Arg::Buffer(&history_buf),
                             Arg::Buffer(&mv_buf),
                             Arg::Buffer(&gpu_scene.shader_ops),
+                            Arg::Buffer(&shadow_vis_a),
+                            Arg::Buffer(&direct_unocc),
                         ]
                     })
                     .collect();
-                let passes: Vec<(&ComputePipeline, &[Arg<'_>], usize, usize)> = arg_sets
-                    .iter()
-                    .map(|a| (pso_rt, a.as_slice(), rw as usize, rh as usize))
-                    .collect();
+                let sd1_args: [Arg<'_>; 7] = [
+                    Arg::Buffer(&sd_np1),
+                    Arg::Buffer(&out_buf),
+                    Arg::Buffer(&shadow_vis_a),
+                    Arg::Buffer(&shadow_vis_b),
+                    Arg::Buffer(&direct_unocc),
+                    Arg::Buffer(&shadow_vis_a),
+                    Arg::Buffer(&history_buf),
+                ];
+                let sd2_args: [Arg<'_>; 7] = [
+                    Arg::Buffer(&sd_np2),
+                    Arg::Buffer(&out_buf),
+                    Arg::Buffer(&shadow_vis_b),
+                    Arg::Buffer(&shadow_vis_a),
+                    Arg::Buffer(&direct_unocc),
+                    Arg::Buffer(&shadow_vis_a),
+                    Arg::Buffer(&history_buf),
+                ];
+                let mut passes: Vec<(&ComputePipeline, &[Arg<'_>], usize, usize)> =
+                    Vec::with_capacity(arg_sets.len() * if pso_sd.is_some() { 3 } else { 1 });
+                for a in &arg_sets {
+                    passes.push((pso_rt, a.as_slice(), rw as usize, rh as usize));
+                    if let Some(sd) = pso_sd {
+                        passes.push((sd, &sd1_args, rw as usize, rh as usize));
+                        passes.push((sd, &sd2_args, rw as usize, rh as usize));
+                    }
+                }
                 ctx.queue.dispatch_2d_chain_sync(&passes)?;
                 let mut rb = RenderBuffers::new(rw, rh, scene.lights.len());
                 unpack_gpu_pixels(out_buf.as_slice::<GpuPixelOut>(n), &mut rb, rw, rh, scene.lights.len());
@@ -1321,7 +1420,7 @@ mod imp {
         };
         session.pp_buf.as_mut_slice::<GpuPostParams>(1)[0] = pp;
 
-        let args1: [Arg<'_>; 16] = [
+        let args1: [Arg<'_>; 18] = [
             Arg::Accel(&gpu_scene.accel),
             Arg::Buffer(&gpu_scene.verts),
             Arg::Buffer(&gpu_scene.tri_indices),
@@ -1338,9 +1437,34 @@ mod imp {
             Arg::Buffer(&session.history_buf),
             Arg::Buffer(&session.mv_buf),
             Arg::Buffer(&gpu_scene.shader_ops),
+            Arg::Buffer(&session.shadow_vis_a),
+            Arg::Buffer(&session.direct_unocc),
+        ];
+        let sd1_args: [Arg<'_>; 7] = [
+            Arg::Buffer(&session.sd_np1),
+            Arg::Buffer(&session.out_buf),
+            Arg::Buffer(&session.shadow_vis_a),
+            Arg::Buffer(&session.shadow_vis_b),
+            Arg::Buffer(&session.direct_unocc),
+            Arg::Buffer(&session.shadow_vis_a),
+            Arg::Buffer(&session.history_buf),
+        ];
+        let sd2_args: [Arg<'_>; 7] = [
+            Arg::Buffer(&session.sd_np2),
+            Arg::Buffer(&session.out_buf),
+            Arg::Buffer(&session.shadow_vis_b),
+            Arg::Buffer(&session.shadow_vis_a),
+            Arg::Buffer(&session.direct_unocc),
+            Arg::Buffer(&session.shadow_vis_a),
+            Arg::Buffer(&session.history_buf),
         ];
 
         let pso_rt = ctx.pso_realtime()?;
+        let pso_sd = if gpu_scene.num_lights > 0 && cfg.denoise != DenoiseMode::Off {
+            Some(ctx.pso_shadow_denoise()?)
+        } else {
+            None
+        };
         if use_metal_sr {
             let pso_sr_analysis = ctx.pso_sr_analysis()?;
             let pso_sr_resolve = ctx.pso_sr_resolve()?;
@@ -1390,13 +1514,25 @@ mod imp {
                 Arg::Buffer(&session.rgba8_buf),
                 Arg::Buffer(&ctx.filmic_lut),
             ];
-            ctx.queue.dispatch_2d_chain_sync(&[
-                (pso_rt, &args1, rw as usize, rh as usize),
-                (pso_sr_analysis, &sr1, rw as usize, rh as usize),
-                (pso_sr_resolve, &sr2, ow as usize, oh as usize),
-                (pso_copy_prev_nd, &cp, rw as usize, rh as usize),
-                (pso_tonemap_cas_sr, &tm, ow as usize, oh as usize),
-            ])?;
+            if let Some(sd) = pso_sd {
+                ctx.queue.dispatch_2d_chain_sync(&[
+                    (pso_rt, &args1, rw as usize, rh as usize),
+                    (sd, &sd1_args, rw as usize, rh as usize),
+                    (sd, &sd2_args, rw as usize, rh as usize),
+                    (pso_sr_analysis, &sr1, rw as usize, rh as usize),
+                    (pso_sr_resolve, &sr2, ow as usize, oh as usize),
+                    (pso_copy_prev_nd, &cp, rw as usize, rh as usize),
+                    (pso_tonemap_cas_sr, &tm, ow as usize, oh as usize),
+                ])?;
+            } else {
+                ctx.queue.dispatch_2d_chain_sync(&[
+                    (pso_rt, &args1, rw as usize, rh as usize),
+                    (pso_sr_analysis, &sr1, rw as usize, rh as usize),
+                    (pso_sr_resolve, &sr2, ow as usize, oh as usize),
+                    (pso_copy_prev_nd, &cp, rw as usize, rh as usize),
+                    (pso_tonemap_cas_sr, &tm, ow as usize, oh as usize),
+                ])?;
+            }
             session.ping_pong = !session.ping_pong;
         } else {
             let pso_tonemap_cas = ctx.pso_tonemap_cas()?;
@@ -1406,10 +1542,19 @@ mod imp {
                 Arg::Buffer(&session.rgba8_buf),
                 Arg::Buffer(&ctx.filmic_lut),
             ];
-            ctx.queue.dispatch_2d_chain_sync(&[
-                (pso_rt, &args1, rw as usize, rh as usize),
-                (pso_tonemap_cas, &args2, ow as usize, oh as usize),
-            ])?;
+            if let Some(sd) = pso_sd {
+                ctx.queue.dispatch_2d_chain_sync(&[
+                    (pso_rt, &args1, rw as usize, rh as usize),
+                    (sd, &sd1_args, rw as usize, rh as usize),
+                    (sd, &sd2_args, rw as usize, rh as usize),
+                    (pso_tonemap_cas, &args2, ow as usize, oh as usize),
+                ])?;
+            } else {
+                ctx.queue.dispatch_2d_chain_sync(&[
+                    (pso_rt, &args1, rw as usize, rh as usize),
+                    (pso_tonemap_cas, &args2, ow as usize, oh as usize),
+                ])?;
+            }
         }
 
         let rgba8 = session.rgba8_buf.as_slice::<u8>((ow * oh * 4) as usize).to_vec();
@@ -1760,5 +1905,175 @@ mod tests {
             assert!(left_alb.x > 0.7 && left_alb.z < 0.2, "left instance must be red, got {left_alb:?}");
             assert!(right_alb.z > 0.7 && right_alb.x < 0.2, "right instance must be blue, got {right_alb:?}");
         }
+    }
+
+    #[test]
+    fn gpu_custom_env_spec_mips_and_bg_blur_affect_render() {
+        let Some(ctx) = test_gpu_context() else { return };
+        // Build a synthetic high-contrast HDRI (bright warm hotspot in +Y, dark cool sky elsewhere)
+        let (ew, eh) = (128u32, 64u32);
+        let mut rgba32f = vec![0.0f32; (ew * eh * 4) as usize];
+        for y in 0..eh {
+            for x in 0..ew {
+                let i = ((y * ew + x) * 4) as usize;
+                // Place bright sun spot around u=0.25 (+Y), v=0.5 (equator)
+                let dx = (x as i32 - 32).abs();
+                let dy = (y as i32 - 32).abs();
+                let hot = dx <= 3 && dy <= 3;
+                rgba32f[i] = if hot { 24.0 } else { 0.08 };
+                rgba32f[i + 1] = if hot { 18.0 } else { 0.12 };
+                rgba32f[i + 2] = if hot { 8.0 } else { 0.22 };
+                rgba32f[i + 3] = 1.0;
+            }
+        }
+        let tex = jolteon_ir::Texture2D::from_rgba32f("custom_hdr", ew, eh, rgba32f);
+
+        let mut scene = make_test_scene();
+        scene.lights.clear();
+        let mat_idx = scene.add_material(Material::from_pbr(
+            "brushed_metal",
+            jolteon_ir::OpenPbrParams {
+                base_color: [0.9, 0.85, 0.8],
+                base_metalness: 1.0,
+                specular_roughness: 0.45,
+                ..jolteon_ir::OpenPbrParams::default()
+            },
+        ));
+        // Keep only the sphere (objects[1]) centered at origin so the sky surrounds it
+        let mut sphere = scene.objects[1].clone();
+        sphere.id = 1;
+        sphere.set_transform(jolteon_ir::Mat4::from_translation(Vec3::ZERO));
+        sphere.material_override = Some(mat_idx);
+        scene.objects = vec![sphere];
+        // Camera looks along +Y straight toward the sphere & the +Y sky hotspot behind/around it
+        scene.camera.pos = Vec3::new(0.0, -3.2, 0.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.fov_y_deg = 45.0;
+
+        let cfg = RenderConfig {
+            width: 64,
+            height: 64,
+            engine: RenderEngineKind::Realtime,
+            denoise: jolteon_ir::DenoiseMode::Off,
+            strict: false,
+            ..RenderConfig::default()
+        };
+
+        scene.env = jolteon_ir::EnvConfig {
+            preset: jolteon_ir::EnvPreset::Hdri(tex.clone()),
+            exposure_ev: 0.0,
+            rotation_deg: 0.0,
+            bg_blur: 0.0,
+            bg_exposure_ev: 0.0,
+        };
+        let sharp = render_scene_gpu(&ctx, &scene, &cfg).expect("sharp custom env GPU render");
+
+        scene.env.bg_blur = 1.0;
+        scene.env.bg_exposure_ev = -2.0;
+        let blurred_dim = render_scene_gpu(&ctx, &scene, &cfg).expect("blurred/dimmed custom env GPU render");
+
+        // Compare mean sky luminance (obj_id == 0) vs hero sphere luminance (obj_id == 1)
+        let mut sky_sharp = 0.0f64;
+        let mut sky_blur = 0.0f64;
+        let mut sky_cnt = 0usize;
+        let mut obj_sharp = 0.0f64;
+        let mut obj_blur = 0.0f64;
+        let mut obj_cnt = 0usize;
+        for i in 0..sharp.buffers.obj_id.len() {
+            if sharp.buffers.obj_id[i] == 0 {
+                sky_sharp += sharp.buffers.beauty[i].luminance() as f64;
+                sky_blur += blurred_dim.buffers.beauty[i].luminance() as f64;
+                sky_cnt += 1;
+            } else {
+                obj_sharp += sharp.buffers.beauty[i].luminance() as f64;
+                obj_blur += blurred_dim.buffers.beauty[i].luminance() as f64;
+                obj_cnt += 1;
+            }
+        }
+        assert!(sky_cnt > 100 && obj_cnt > 100);
+        let obj_mean_sharp = obj_sharp / obj_cnt as f64;
+        let obj_mean_blur = obj_blur / obj_cnt as f64;
+        assert!(obj_mean_sharp > 0.05 && obj_mean_sharp.is_finite());
+        // Hero sphere lighting must be invariant to bg_blur / bg_exposure_ev!
+        assert!(
+            (obj_mean_sharp - obj_mean_blur).abs() / obj_mean_sharp < 0.05,
+            "bg_blur/bg_ev must not alter object lighting: sharp={obj_mean_sharp:.4} blur={obj_mean_blur:.4}"
+        );
+        // Sky background must be significantly dimmed (~4x at -2 EV)
+        assert!(
+            sky_blur < sky_sharp * 0.4,
+            "expected dimmed/blurred sky ({sky_blur:.3}) << sharp sky ({sky_sharp:.3})"
+        );
+    }
+
+    #[test]
+    fn gpu_realtime_soft_shadows_and_denoiser_reduce_penumbra_noise() {
+        let Some(ctx) = test_gpu_context() else { return };
+        let mut scene = make_test_scene();
+        scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::splat(0.02));
+        // Raise sphere above floor so a wide overhead area light casts a soft penumbra
+        scene.objects[1].set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.0, 0.0, 1.35)));
+        scene.lights = vec![jolteon_ir::Light::area_rect(
+            "soft_overhead",
+            Vec3::new(0.5, -0.5, 3.6),
+            Vec3::new(0.0, 0.0, 0.0),
+            2.4,
+            2.4,
+            Vec3::ONE,
+            90.0,
+        )];
+        scene.camera.pos = Vec3::new(0.0, -4.5, 2.8);
+        scene.camera.target = Vec3::new(0.0, 0.0, 0.35);
+        scene.camera.fov_y_deg = 42.0;
+
+        let base_cfg = RenderConfig {
+            width: 96,
+            height: 96,
+            engine: RenderEngineKind::Realtime,
+            strict: false,
+            ..RenderConfig::default()
+        };
+        let noisy_1 = render_scene_gpu(
+            &ctx,
+            &scene,
+            &RenderConfig { denoise: jolteon_ir::DenoiseMode::Off, shadow_samples: 1, ..base_cfg },
+        )
+        .expect("1spp noisy soft shadow render");
+        let denoised_1 = render_scene_gpu(
+            &ctx,
+            &scene,
+            &RenderConfig { denoise: jolteon_ir::DenoiseMode::Atrous5x5, shadow_samples: 1, ..base_cfg },
+        )
+        .expect("1spp denoised soft shadow render");
+        let ref_16 = render_scene_gpu(
+            &ctx,
+            &scene,
+            &RenderConfig { denoise: jolteon_ir::DenoiseMode::Off, shadow_samples: 16, ..base_cfg },
+        )
+        .expect("16spp stratified soft shadow ref");
+
+        // Compare floor pixel error (obj_id == floor) against 16-tap ground truth
+        let floor_id = scene.objects[0].id;
+        let mut err_noisy = 0.0f64;
+        let mut err_denoised = 0.0f64;
+        let mut n_floor = 0usize;
+        for i in 0..ref_16.buffers.obj_id.len() {
+            if ref_16.buffers.obj_id[i] == floor_id {
+                let r = ref_16.buffers.beauty[i].luminance() as f64;
+                let a = noisy_1.buffers.beauty[i].luminance() as f64;
+                let b = denoised_1.buffers.beauty[i].luminance() as f64;
+                err_noisy += (a - r).abs();
+                err_denoised += (b - r).abs();
+                n_floor += 1;
+            }
+        }
+        assert!(n_floor > 500);
+        let mae_noisy = err_noisy / n_floor as f64;
+        let mae_denoised = err_denoised / n_floor as f64;
+        eprintln!("Soft shadow floor MAE vs 16-tap ref: raw_1spp={mae_noisy:.4} denoised_1spp={mae_denoised:.4}");
+        assert!(
+            mae_denoised < mae_noisy * 0.75,
+            "penumbra-adaptive shadow denoiser should cut floor MAE by >25%: raw={mae_noisy:.4} denoised={mae_denoised:.4}"
+        );
     }
 }

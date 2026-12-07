@@ -160,11 +160,23 @@ pub fn load(scene: &mut Scene, path: &Path, alias: &str) -> Result<Vec<usize>, S
         ));
     }
     let objects = load_glb_file(scene, &output, alias)?;
+    // Publish any packed/transcoded world HDRI sidecar next to the cached GLB and include it
+    // in the dependency manifest so missing or modified sidecars invalidate the cache cleanly.
+    let mut sidecar_deps: Vec<PathBuf> = Vec::new();
+    for ext in ["exr", "hdr", "pic", "png", "jpg", "jpeg"] {
+        let src = output.with_extension(format!("world.{ext}"));
+        if src.is_file() {
+            let dst = cached.with_extension(format!("world.{ext}"));
+            if std::fs::rename(&src, &dst).is_ok() || dst.is_file() {
+                sidecar_deps.push(std::path::absolute(&dst).unwrap_or(dst));
+            }
+        }
+    }
     // Record external dependency fingerprints (existence, size, mtime) so scenes with
     // external textures or stale authoring paths can still reuse the evaluated GLB safely
     // and invalidate automatically whenever any referenced asset changes.
     let deps_raw = std::fs::read_to_string(job.0.join("deps.txt")).unwrap_or_default();
-    let manifest: String = deps_raw
+    let mut manifest: String = deps_raw
         .lines()
         .filter(|l| !l.is_empty())
         .map(|p| {
@@ -173,6 +185,10 @@ pub fn load(scene: &mut Scene, path: &Path, alias: &str) -> Result<Vec<usize>, S
             fp
         })
         .collect();
+    for sidecar in &sidecar_deps {
+        manifest.push_str(&fingerprint_dep(sidecar));
+        manifest.push('\n');
+    }
     let temp_deps = job.0.join("deps.manifest");
     if std::fs::write(&temp_deps, manifest).is_ok() {
         let _ = std::fs::rename(&temp_deps, &cached_deps);

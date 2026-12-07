@@ -202,7 +202,7 @@ pub fn render_realtime_frame_into(
                 };
 
                 let Some(hit) = intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask) else {
-                    let bg = env.eval_dir(ray.dir);
+                    let bg = env.eval_background(ray.dir);
                     beauty[column] = bg;
                     obj_id[column] = 0;
                     depth[column] = f32::INFINITY;
@@ -241,8 +241,18 @@ pub fn render_realtime_frame_into(
                 roughness[column] = sp.roughness;
                 obj_id[column] = scene.objects[tri.obj_idx as usize].id;
 
-                // Direct lighting: exact BVH shadow ray (key light) + Precomputed Real-Time PBR
+                // Direct lighting: IGN-rotated Vogel-disk / R2 soft BVH shadow rays (key light) + Precomputed Real-Time PBR
                 let shadow_origin = pos + sp.geom_n * 2e-4;
+                let sh_taps = if cfg.shadow_samples > 0 {
+                    cfg.shadow_samples.clamp(1, 16)
+                } else if use_taa {
+                    1
+                } else {
+                    2
+                };
+                let frame_f = (frame_idx & 31) as f32;
+                let ign1 = (52.9829189f32 * (0.06711056f32 * px as f32 + 0.00583715f32 * py as f32 + 0.137f32 * frame_f).fract()).fract();
+                let ign2 = (52.9829189f32 * (0.06711056f32 * (px + 17) as f32 + 0.00583715f32 * (py + 31) as f32 + 0.293f32 * frame_f).fract()).fract();
                 let mut direct = sp.emission;
                 let mut unocc_lum = 0.0f32;
                 let mut occ_lum = 0.0f32;
@@ -251,21 +261,65 @@ pub fn render_realtime_frame_into(
                     let u_lum = c_unocc.luminance();
                     if u_lum <= 1e-5 { continue; }
                     let vis = if li == 0 {
-                        let (l_dir, l_dist) = match light.kind {
-                            LightKind::Sun { .. } => (light.neg_dir, 1e6),
-                            _ => {
-                                let to_l = light.pos - pos;
-                                let d = to_l.len().max(1e-4);
-                                (to_l * (1.0 / d), d)
-                            }
+                        let is_soft = match light.kind {
+                            LightKind::Sun { angular_diameter_rad } => angular_diameter_rad > 1e-4,
+                            LightKind::Point { radius } | LightKind::Spot { radius, .. } | LightKind::AreaDisk { radius, .. } => radius > 1e-4,
+                            LightKind::AreaRect { size_x, size_y, .. } => size_x > 1e-4 || size_y > 1e-4,
                         };
-                        sh_tests += 1;
-                        if bvh.intersect_occluded(&Ray::new(shadow_origin, l_dir, 1e-4, l_dist - 1e-4)) {
-                            sh_hits += 1;
-                            0.0
-                        } else {
-                            1.0
+                        let taps = if is_soft { sh_taps } else { 1 };
+                        let mut lit = 0u32;
+                        for tap in 0..taps {
+                            let (l_dir, l_dist) = match light.kind {
+                                LightKind::Sun { angular_diameter_rad } => {
+                                    if angular_diameter_rad > 1e-4 {
+                                        let r = (((tap as f32 + 0.5) / taps as f32).sqrt()) * (angular_diameter_rad * 0.5).sin();
+                                        let phi = (ign1 + tap as f32 * 0.381966011f32).fract() * std::f32::consts::TAU;
+                                        let d = (light.neg_dir + light.lr * (r * phi.cos()) + light.lu * (r * phi.sin())).normalize();
+                                        (d, 1e6)
+                                    } else {
+                                        (light.neg_dir, 1e6)
+                                    }
+                                }
+                                LightKind::Point { radius } | LightKind::Spot { radius, .. } => {
+                                    let target = if radius > 1e-4 {
+                                        let u1 = (tap as f32 + 0.5) / taps as f32;
+                                        let u2 = (ign1 + tap as f32 * 0.381966011f32).fract();
+                                        let z = 1.0 - 2.0 * u1;
+                                        let r = (1.0 - z * z).max(0.0).sqrt();
+                                        let phi = u2 * std::f32::consts::TAU;
+                                        light.pos + Vec3::new(r * phi.cos(), r * phi.sin(), z) * radius
+                                    } else {
+                                        light.pos
+                                    };
+                                    let to_l = target - pos;
+                                    let d = to_l.len().max(1e-4);
+                                    (to_l * (1.0 / d), d)
+                                }
+                                LightKind::AreaRect { size_x, size_y, .. } => {
+                                    let u1 = (ign1 + tap as f32 * 0.754877666f32).fract() - 0.5;
+                                    let u2 = (ign2 + tap as f32 * 0.569840291f32).fract() - 0.5;
+                                    let target = light.pos + light.lr * (u1 * size_x) + light.lu * (u2 * size_y);
+                                    let to_l = target - pos;
+                                    let d = to_l.len().max(1e-4);
+                                    (to_l * (1.0 / d), d)
+                                }
+                                LightKind::AreaDisk { radius, .. } => {
+                                    let r = (((tap as f32 + 0.5) / taps as f32).sqrt()) * radius;
+                                    let phi = (ign1 + tap as f32 * 0.381966011f32).fract() * std::f32::consts::TAU;
+                                    let target = light.pos + light.lr * (r * phi.cos()) + light.lu * (r * phi.sin());
+                                    let to_l = target - pos;
+                                    let d = to_l.len().max(1e-4);
+                                    (to_l * (1.0 / d), d)
+                                }
+                            };
+                            sh_tests += 1;
+                            if bvh.intersect_occluded(&Ray::new(shadow_origin, l_dir, 1e-4, l_dist - 1e-4)) {
+                                sh_hits += 1;
+                            } else {
+                                lit += 1;
+                            }
                         }
+                        lit as f32 / taps as f32
                     } else {
                         1.0
                     };
@@ -317,7 +371,7 @@ pub fn render_realtime_frame_into(
 
                 if tri.is_shadow_catcher(scene) {
                     let ratio = if unocc_lum > 1e-5 { (occ_lum / unocc_lum).clamp(0.0, 1.0) } else { 1.0 };
-                    let bg = env.eval_dir(ray.dir);
+                    let bg = env.eval_background(ray.dir);
                     if cfg.transparent_bg {
                         beauty[column] = Vec3::ZERO;
                         alpha[column] = 1.0 - ratio;

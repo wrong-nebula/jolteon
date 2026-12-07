@@ -432,7 +432,7 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                 let ray_dir = primary_ray_dir(&scene.camera, x as f32 + 0.5, y as f32 + 0.5, w as f32, h as f32, cam_r, cam_u, cam_f, half_w, half_h);
 
                 if packed == 0 {
-                    let bg = env.eval_dir(ray_dir);
+                    let bg = env.eval_background(ray_dir);
                     beauty[x] = bg;
                     dh_slice[x] = bg;
                     alpha[x] = if cfg.transparent_bg { 0.0 } else { 1.0 };
@@ -523,7 +523,7 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
 
                 if tri.is_shadow_catcher(scene) {
                     let ratio = if unocc_lum > 1e-5 { (occ_lum / unocc_lum).clamp(0.0, 1.0) } else { 1.0 };
-                    let bg = env.eval_dir(ray_dir);
+                    let bg = env.eval_background(ray_dir);
                     if cfg.transparent_bg {
                         beauty[x] = Vec3::ZERO;
                         alpha[x] = (1.0 - ratio).clamp(0.0, 1.0);
