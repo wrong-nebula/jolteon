@@ -791,6 +791,9 @@ fn load_gltf_core<'a>(
             let src = src.as_str().ok_or_else(|| format!("material '{}': jolteon_shader must be text", mat.name))?;
             mat.svm = jolteon_ir::shader::compile(src).map_err(|e| format!("material '{}': {e}", mat.name))?;
         }
+        if let Some(s) = extras.and_then(|e| e.get("jolteon_vertex_color_emission")).and_then(JVal::as_f32) {
+            mat.vcol_emission = s.max(0.0);
+        }
         mat.textures = mtex;
         mat_map.push(scene.add_material(mat));
     }
@@ -828,6 +831,7 @@ fn load_gltf_core<'a>(
         let mut est_t = 0usize;
         let mut has_any_uv = false;
         let mut has_any_tan = false;
+        let mut has_any_col = false;
         for prim in prims {
             if let Some(attrs) = prim.get("attributes") {
                 if let Some(pa) = attrs.get("POSITION").and_then(|v| v.as_usize()) {
@@ -841,12 +845,14 @@ fn load_gltf_core<'a>(
                 }
                 if attrs.get("TEXCOORD_0").is_some() { has_any_uv = true; }
                 if attrs.get("TANGENT").is_some() { has_any_tan = true; }
+                if attrs.get("COLOR_0").is_some() { has_any_col = true; }
             }
         }
         mesh.positions.reserve_exact(est_v);
         mesh.normals.reserve_exact(est_v);
         if has_any_uv { mesh.uvs.reserve_exact(est_v); }
         if has_any_tan { mesh.tangents.reserve_exact(est_v); }
+        if has_any_col { mesh.colors.reserve_exact(est_v); }
         mesh.indices.reserve_exact(est_t);
         mesh.tri_materials.reserve_exact(est_t);
 
@@ -863,6 +869,13 @@ fn load_gltf_core<'a>(
             let nrm_opt = attrs.get("NORMAL").and_then(|v| v.as_usize()).and_then(|a| fetch_accessor_raw(a, 12));
             let uv_opt = attrs.get("TEXCOORD_0").and_then(|v| v.as_usize()).and_then(|a| fetch_accessor_raw(a, 8));
             let tan_opt = attrs.get("TANGENT").and_then(|v| v.as_usize()).and_then(|a| fetch_accessor_raw(a, 16));
+            // COLOR_0: VEC3/VEC4 of float, normalized u8 or normalized u16 (glTF 2.0 §3.7.2.1), stored linear.
+            let col_opt = attrs.get("COLOR_0").and_then(|v| v.as_usize()).and_then(|a| {
+                let acc = accessors.get(a)?;
+                let comps = if acc.get("type").and_then(|t| t.as_str()) == Some("VEC4") { 4 } else { 3 };
+                let csize = match acc.get("componentType").and_then(|v| v.as_usize()).unwrap_or(5126) { 5121 => 1, 5123 => 2, _ => 4 };
+                fetch_accessor_raw(a, comps * csize).map(|r| (r, comps, csize))
+            });
             if uv_opt.is_some() { any_uv = true; }
 
             let base_v = mesh.positions.len() as u32;
@@ -905,6 +918,27 @@ fn load_gltf_core<'a>(
                 while mesh.uvs.len() < mesh.positions.len() {
                     mesh.uvs.push(Vec2::ZERO);
                 }
+            }
+
+            if has_any_col {
+                if mesh.colors.len() < base_v as usize { mesh.colors.resize(base_v as usize, [1.0; 4]); }
+                if let Some(((ref cb, cc, cs, _), comps, csize)) = col_opt {
+                    let cbs: &[u8] = cb;
+                    let rd = |o: usize| -> f32 {
+                        match csize {
+                            1 => cbs[o] as f32 * (1.0 / 255.0),
+                            2 => u16::from_le_bytes([cbs[o], cbs[o + 1]]) as f32 * (1.0 / 65535.0),
+                            _ => f32_le(cbs, o),
+                        }
+                    };
+                    for v in 0..added_v.min(cc) {
+                        let p = v * cs;
+                        if p + comps * csize > cbs.len() { break; }
+                        let a = if comps == 4 { rd(p + 3 * csize) } else { 1.0 };
+                        mesh.colors.push([rd(p), rd(p + csize), rd(p + 2 * csize), a]);
+                    }
+                }
+                mesh.colors.resize(mesh.positions.len(), [1.0; 4]);
             }
 
             if let Some((ref tb, tc, ts, _)) = tan_opt {
@@ -975,6 +1009,7 @@ fn load_gltf_core<'a>(
         }
         if mesh.normals.len() != mesh.positions.len() { mesh.normals.clear(); }
         if mesh.tangents.len() != mesh.positions.len() { mesh.tangents.clear(); }
+        if mesh.colors.len() != mesh.positions.len() { mesh.colors.clear(); }
         (mesh, mname)
     };
 

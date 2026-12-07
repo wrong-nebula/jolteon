@@ -9,6 +9,8 @@ pub struct Mesh {
     pub uvs: Vec<Vec2>,
     /// Optional tangent `[tx, ty, tz, handedness]` (matches glTF `TANGENT` / Hullyeah normal baking).
     pub tangents: Vec<[f32; 4]>,
+    /// Optional per-vertex colour `[r, g, b, a]`, LINEAR (glTF `COLOR_0`); multiplied into the base colour. Empty = none.
+    pub colors: Vec<[f32; 4]>,
     pub indices: Vec<[u32; 3]>,
     /// Per-triangle material index into `Scene::materials`.
     pub tri_materials: Vec<u32>,

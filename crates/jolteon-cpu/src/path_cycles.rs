@@ -929,6 +929,7 @@ fn trace_path_band(
         let front = ray.dir.dot(geom_n) <= 0.0;
         let mat = &scene.materials[tri.mat_idx as usize];
         let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, geom_n, interp_n, tan, uv, front);
+        sp.apply_vertex_color(mat, scene, tri, hit.u, hit.v);
 
         // Apply Beer-Lambert absorption when exiting a volumetric transmissive solid
         if !front && sp.transmission_depth > 1e-4 && sp.transmission_weight > 0.01 {

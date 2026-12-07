@@ -130,6 +130,19 @@ impl SurfacePoint {
         Self::resolve_mode(mat, textures, pos, geom_n, interp_n, tangent, uv, front_face, false)
     }
 
+    /// Multiply the hit's vertex colour (glTF `COLOR_0`, linear) into the base colour. With `Material::vcol_emission > 0`
+    /// the surface also emits that colour at that strength. No-op for meshes without vertex colours.
+    #[inline]
+    pub fn apply_vertex_color(&mut self, mat: &Material, scene: &Scene, tri: &WorldTri, u: f32, v: f32) {
+        let Some(c) = tri.interp_color(scene, u, v) else { return };
+        let rgb = Vec3::new(c[0], c[1], c[2]).clamp(0.0, 1.0);
+        self.base_color = self.base_color * rgb;
+        if mat.vcol_emission > 0.0 {
+            self.emission = rgb * mat.vcol_emission;
+            self.flags |= LOBE_EMISSION;
+        }
+    }
+
     /// Lean Real-Time resolve: bilinear base color, single-texel nearest auxiliary maps, no unused ONB/aniso sqrt.
     #[inline]
     pub fn resolve_realtime(

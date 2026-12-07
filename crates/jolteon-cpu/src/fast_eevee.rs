@@ -442,11 +442,12 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
 
                 let tri_idx = ((packed & 0xFFFF_FFFF) - 1) as usize;
                 let tri = &bvh.tris[tri_idx];
-                let (pos, interp_n, uv, tan, z_dist, front) = reconstruct_vbuf_hit(
+                let (pos, interp_n, uv, tan, z_dist, front, (bu, bv)) = reconstruct_vbuf_hit(
                     scene, tri, ray_o, ray_dir, cam_f,
                 );
                 let mat = &scene.materials[tri.mat_idx as usize];
                 let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, tri.geom_normal(), interp_n, tan, uv, front);
+                sp.apply_vertex_color(mat, scene, tri, bu, bv);
                 let wo = (-ray_dir).normalize();
                 sp.clamp_view_normal(wo);
 
@@ -609,7 +610,7 @@ fn reconstruct_vbuf_hit(
     ray_o: Vec3,
     ray_d: Vec3,
     cam_f: Vec3,
-) -> (Vec3, Vec3, Vec2, [f32; 4], f32, bool) {
+) -> (Vec3, Vec3, Vec2, [f32; 4], f32, bool, (f32, f32)) {
     let (p0, p1, p2) = tri.positions(scene);
     let e1 = p1 - p0;
     let e2 = p2 - p0;
@@ -627,7 +628,7 @@ fn reconstruct_vbuf_hit(
     let (n, uv, tan) = tri.interp_shading(scene, u, v);
     let view_z = (pos - ray_o).dot(cam_f).max(t * 0.1);
     let front = ray_d.dot(tri.geom_normal()) <= 0.0;
-    (pos, n, uv, tan, view_z, front)
+    (pos, n, uv, tan, view_z, front, (u, v))
 }
 
 /// Evaluate analytical direct lighting (with LTC polygonal softboxes & Blender 4.5 Shadow Terminator Bias).

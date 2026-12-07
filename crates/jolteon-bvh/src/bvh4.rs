@@ -92,6 +92,18 @@ impl WorldTri {
         )
     }
 
+    /// Interpolated linear vertex colour (glTF `COLOR_0`) at barycentric `(u, v)`; `None` when the mesh has none.
+    #[inline]
+    pub fn interp_color(&self, scene: &Scene, u: f32, v: f32) -> Option<[f32; 4]> {
+        let obj = &scene.objects[self.obj_idx as usize];
+        let mesh = &scene.meshes[obj.mesh_idx];
+        if mesh.colors.is_empty() { return None; }
+        let [i0, i1, i2] = mesh.indices[self.local_tri_idx as usize];
+        let (c0, c1, c2) = (mesh.colors.get(i0 as usize)?, mesh.colors.get(i1 as usize)?, mesh.colors.get(i2 as usize)?);
+        let wb = (1.0 - u - v).max(0.0);
+        Some(std::array::from_fn(|k| c0[k] * wb + c1[k] * u + c2[k] * v))
+    }
+
     /// Fast world-space shading normal + UV fetch (skips tangent fetch/transform when no normal map is used).
     #[inline]
     pub fn interp_normal_uv(&self, scene: &Scene, u: f32, v: f32) -> (Vec3, Vec2) {

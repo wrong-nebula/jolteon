@@ -291,7 +291,9 @@ pub fn render_scene_streaming_png<W: std::io::Write>(
                     let pos = ray.at(hit.t);
                     let (n, uv, tan) = tri.interp_shading(scene, hit.u, hit.v);
                     let gn = tri.geom_normal();
-                    let sp = SurfacePoint::resolve(&scene.materials[tri.mat_idx as usize], &scene.textures, pos, gn, n, tan, uv, ray.dir.dot(gn) <= 0.0);
+                    let mat = &scene.materials[tri.mat_idx as usize];
+                    let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, gn, n, tan, uv, ray.dir.dot(gn) <= 0.0);
+                    sp.apply_vertex_color(mat, scene, tri, hit.u, hit.v);
                     baked_env.eval_irradiance_sh(sp.shading_n) * sp.base_color * INV_PI + sp.emission
                 } else {
                     baked_env.eval_dir(ray.dir)

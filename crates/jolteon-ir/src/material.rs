@@ -249,6 +249,8 @@ pub struct Material {
     pub textures: MaterialTextures,
     pub svm: Vec<SvmOp>,
     pub svm_consts: Vec<f32>,
+    /// > 0: the surface emits its own vertex colour (`COLOR_0`) at this strength (e.g. "Neon" parts).
+    pub vcol_emission: f32,
 }
 
 impl Default for Material {
@@ -261,6 +263,7 @@ impl Default for Material {
             textures: MaterialTextures::new(),
             svm: Vec::new(),
             svm_consts: Vec::new(),
+            vcol_emission: 0.0,
         }
     }
 }
@@ -274,6 +277,7 @@ impl Material {
             textures: MaterialTextures::new(),
             svm: Vec::new(),
             svm_consts: Vec::new(),
+            vcol_emission: 0.0,
         }
     }
 
