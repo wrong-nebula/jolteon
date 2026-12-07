@@ -395,7 +395,7 @@ pub fn render_realtime_frame_into(
 
     // Pass 2: Ultra-Fast Quarter-Res 4-Tap Horizon GTAO + Jimenez Multi-Bounce AO + Lagarde Specular AO
     if cfg.ssilvb_enabled && w >= 16 && h >= 16 {
-        apply_fast_gtao_quarter(buf, &history.scratch_pos, &history.scratch_z, scene.camera.pos, w, h, frame_idx);
+        apply_fast_gtao_quarter(buf, &history.scratch_pos, &history.scratch_z, &scene.camera, w, h, frame_idx);
     }
 
     // Pass 2B: Single-scattering shadowed volumetric fog & god rays (zero overhead when density == 0)
@@ -753,11 +753,17 @@ fn apply_fast_gtao_quarter(
     buf: &mut RenderBuffers,
     world_pos: &[Vec3],
     view_z: &[f32],
-    cam_pos: Vec3,
+    cam: &Camera,
     w: usize,
     h: usize,
     frame_idx: u32,
 ) {
+    let cam_pos = cam.pos;
+    // Ortho cameras look along one fixed direction (no single eye point).
+    let ortho_view = match cam.projection {
+        CameraProjection::Orthographic { .. } => Some(-cam.basis().2),
+        CameraProjection::Perspective => None,
+    };
     let hw = (w / 2).max(1);
     let hh = (h / 2).max(1);
     let mut ao_half = vec![Vec3::ONE; hw * hh];
@@ -798,7 +804,7 @@ fn apply_fast_gtao_quarter(
             }
             let ao = (1.0 - occ * 0.24).clamp(0.30, 1.0);
             let mb = multi_bounce_ao(ao, albedo[idx]);
-            let nv = n.dot((cam_pos - p).normalize()).clamp(0.05, 1.0);
+            let nv = n.dot(ortho_view.unwrap_or_else(|| (cam_pos - p).normalize())).clamp(0.05, 1.0);
             let r = roughness[idx].clamp(0.05, 1.0);
             let s_ao = compute_specular_ao(nv, ao, r);
             row[hx] = mb.lerp(Vec3::splat(s_ao), (1.0 - r).clamp(0.0, 0.7));

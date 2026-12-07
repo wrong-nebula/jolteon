@@ -275,8 +275,17 @@ pub fn render_scene_streaming_png<W: std::io::Write>(
             let ndc_y = 1.0 - 2.0 * ((py as f32 + 0.5) / 64.0) + 2.0 * scene.camera.shift_y;
             for px in 0..64usize {
                 let ndc_x = 2.0 * ((px as f32 + 0.5) / 64.0) - 1.0 + 2.0 * scene.camera.shift_x;
-                let dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
-                let ray = Ray::new(scene.camera.pos, dir, scene.camera.z_near, scene.camera.z_far);
+                let ray = match scene.camera.projection {
+                    CameraProjection::Orthographic { ortho_scale } => {
+                        let hw = ortho_scale * 0.5;
+                        let hh = hw / aspect.max(0.01);
+                        Ray::new(scene.camera.pos + cam_r * (ndc_x * hw) + cam_u * (ndc_y * hh), cam_f, scene.camera.z_near, scene.camera.z_far)
+                    }
+                    CameraProjection::Perspective => {
+                        let dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
+                        Ray::new(scene.camera.pos, dir, scene.camera.z_near, scene.camera.z_far)
+                    }
+                };
                 let col = if let Some(hit) = intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask) {
                     let tri = &bvh.tris[hit.tri_idx as usize];
                     let pos = ray.at(hit.t);

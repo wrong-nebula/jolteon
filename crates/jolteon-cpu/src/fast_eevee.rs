@@ -429,7 +429,7 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
             for x in 0..w {
                 let idx = y * w + x;
                 let packed = vbuf[idx].load(Ordering::Relaxed);
-                let ray_dir = primary_ray_dir(&scene.camera, x as f32 + 0.5, y as f32 + 0.5, w as f32, h as f32, cam_r, cam_u, cam_f, half_w, half_h);
+                let (ray_o, ray_dir) = primary_ray(&scene.camera, x as f32 + 0.5, y as f32 + 0.5, w as f32, h as f32, cam_r, cam_u, cam_f, half_w, half_h);
 
                 if packed == 0 {
                     let bg = env.eval_background(ray_dir);
@@ -443,7 +443,7 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                 let tri_idx = ((packed & 0xFFFF_FFFF) - 1) as usize;
                 let tri = &bvh.tris[tri_idx];
                 let (pos, interp_n, uv, tan, z_dist, front) = reconstruct_vbuf_hit(
-                    scene, tri, scene.camera.pos, ray_dir, cam_f,
+                    scene, tri, ray_o, ray_dir, cam_f,
                 );
                 let mat = &scene.materials[tri.mat_idx as usize];
                 let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, tri.geom_normal(), interp_n, tan, uv, front);
@@ -576,7 +576,7 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
 }
 
 #[inline(always)]
-fn primary_ray_dir(
+fn primary_ray(
     cam: &Camera,
     px: f32,
     py: f32,
@@ -587,10 +587,18 @@ fn primary_ray_dir(
     f: Vec3,
     half_w: f32,
     half_h: f32,
-) -> Vec3 {
+) -> (Vec3, Vec3) {
     let ndc_x = 2.0 * (px / w) - 1.0 + 2.0 * cam.shift_x;
     let ndc_y = 1.0 - 2.0 * (py / h) + 2.0 * cam.shift_y;
-    (f + r * (ndc_x * half_w) + u * (ndc_y * half_h)).normalize()
+    match cam.projection {
+        // Ortho: parallel rays, one origin per pixel on the camera plane (the rasterizer already projects this way).
+        CameraProjection::Orthographic { ortho_scale } => {
+            let hw = ortho_scale * 0.5;
+            let hh = hw / (w / h.max(1.0)).max(0.01);
+            (cam.pos + r * (ndc_x * hw) + u * (ndc_y * hh), f)
+        }
+        CameraProjection::Perspective => (cam.pos, (f + r * (ndc_x * half_w) + u * (ndc_y * half_h)).normalize()),
+    }
 }
 
 /// Analytic V-Buffer ray-triangle reconstruction (exact perspective-correct barycentrics & depth).
@@ -953,7 +961,10 @@ fn apply_selective_ssr(
             if obj_id[idx] == 0 || roughness[idx] >= 0.35 { continue; }
             let p = world_pos[idx];
             let n = normal[idx];
-            let v = (cam.pos - p).normalize();
+            let v = match cam.projection {
+                CameraProjection::Orthographic { .. } => -cam.basis().2,
+                CameraProjection::Perspective => (cam.pos - p).normalize(),
+            };
             let r = (-v).reflect(n).normalize();
             let step = (view_z[idx] * 0.035).clamp(0.02, 0.25);
             let mut hit_col = None;
