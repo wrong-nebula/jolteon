@@ -158,19 +158,45 @@ pub fn sample_uniform_sphere(u: Vec2) -> jolteon_ir::Vec3 {
     jolteon_ir::Vec3::new(r * phi.cos(), r * phi.sin(), z)
 }
 
-/// Zero-dependency parallel work distributor using `std::thread::scope` (sequential on `wasm32`).
+/// Thread count for wasm32+atomics builds (set by the host via `jolteon_set_threads`; 0/1 = sequential).
+pub static WASM_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// Sets the worker count used by `parallel_for_chunks` on threaded wasm builds.
+pub fn set_wasm_threads(n: usize) {
+    WASM_THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Zero-dependency parallel work distributor using `std::thread::scope` (sequential on `wasm32` without atomics).
 pub fn parallel_for_chunks<F>(count: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
     if count == 0 { return; }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
     {
         for i in 0..count { f(i); }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
     {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        // wasm threads are pooled host workers: a parallel call made from inside another parallel region
+        // (e.g. a lazy LUT built on first use inside a render tile) runs sequentially instead of nesting.
+        #[cfg(target_arch = "wasm32")]
+        static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        #[cfg(target_arch = "wasm32")]
+        let threads = if ACTIVE.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            WASM_THREADS.load(Ordering::Relaxed).max(1).min(count)
+        } else {
+            for i in 0..count { f(i); }
+            return;
+        };
+        #[cfg(target_arch = "wasm32")]
+        struct Release;
+        #[cfg(target_arch = "wasm32")]
+        impl Drop for Release { fn drop(&mut self) { ACTIVE.store(false, std::sync::atomic::Ordering::Release); } }
+        #[cfg(target_arch = "wasm32")]
+        let _release = Release;
+        #[cfg(not(target_arch = "wasm32"))]
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)

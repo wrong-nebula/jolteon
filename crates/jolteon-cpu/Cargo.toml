@@ -8,3 +8,7 @@ description = "Zero-dependency Tier 1 CPU/WASM EEVEE-Lite + Cycles-Lite renderer
 [dependencies]
 jolteon-ir = { path = "../jolteon-ir" }
 jolteon-bvh = { path = "../jolteon-bvh" }
+
+[features]
+# Threaded wasm builds (wasm32-wasip1-threads): parallel_for_chunks uses std::thread on wasm too.
+wasm-threads = []

@@ -12,3 +12,9 @@ crate-type = ["cdylib"]
 jolteon-ir = { path = "../jolteon-ir" }
 jolteon-cpu = { path = "../jolteon-cpu" }
 jolteon-dsl = { path = "../jolteon-dsl" }
+
+[features]
+threads = ["jolteon-cpu/wasm-threads"]
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+libm = "0.2.16"

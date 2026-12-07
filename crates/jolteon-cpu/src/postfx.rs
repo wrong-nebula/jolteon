@@ -189,12 +189,21 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
 
     for pass in 0..passes {
         let step = 1i32 << pass;
-        for y in 0..h {
+        {
+        // Rows are independent within a pass (read ping, write one pong row): run them in parallel.
+        let buf: &RenderBuffers = &*buf;
+        let (ping, var_ping) = (&ping, &var_ping);
+        let pong_plane = crate::sampler::PixelPlane::new(&mut pong);
+        let var_plane = crate::sampler::PixelPlane::new(&mut var_pong);
+        parallel_for_chunks(h, |y| {
+            // SAFETY: each row index y is visited exactly once, rows do not overlap.
+            let pong_row = unsafe { pong_plane.span(y * w, w) };
+            let var_row = unsafe { var_plane.span(y * w, w) };
             for x in 0..w {
                 let idx = y * w + x;
                 if buf.bypass_denoise[idx] || buf.obj_id[idx] == 0 {
-                    pong[idx] = ping[idx];
-                    var_pong[idx] = var_ping[idx];
+                    pong_row[x] = ping[idx];
+                    var_row[x] = var_ping[idx];
                     continue;
                 }
                 let cp = ping[idx];
@@ -256,13 +265,14 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
                 }
 
                 if sum_w > 1e-6 {
-                    pong[idx] = sum_c / sum_w;
-                    var_pong[idx] = sum_v / (sum_w * sum_w);
+                    pong_row[x] = sum_c / sum_w;
+                    var_row[x] = sum_v / (sum_w * sum_w);
                 } else {
-                    pong[idx] = cp;
-                    var_pong[idx] = var_ping[idx];
+                    pong_row[x] = cp;
+                    var_row[x] = var_ping[idx];
                 }
             }
+        });
         }
         core::mem::swap(&mut ping, &mut pong);
         core::mem::swap(&mut var_ping, &mut var_pong);

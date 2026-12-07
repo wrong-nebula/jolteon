@@ -69,6 +69,23 @@ pub extern "C" fn jolteon_result_is_err() -> u32 {
     STATE.with(|s| s.borrow().result_is_err)
 }
 
+/// wasi-libc's C libm (powf/expf/...) runs ~2x slower here than the Rust libm the zero-import build gets
+/// from compiler-builtins (measured: powf+expf = 49% of a c34 render). Route the C symbols to the Rust port.
+#[cfg(target_os = "wasi")]
+mod rust_libm {
+    macro_rules! f1 { ($($n:ident),*) => { $( #[no_mangle] pub extern "C" fn $n(x: f32) -> f32 { libm::$n(x) } )* } }
+    macro_rules! f2 { ($($n:ident),*) => { $( #[no_mangle] pub extern "C" fn $n(x: f32, y: f32) -> f32 { libm::$n(x, y) } )* } }
+    f1!(expf, exp2f, logf, log2f, sinf, cosf, tanf, atanf, acosf, asinf);
+    f2!(powf, atan2f, fmodf);
+}
+
+/// Threaded builds only: number of render threads (1 = sequential). Returns the value set.
+#[no_mangle]
+pub extern "C" fn jolteon_set_threads(n: u32) -> u32 {
+    jolteon_cpu::sampler::set_wasm_threads(n as usize);
+    jolteon_cpu::sampler::WASM_THREADS.load(std::sync::atomic::Ordering::Relaxed) as u32
+}
+
 #[no_mangle]
 pub extern "C" fn jolteon_spec(gbnf: u32) -> u32 {
     STATE.with(|s| s.borrow_mut().set_ok_str(if gbnf != 0 { gbnf_grammar() } else { spec_text() }))
