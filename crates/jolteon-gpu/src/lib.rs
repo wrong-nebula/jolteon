@@ -1129,6 +1129,7 @@ mod imp {
                     audit_cfg.height = rh;
                     let t_aud0 = Instant::now();
                     let audit_rgba = postfx::resolve_to_rgba8(&rb, cfg.tonemap, cfg.exposure_ev, cfg.auto_exposure, cfg.transparent_bg);
+                    oracle::estimate_light_energy_from_gbuffer(scene, &baked_env, &mut rb);
                     let audit = oracle::audit_render_no_bvh(scene, &rb, &audit_rgba, &audit_cfg, elapsed_ms);
                     if prof {
                         eprintln!(
@@ -1250,6 +1251,7 @@ mod imp {
             None
         };
         let audit_slice = resized_audit.as_deref().unwrap_or(&rgba8);
+        oracle::estimate_light_energy_from_gbuffer(scene, &baked_env, &mut buffers);
         let audit = oracle::audit_render_no_bvh(scene, &buffers, audit_slice, &audit_cfg, elapsed_ms);
         if prof {
             eprintln!(

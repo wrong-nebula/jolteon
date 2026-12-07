@@ -934,6 +934,55 @@ pub fn apply_fxaa_rgba8(rgba: &mut [u8], width: u32, height: u32) {
 // Stage 1 Spike B: Unified CPU BVH4 Ray-Realtime Kernel (O(pixels * log N_tris))
 // ============================================================================
 
+/// Point-sampled `(wi, dist, radiance)` from an analytic light at `pos` (`None` if it cannot reach `pos`).
+#[inline]
+pub(crate) fn light_incidence(light: &Light, pos: Vec3) -> Option<(Vec3, f32, Vec3)> {
+    let out = match light.kind {
+        LightKind::Sun { .. } => ((-light.dir).normalize(), 1e6, light.color * light.power),
+        LightKind::Point { .. } => {
+            let to_l = light.pos - pos;
+            let d2 = to_l.len_sq().max(1e-6);
+            let d = d2.sqrt();
+            (to_l * (1.0 / d), d, light.radiance() / d2)
+        }
+        LightKind::Spot { outer_angle_rad, blend, .. } => {
+            let to_l = light.pos - pos;
+            let d2 = to_l.len_sq().max(1e-6);
+            let d = d2.sqrt();
+            let wi = to_l * (1.0 / d);
+            let cos_s = (-wi).dot(light.dir.normalize());
+            let cos_o = (outer_angle_rad * 0.5).cos();
+            let cos_i = (outer_angle_rad * 0.5 * (1.0 - blend.clamp(0.0, 0.99))).cos();
+            let fall = ((cos_s - cos_o) / (cos_i - cos_o).max(1e-4)).clamp(0.0, 1.0);
+            if fall <= 0.0 { return None; }
+            (wi, d, (light.radiance() / d2) * (fall * fall))
+        }
+        LightKind::AreaRect { size_x, size_y, .. } => {
+            let (_, _, ln) = light.area_frame();
+            let to_l = light.pos - pos;
+            let d2 = to_l.len_sq().max(1e-6);
+            let d = d2.sqrt();
+            let wi = to_l * (1.0 / d);
+            let cos_l = (-wi).dot(ln);
+            if cos_l <= 1e-4 { return None; }
+            let area = (size_x * size_y).max(1e-6);
+            (wi, d, light.radiance() * (area * cos_l / d2))
+        }
+        LightKind::AreaDisk { radius, .. } => {
+            let (_, _, ln) = light.area_frame();
+            let to_l = light.pos - pos;
+            let d2 = to_l.len_sq().max(1e-6);
+            let d = d2.sqrt();
+            let wi = to_l * (1.0 / d);
+            let cos_l = (-wi).dot(ln);
+            if cos_l <= 1e-4 { return None; }
+            let area = (PI * radius * radius).max(1e-6);
+            (wi, d, light.radiance() * (area * cos_l / d2))
+        }
+    };
+    Some(out)
+}
+
 /// Fast physically-based shading of a single BVH hit using direct analytical lights
 /// (exact BVH shadow rays) + SH diffuse / prefiltered specular IBL + optional short-range AO rays.
 /// Shared by Spike A (`oracle::probe_audit`) and Spike B (`render_realtime_ray_prototype`).
@@ -966,49 +1015,7 @@ pub fn shade_bvh_hit_fast(
 
     // 1. Direct analytical lights with exact BVH shadow rays
     for (li, light) in scene.lights.iter().enumerate() {
-        let (wi, dist, rad) = match light.kind {
-            LightKind::Sun { .. } => ((-light.dir).normalize(), 1e6, light.color * light.power),
-            LightKind::Point { .. } => {
-                let to_l = light.pos - pos;
-                let d2 = to_l.len_sq().max(1e-6);
-                let d = d2.sqrt();
-                (to_l * (1.0 / d), d, light.radiance() / d2)
-            }
-            LightKind::Spot { outer_angle_rad, blend, .. } => {
-                let to_l = light.pos - pos;
-                let d2 = to_l.len_sq().max(1e-6);
-                let d = d2.sqrt();
-                let wi = to_l * (1.0 / d);
-                let cos_s = (-wi).dot(light.dir.normalize());
-                let cos_o = (outer_angle_rad * 0.5).cos();
-                let cos_i = (outer_angle_rad * 0.5 * (1.0 - blend.clamp(0.0, 0.99))).cos();
-                let fall = ((cos_s - cos_o) / (cos_i - cos_o).max(1e-4)).clamp(0.0, 1.0);
-                if fall <= 0.0 { continue; }
-                (wi, d, (light.radiance() / d2) * (fall * fall))
-            }
-            LightKind::AreaRect { size_x, size_y, .. } => {
-                let (_, _, ln) = light.area_frame();
-                let to_l = light.pos - pos;
-                let d2 = to_l.len_sq().max(1e-6);
-                let d = d2.sqrt();
-                let wi = to_l * (1.0 / d);
-                let cos_l = (-wi).dot(ln);
-                if cos_l <= 1e-4 { continue; }
-                let area = (size_x * size_y).max(1e-6);
-                (wi, d, light.radiance() * (area * cos_l / d2))
-            }
-            LightKind::AreaDisk { radius, .. } => {
-                let (_, _, ln) = light.area_frame();
-                let to_l = light.pos - pos;
-                let d2 = to_l.len_sq().max(1e-6);
-                let d = d2.sqrt();
-                let wi = to_l * (1.0 / d);
-                let cos_l = (-wi).dot(ln);
-                if cos_l <= 1e-4 { continue; }
-                let area = (PI * radius * radius).max(1e-6);
-                (wi, d, light.radiance() * (area * cos_l / d2))
-            }
-        };
+        let Some((wi, dist, rad)) = light_incidence(light, pos) else { continue };
         let ndl = sp.shading_n.dot(wi);
         if ndl <= 1e-5 { continue; }
         let f = crate::bsdf::eval_bsdf(&sp, wo, wi);
