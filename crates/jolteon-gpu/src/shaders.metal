@@ -513,6 +513,28 @@ inline bool hw_occluded(
 }
 
 // ── Environment Evaluation & 2D CDF Importance Sampling ──────────────────────
+inline float3 sample_env_equirect(
+    float u,
+    float v,
+    uint off,
+    uint w,
+    uint h,
+    device const float4* env_pix
+) {
+    float fx = u * float(w) - 0.5f;
+    float fy = v * float(h) - 0.5f;
+    int x0 = int(floor(fx));
+    int y0 = clamp(int(floor(fy)), 0, int(h) - 1);
+    int y1 = min(y0 + 1, int(h) - 1);
+    uint ix0 = uint(((x0 % int(w)) + int(w)) % int(w));
+    uint ix1 = (ix0 + 1u) % w;
+    float tx = fx - float(x0);
+    float ty = clamp(fy - float(y0), 0.0f, 1.0f);
+    float3 c0 = mix(env_pix[off + uint(y0) * w + ix0].xyz, env_pix[off + uint(y0) * w + ix1].xyz, tx);
+    float3 c1 = mix(env_pix[off + uint(y1) * w + ix0].xyz, env_pix[off + uint(y1) * w + ix1].xyz, tx);
+    return mix(c0, c1, ty);
+}
+
 inline float3 eval_env_dir(
     float3 dir,
     device const GpuEnvHeader& eh,
@@ -525,18 +547,69 @@ inline float3 eval_env_dir(
     float u = phi * (1.0f / TAU);
     u -= floor(u);
     float v = acos(clamp(dir.z, -1.0f, 1.0f)) * INV_PI;
-    float fx = u * float(w) - 0.5f;
-    float fy = v * float(h) - 0.5f;
-    int x0 = int(floor(fx));
-    int y0 = clamp(int(floor(fy)), 0, int(h) - 1);
-    int y1 = min(y0 + 1, int(h) - 1);
-    uint ix0 = uint(((x0 % int(w)) + int(w)) % int(w));
-    uint ix1 = (ix0 + 1u) % w;
-    float tx = fx - float(x0);
-    float ty = clamp(fy - float(y0), 0.0f, 1.0f);
-    float3 c0 = mix(env_pix[uint(y0) * w + ix0].xyz, env_pix[uint(y0) * w + ix1].xyz, tx);
-    float3 c1 = mix(env_pix[uint(y1) * w + ix0].xyz, env_pix[uint(y1) * w + ix1].xyz, tx);
-    return mix(c0, c1, ty);
+    return sample_env_equirect(u, v, 0u, w, h, env_pix);
+}
+
+inline float3 eval_env_mip(
+    float3 dir,
+    float roughness,
+    device const GpuEnvHeader& eh,
+    device const float4* env_pix
+) {
+    uint num_mips = eh.mip_info.w;
+    if (num_mips <= 1u || eh.mip_info.y == 0u || eh.mip_info.z == 0u || roughness <= 1e-4f) {
+        return eval_env_dir(dir, eh, env_pix);
+    }
+    float rot = as_type<float>(eh.dims.w);
+    float phi = atan2(dir.y, dir.x) + rot;
+    float u = phi * (1.0f / TAU);
+    u -= floor(u);
+    float v = acos(clamp(dir.z, -1.0f, 1.0f)) * INV_PI;
+
+    float lod = clamp(roughness, 0.0f, 1.0f) * float(num_mips - 1u);
+    uint m0 = min(uint(floor(lod)), num_mips - 1u);
+    uint m1 = min(m0 + 1u, num_mips - 1u);
+    float t = lod - float(m0);
+
+    uint off = eh.mip_info.x;
+    uint mw = eh.mip_info.y;
+    uint mh = eh.mip_info.z;
+    for (uint i = 0u; i < m0; ++i) {
+        off += mw * mh;
+        mw = max(mw >> 1u, 8u);
+        mh = max(mh >> 1u, 4u);
+    }
+    float3 c0 = (m0 == 0u && eh.dims.x > eh.mip_info.y && roughness < 0.12f)
+        ? mix(sample_env_equirect(u, v, 0u, eh.dims.x, eh.dims.y, env_pix),
+              sample_env_equirect(u, v, off, mw, mh, env_pix),
+              roughness * (1.0f / 0.12f))
+        : sample_env_equirect(u, v, off, mw, mh, env_pix);
+    if (m1 == m0 || t <= 1e-4f) return c0;
+    uint off1 = off + mw * mh;
+    uint mw1 = max(mw >> 1u, 8u);
+    uint mh1 = max(mh >> 1u, 4u);
+    float3 c1 = sample_env_equirect(u, v, off1, mw1, mh1, env_pix);
+    return mix(c0, c1, t);
+}
+
+inline float3 eval_env_bg(
+    float3 dir,
+    device const GpuEnvHeader& eh,
+    device const float4* env_pix
+) {
+    float blur = as_type<float>(eh._pad.x);
+    float bg_scale = as_type<float>(eh._pad.y);
+    float3 c = (blur <= 1e-4f) ? eval_env_dir(dir, eh, env_pix) : eval_env_mip(dir, blur, eh, env_pix);
+    return c * bg_scale;
+}
+
+inline float3 env_brdf_approx(float3 f0, float roughness, float nov) {
+    const float4 c0 = float4(-1.0f, -0.0275f, -0.572f, 0.022f);
+    const float4 c1 = float4(1.0f, 0.0425f, 1.04f, -0.04f);
+    float4 r = roughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28f * nov)) * r.x + r.y;
+    float2 ab = float2(-1.04f, 1.04f) * a004 + r.zw;
+    return clamp(f0 * ab.x + ab.y, float3(0.0f), float3(1.0f));
 }
 
 inline float3 eval_env_sh(float3 n, device const GpuEnvHeader& eh) {
@@ -1231,6 +1304,24 @@ inline float2 project_prev_mv(float3 pos, uint2 gid, thread const GpuFrameParams
     return (prev_uv - curr_uv) * float2(w, h);
 }
 
+inline float2 vogel_light_uv(int kind, uint s, uint n, float ign1, float ign2) {
+    if (kind == 3 || kind == 5) {
+        // R2 quasi-random blue-noise stratification for rectangular area lights
+        return fract(float2(ign1, ign2) + float(s) * float2(0.754877666f, 0.569840291f));
+    }
+    // Golden-angle Vogel disk / Fibonacci sphere for radial lights (sun, point, spot, disk)
+    float r_sq = (float(s) + 0.5f) / float(max(n, 1u));
+    float phi = fract(ign1 + float(s) * 0.381966011f);
+    return float2(r_sq, phi);
+}
+
+inline float light_soft_radius(GpuLight l) {
+    int kind = int(l.pos_kind.w + 0.5f);
+    if (kind == 0) return sin(l.extra.x * 0.5f); // sun half-angle sine
+    if (kind == 1 || kind == 2 || kind == 4) return l.up_sx.w; // sphere or disk radius (m)
+    return 0.5f * sqrt(l.up_sx.w * l.up_sx.w + l.color_sy.w * l.color_sy.w); // rect half-diagonal (m)
+}
+
 kernel void kernel_realtime(
     instance_acceleration_structure accel [[buffer(0)]],
     device const GpuVertex* verts [[buffer(1)]],
@@ -1248,6 +1339,8 @@ kernel void kernel_realtime(
     device float4* history_hdr [[buffer(13)]],
     device float2* mv_buf [[buffer(14)]],
     device const uint4* shader_ops [[buffer(15)]],
+    device half4* shadow_vis_out [[buffer(16)]],
+    device half4* direct_unocc_out [[buffer(17)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     GpuFrameParams fp = *fp_ptr;
@@ -1263,7 +1356,7 @@ kernel void kernel_realtime(
     GpuPixelOut po;
     bool has_mask = (fp.opts.x & 2u) != 0u;
     if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, fp.cam_pos_near.w, fp.cam_fwd_far.w, hit)) {
-        float3 bg = eval_env_dir(ray_d, *env_hdr, env_pix);
+        float3 bg = eval_env_bg(ray_d, *env_hdr, env_pix);
         po.beauty_alpha = float4(bg, fp.opts.y != 0u ? 0.0f : 1.0f);
         po.albedo_rough = float4(1.0f);
         po.normal_depth = float4(0.0f, 0.0f, 0.0f, 1e30f);
@@ -1271,6 +1364,8 @@ kernel void kernel_realtime(
         out_buf[idx] = po;
         history_hdr[idx] = float4(bg, 1e30f);
         mv_buf[idx] = project_prev_mv(ray_o + ray_d * 1000.0f, gid, fp);
+        shadow_vis_out[idx] = half4(1.0h, 1.0h, 1.0h, 0.0h);
+        direct_unocc_out[idx] = half4(0.0h);
         return;
     }
 
@@ -1278,38 +1373,78 @@ kernel void kernel_realtime(
     float3 wo = normalize(-ray_d);
     float3 sh_o = sp.pos + sp.geom_n * 2e-4f;
 
-    // Direct lights with hardware ray-traced soft shadows (exact when <= 16 lights; 4-tap Power-CDF when > 16)
-    float3 direct = sp.emission;
+    // Screen-space Interleaved Gradient Noise (IGN) with temporal frame offset for blue-noise soft shadows + RTAO
+    float frame_f = float(fp.flags_seed.w & 31u);
+    float ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y) + 0.137f * frame_f));
+    float ign2 = fract(52.9829189f * fract(0.06711056f * float(gid.x + 17u) + 0.00583715f * float(gid.y + 31u) + 0.293f * frame_f));
+
+    // Direct lights with IGN Vogel-disk soft shadows + physical contact-hardening blocker distance
+    float3 direct_occ = float3(0.0f);
+    float3 direct_unocc = float3(0.0f);
     uint n_lights = fp.flags_seed.y;
+    uint sh_spp = clamp(uint(fp.aperture_scale.y + 0.5f), 1u, 16u);
+    float inv_sh_spp = 1.0f / float(sh_spp);
+    float px_per_m = float(h) / max(2.0f * hit.t * fp.cam_up_hh.w, 1e-4f);
+    float penumbra_px = 0.0f;
     float sh_occ_sum = 0.0f;
     float sh_den = 0.0f;
     uint loop_n = (n_lights <= 16u) ? n_lights : 4u;
     for (uint ti = 0u; ti < loop_n; ++ti) {
         uint li = (n_lights <= 16u) ? ti : pick_light_cdf(lights, n_lights, rng_f32(rng));
         float weight_mul = (n_lights <= 16u) ? 1.0f : (0.25f / max(lights[li].cdf_info.x, 1e-6f));
-        float3 wi, lrad;
-        float ldist, lpdf;
-        bool is_d;
-        float2 u = float2(rng_f32(rng), rng_f32(rng));
-        if (sample_gpu_light(lights[li], sp.pos, u, wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) {
-            float ndl = dot(sp.n, wi);
-            if (ndl > 1e-4f && max(max(lrad.x, lrad.y), lrad.z) * ndl > 1e-3f) {
-                sh_den += 1.0f;
-                bool occ = hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f);
-                if (!occ) {
+        GpuLight l = lights[li];
+        int lkind = int(l.pos_kind.w + 0.5f);
+        float soft_r = light_soft_radius(l);
+        // Only trace multiple stratified rays when the light actually has finite size (`soft_r > 1e-4`)
+        uint l_taps = (soft_r > 1e-4f) ? sh_spp : 1u;
+        float inv_taps = 1.0f / float(l_taps);
+        // Measure exact blocker hit distance for contact hardening on primary soft lights
+        bool measure_blocker = (soft_r > 1e-4f) && (n_lights <= 4u || ti < 2u);
+        float l_ign1 = fract(ign + float(ti) * 0.61803399f);
+        float l_ign2 = fract(ign2 + float(ti) * 0.32471796f);
+
+        for (uint tap = 0u; tap < l_taps; ++tap) {
+            float3 wi, lrad;
+            float ldist, lpdf;
+            bool is_d;
+            float2 u = vogel_light_uv(lkind, tap, l_taps, l_ign1, l_ign2);
+            if (sample_gpu_light(l, sp.pos, u, wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) {
+                float ndl = dot(sp.n, wi);
+                if (ndl > 1e-4f && max(max(lrad.x, lrad.y), lrad.z) * ndl > 1e-3f) {
                     float3 f = eval_bsdf_pbr(sp, wo, wi);
-                    direct += f * lrad * ((ndl * weight_mul) / max(lpdf, 1e-5f));
-                } else {
-                    sh_occ_sum += 1.0f;
+                    float3 contrib = f * lrad * ((ndl * weight_mul * inv_taps) / max(lpdf, 1e-5f));
+                    direct_unocc += contrib;
+                    sh_den += inv_taps;
+                    bool occ;
+                    if (measure_blocker) {
+                        HitInfo bhit;
+                        occ = hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f, bhit, true);
+                        if (occ) {
+                            float r_world = (lkind == 0)
+                                ? (bhit.t * soft_r)
+                                : ((bhit.t / max(ldist - bhit.t, 1e-3f)) * soft_r);
+                            penumbra_px = max(penumbra_px, clamp(r_world * px_per_m, 0.0f, 10.0f));
+                        }
+                    } else {
+                        occ = hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f);
+                        if (occ && soft_r > 1e-4f) {
+                            penumbra_px = max(penumbra_px, clamp(soft_r * 0.25f * px_per_m, 0.0f, 4.0f));
+                        }
+                    }
+                    if (!occ) {
+                        direct_occ += contrib;
+                    } else {
+                        sh_occ_sum += inv_taps;
+                    }
                 }
             }
         }
     }
+    float3 direct = sp.emission + direct_occ;
 
     // 2-tap hardware-rate Ray-Traced AO (IGN-rotated golden spiral) + Jimenez multi-bounce AO + Lagarde Specular AO
     float3 t_b, b_b;
     make_onb(sp.n, t_b, b_b);
-    float ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y) + 0.137f * float(fp.flags_seed.w & 15u)));
     float ao_vis = 0.0f;
     for (uint a = 0u; a < 2u; ++a) {
         float r1 = clamp((float(a) + 0.5f) * 0.45f, 0.05f, 0.92f);
@@ -1327,13 +1462,13 @@ kernel void kernel_realtime(
     float3 c_j = 2.7552f * sp.base_color + 0.6903f;
     float3 mb_ao = clamp(ao * (c_j + ao * (b_j + ao * a_j)), float3(0.25f), float3(1.0f));
 
-    // Split-Sum MS-IBL + Charlie Sheen + Snell Glass
+    // Split-Sum MS-IBL (Trilinear Prefiltered GGX Specular Mips + Karis BRDF Fit) + Charlie Sheen + Snell Glass
     float nov = clamp(dot(sp.n, wo), 0.01f, 1.0f);
     float3 r_dir = normalize(reflect(-wo, sp.n));
     float f0_d = pow((sp.ior - 1.0f) / (sp.ior + 1.0f), 2.0f) * sp.spec_w;
     float3 f0 = mix(float3(f0_d), sp.base_color, sp.metalness);
-    float3 f_spec = f0 + (1.0f - f0) * pow(1.0f - nov, 5.0f);
-    float3 env_spec = mix(eval_env_dir(r_dir, *env_hdr, env_pix), eval_env_sh(r_dir, *env_hdr) * INV_PI, sp.roughness * sp.roughness);
+    float3 f_spec = env_brdf_approx(f0, sp.roughness, nov);
+    float3 env_spec = eval_env_mip(r_dir, sp.roughness, *env_hdr, env_pix);
     float spec_ao = clamp(pow(nov + ao, exp2(-16.0f * sp.roughness - 1.0f)) - 1.0f + ao, 0.25f, 1.0f);
     float3 spec_ibl = env_spec * f_spec * spec_ao;
     float3 diff_ibl = eval_env_sh(sp.n, *env_hdr) * sp.base_color * ((1.0f - f_spec) * (1.0f - sp.metalness) * (1.0f - sp.trans_w) * INV_PI) * mb_ao;
@@ -1345,13 +1480,13 @@ kernel void kernel_realtime(
         float eta = 1.0f / max(sp.ior, 1.01f);
         float k = max(1.0f - eta * eta * (1.0f - nov * nov), 0.0f);
         float3 refr_d = normalize(ray_d * eta + sp.n * (eta * nov - sqrt(k)));
-        float3 transmitted = eval_env_dir(refr_d, *env_hdr, env_pix);
+        float3 transmitted = eval_env_mip(refr_d, sp.roughness, *env_hdr, env_pix);
         if (sp.dispersion > 0.0f) {
             for (uint ch = 0u; ch < 3u; ch += 2u) {
                 float ratio = 1.0f / dispersed_ior(sp.ior, sp.dispersion, ch);
                 float root = sqrt(max(1.0f - ratio * ratio * (1.0f - nov * nov), 0.0f));
                 float3 dir = normalize(ray_d * ratio + sp.n * (ratio * nov - root));
-                transmitted[ch] = eval_env_dir(dir, *env_hdr, env_pix)[ch];
+                transmitted[ch] = eval_env_mip(dir, sp.roughness, *env_hdr, env_pix)[ch];
             }
         }
         trans_ibl = transmitted * sp.trans_col * (sp.trans_w * (1.0f - fresnel_schlick_s(nov, f0_d)) * (1.0f - sp.metalness));
@@ -1361,11 +1496,14 @@ kernel void kernel_realtime(
 
     // Stationary/running-average GPU TAA blend when taa_alpha > 0
     float taa_a = fp.prev_pos_taa.w;
+    float taa_cur_w = 1.0f;
     if (taa_a > 0.0f && fp.prev_fwd_still.w > 0.5f) {
         float4 prev = history_hdr[idx];
         float w_c = taa_a / (1.0f + luma(col));
         float w_h = (1.0f - taa_a) / (1.0f + luma(prev.xyz));
-        col = (col * w_c + prev.xyz * w_h) / max(w_c + w_h, 1e-6f);
+        float denom = max(w_c + w_h, 1e-6f);
+        col = (col * w_c + prev.xyz * w_h) / denom;
+        taa_cur_w = w_c / denom;
     }
     history_hdr[idx] = float4(col, hit.t);
 
@@ -1375,6 +1513,112 @@ kernel void kernel_realtime(
     po.meta = float4(0.0f, as_type<float>(sp.obj_id), 0.0f, sh_den > 0.0f ? (sh_occ_sum / sh_den) : 0.0f);
     out_buf[idx] = po;
     mv_buf[idx] = project_prev_mv(sp.pos, gid, fp);
+
+    // Export per-channel RGB shadow visibility + contact-hardening penumbra radius (px) for `kernel_shadow_denoise`
+    float3 vis_rgb = float3(
+        (direct_unocc.x > 1e-5f) ? clamp(direct_occ.x / direct_unocc.x, 0.0f, 1.0f) : 1.0f,
+        (direct_unocc.y > 1e-5f) ? clamp(direct_occ.y / direct_unocc.y, 0.0f, 1.0f) : 1.0f,
+        (direct_unocc.z > 1e-5f) ? clamp(direct_occ.z / direct_unocc.z, 0.0f, 1.0f) : 1.0f
+    );
+    shadow_vis_out[idx] = half4(half3(vis_rgb), half(penumbra_px));
+    float has_dir = any(direct_unocc > float3(1e-5f)) ? taa_cur_w : 0.0f;
+    direct_unocc_out[idx] = half4(half3(clamp(direct_unocc, 0.0f, 65000.0f)), half(has_dir));
+}
+
+// ── KERNEL 1B: Contact-Hardening Penumbra-Adaptive Edge-Stopping Shadow Denoiser (2-pass À-Trous) ──
+kernel void kernel_shadow_denoise(
+    constant GpuNeuralParams& u [[buffer(0)]],
+    device GpuPixelOut* out_buf [[buffer(1)]],
+    device const half4* shadow_in [[buffer(2)]],
+    device half4* shadow_out [[buffer(3)]],
+    device const half4* direct_unocc [[buffer(4)]],
+    device const half4* shadow_raw [[buffer(5)]],
+    device float4* history_hdr [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = u.dims.x, h = u.dims.y;
+    if (gid.x >= w || gid.y >= h) return;
+    uint idx = gid.y * w + gid.x;
+
+    uint step_sz = max(u.dims.z, 1u);
+    bool resolve = (u.dims.w != 0u);
+
+    half4 c_sh = shadow_in[idx];
+    float4 nd_c = out_buf[idx].normal_depth;
+    float z_c = nd_c.w;
+    if (z_c >= 1e20f) {
+        if (!resolve) shadow_out[idx] = c_sh;
+        return;
+    }
+
+    float3 n_c = nd_c.xyz;
+    uint oid_c = as_type<uint>(out_buf[idx].meta.y);
+    float3 vis_c = float3(c_sh.xyz);
+    float pen_c = float(c_sh.w);
+
+    // Propagate physical penumbra radius from occluded neighbors into adjacent lit penumbra boundary
+    // while keeping tight contact shadows (`pen_q -> 0`) razor-sharp!
+    float pen_eff = pen_c;
+    if (pen_eff < 0.25f) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            int ny = clamp(int(gid.y) + dy * int(step_sz), 0, int(h) - 1);
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int nx = clamp(int(gid.x) + dx * int(step_sz), 0, int(w) - 1);
+                uint q = uint(ny) * w + uint(nx);
+                float4 nd_q = out_buf[q].normal_depth;
+                if (nd_q.w >= 1e20f) continue;
+                if (abs(nd_q.w - z_c) > max(0.025f * z_c, 0.01f)) continue;
+                if (dot(n_c, nd_q.xyz) < 0.85f) continue;
+                pen_eff = max(pen_eff, float(shadow_in[q].w));
+            }
+        }
+    }
+
+    float3 vis_out = vis_c;
+    if (pen_eff >= 0.35f) {
+        float inv_2sig2 = 1.0f / max(2.0f * pen_eff * pen_eff, 0.5f);
+        float z_tol = max(0.02f * z_c, 0.005f);
+        float3 acc = vis_c;
+        float w_sum = 1.0f;
+        for (int dy = -1; dy <= 1; ++dy) {
+            int ny = clamp(int(gid.y) + dy * int(step_sz), 0, int(h) - 1);
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int nx = clamp(int(gid.x) + dx * int(step_sz), 0, int(w) - 1);
+                uint q = uint(ny) * w + uint(nx);
+                float4 nd_q = out_buf[q].normal_depth;
+                if (nd_q.w >= 1e20f) continue;
+                float dz = abs(nd_q.w - z_c) / z_tol;
+                if (dz > 4.0f) continue;
+                float nd = max(dot(n_c, nd_q.xyz), 0.0f);
+                if (nd < 0.7f) continue;
+                float d2 = float((dx * dx + dy * dy) * int(step_sz * step_sz));
+                float w_s = exp(-d2 * inv_2sig2);
+                float w_z = exp(-dz * dz);
+                float w_n = pow(nd, 16.0f);
+                float w_o = (as_type<uint>(out_buf[q].meta.y) == oid_c) ? 1.0f : 0.25f;
+                float wt = w_s * w_z * w_n * w_o;
+                acc += float3(shadow_in[q].xyz) * wt;
+                w_sum += wt;
+            }
+        }
+        vis_out = clamp(acc / max(w_sum, 1e-5f), 0.0f, 1.0f);
+    }
+
+    if (!resolve) {
+        shadow_out[idx] = half4(half3(vis_out), half(pen_eff));
+    } else {
+        half4 du = direct_unocc[idx];
+        float w_taa = float(du.w);
+        if (w_taa > 0.0f) {
+            float3 raw_vis = float3(shadow_raw[idx].xyz);
+            float3 delta = float3(du.xyz) * (vis_out - raw_vis) * w_taa;
+            float3 new_col = max(out_buf[idx].beauty_alpha.xyz + delta, float3(0.0f));
+            out_buf[idx].beauty_alpha.xyz = new_col;
+            history_hdr[idx].xyz = new_col;
+        }
+    }
 }
 
 // ── KERNEL 2: GPU Cycles-Lite Unbiased Path Tracer (2-Level HW-BVH + ZSobol + Power-CDF/RIS + Adaptive + Hero Dispersion) ──
@@ -1510,7 +1754,9 @@ kernel void kernel_pathtrace(
                     }
                 }
                 if (!mesh_hit) {
-                    float3 er = eval_env_dir(ray_d, *env_hdr, env_pix);
+                    float3 er = (bounce == 0u)
+                        ? eval_env_bg(ray_d, *env_hdr, env_pix)
+                        : eval_env_dir(ray_d, *env_hdr, env_pix);
                     float env_tw = as_type<float>(env_hdr->dims.z);
                     float3 c = (bounce == 0u || last_delta || env_tw <= 1e-6f)
                         ? (thru * er)

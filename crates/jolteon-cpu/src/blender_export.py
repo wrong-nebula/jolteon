@@ -673,29 +673,204 @@ def hemispherical_emission(material, emitter_name, normal):
         bpy.data.scenes.remove(stage)
 
 
-def scene_lighting(scene, objects, lights):
+SUPPORTED_ENV_EXTS = {".exr", ".hdr", ".pic", ".png", ".jpg", ".jpeg"}
+
+
+def unreroute_socket(socket):
+    while socket and socket.is_linked:
+        src = socket.links[0].from_socket
+        if src.node.type == "REROUTE":
+            socket = src.node.inputs[0]
+            continue
+        return src.node, src
+    return None, None
+
+
+def exr_directly_supported(raw):
+    """True when bytes are a single-part scanline OpenEXR with NONE/RLE/ZIPS/ZIP compression."""
+    if len(raw) < 16 or raw[:4] != b"\x76\x2f\x31\x01":
+        return False
+    flags = int.from_bytes(raw[4:8], "little")
+    if flags & (0x200 | 0x800 | 0x1000):  # tiled, deep, or multipart
+        return False
+    pos = 8
+    while pos < len(raw):
+        if raw[pos] == 0:
+            return False
+        n_end = raw.find(b"\x00", pos)
+        if n_end < 0:
+            return False
+        name = raw[pos:n_end]
+        pos = n_end + 1
+        t_end = raw.find(b"\x00", pos)
+        if t_end < 0 or t_end + 5 > len(raw):
+            return False
+        pos = t_end + 1
+        size = int.from_bytes(raw[pos:pos + 4], "little")
+        pos += 4
+        if pos + size > len(raw):
+            return False
+        if name == b"compression" and size == 1:
+            return raw[pos] in (0, 1, 2, 3)
+        pos += size
+    return False
+
+
+def save_world_env_exr(image, dst_path):
+    """Transcode an arbitrary Blender image (PIZ/DWAA EXR, packed, generated) to ZIP half-float EXR."""
+    stage = bpy.data.scenes.new("Jolteon World Export")
+    try:
+        img_set = stage.render.image_settings
+        img_set.file_format = "OPEN_EXR"
+        img_set.color_mode = "RGB"
+        img_set.color_depth = "16"
+        img_set.exr_codec = "ZIP"
+        stage.view_settings.view_transform = "Raw"
+        stage.view_settings.look = "None"
+        stage.view_settings.exposure = 0.0
+        stage.view_settings.gamma = 1.0
+        image.save_render(str(dst_path), scene=stage)
+    finally:
+        bpy.data.scenes.remove(stage)
+
+
+def extract_background_spec(node):
+    """Parse a Blender Background shader node into solid, equirectangular HDRI, or Physical Sky."""
+    if node is None or node.type != "BACKGROUND":
+        return None
+    strength = socket_value(node.inputs["Strength"])
+    if not isinstance(strength, (int, float)):
+        return None
+    strength = max(0.0, float(strength))
+    color_pin = node.inputs["Color"]
+    src_node, _ = unreroute_socket(color_pin)
+    # Unwrap simple scalar value/brightness scaling around an environment or sky texture.
+    while src_node and src_node.type == "HUE_SAT":
+        hue = socket_value(src_node.inputs["Hue"])
+        sat = socket_value(src_node.inputs["Saturation"])
+        val = socket_value(src_node.inputs["Value"])
+        fac = socket_value(src_node.inputs["Fac"])
+        if (isinstance(hue, (int, float)) and abs(hue - 0.5) < 1e-4
+                and isinstance(sat, (int, float)) and abs(sat - 1.0) < 1e-4
+                and isinstance(fac, (int, float)) and abs(fac - 1.0) < 1e-4
+                and isinstance(val, (int, float))):
+            strength *= max(0.0, float(val))
+            color_pin = src_node.inputs["Color"]
+            src_node, _ = unreroute_socket(color_pin)
+        else:
+            break
+    if src_node and src_node.type == "TEX_ENVIRONMENT":
+        if src_node.image is None or src_node.projection != "EQUIRECTANGULAR":
+            return None
+        rot_deg = 0.0
+        vec_node, _ = unreroute_socket(src_node.inputs.get("Vector"))
+        if vec_node and vec_node.type == "MAPPING":
+            rot = vec_node.inputs.get("Rotation")
+            if rot and not rot.is_linked:
+                rot_z = float(rot.default_value[2])
+                sign = -1.0 if vec_node.vector_type == "TEXTURE" else 1.0
+                rot_deg = math.degrees(sign * rot_z)
+        return ("env", src_node.image, rot_deg, strength)
+    if src_node and src_node.type == "TEX_SKY":
+        return ("sky", {
+            "sun_elevation_deg": math.degrees(float(getattr(src_node, "sun_elevation", 0.5))),
+            "sun_azimuth_deg": math.degrees(float(getattr(src_node, "sun_rotation", 0.0))),
+            "air_density": float(getattr(src_node, "air_density", 1.0)),
+            "dust_density": float(getattr(src_node, "dust_density", 1.0)),
+            "ozone_density": float(getattr(src_node, "ozone_density", 1.0)),
+            "altitude_m": float(getattr(src_node, "altitude", 0.0)),
+        }, strength)
+    color = socket_value(color_pin)
+    if isinstance(color, tuple):
+        return ("solid", tuple(c * strength for c in color[:3]), strength)
+    return None
+
+
+def export_world_lighting(scene, out_path, external_paths):
+    world = scene.world
+    spec = None
+    bg_ev = 0.0
+    if world and world.node_tree:
+        output = world.node_tree.get_output_node("CYCLES") or world.node_tree.get_output_node("ALL")
+        root, _ = unreroute_socket(output.inputs["Surface"]) if output else (None, None)
+        if root is None:
+            spec = ("solid", (0.0, 0.0, 0.0), 0.0)
+        elif root.type == "BACKGROUND":
+            spec = extract_background_spec(root)
+        elif root.type == "MIX_SHADER":
+            fac_node, fac_sock = unreroute_socket(root.inputs[0])
+            if fac_node and fac_node.type == "LIGHT_PATH" and fac_sock.name == "Is Camera Ray":
+                light_node, _ = unreroute_socket(root.inputs[1])
+                cam_node, _ = unreroute_socket(root.inputs[2])
+                spec = extract_background_spec(light_node)
+                cam_spec = extract_background_spec(cam_node)
+                if (spec and spec[0] == "env" and cam_spec and cam_spec[0] == "env"
+                        and spec[1] == cam_spec[1] and spec[3] > 0.0 and cam_spec[3] > 0.0):
+                    bg_ev = math.log2(cam_spec[3] / spec[3])
+    elif scene.camera:
+        spec = ("solid", (0.0, 0.0, 0.0) if not world else tuple(world.color), 1.0)
+
+    if spec and spec[0] == "env":
+        _, image, rot_deg, strength = spec
+        if strength <= 0.0:
+            scene["jolteon_world"] = [0.0, 0.0, 0.0]
+            return
+        meta = {"strength": strength, "rotation_deg": rot_deg, "bg_ev": bg_ev}
+        used_external = False
+        if image.packed_file is None and image.filepath:
+            resolved = Path(bpy.path.abspath(image.filepath, library=image.library)).resolve()
+            if resolved.is_file():
+                external_paths.add(str(resolved))
+                ext = resolved.suffix.lower()
+                if ext in SUPPORTED_ENV_EXTS:
+                    direct_ok = True
+                    if ext == ".exr":
+                        with open(resolved, "rb") as fh:
+                            direct_ok = exr_directly_supported(fh.read(8192))
+                    if direct_ok:
+                        meta["path"] = str(resolved)
+                        used_external = True
+        if not used_external:
+            if image.packed_file is not None and len(image.packed_file.data) > 0:
+                raw = bytes(image.packed_file.data)
+                ext = Path(image.filepath or image.name).suffix.lower()
+                direct_ok = ext in SUPPORTED_ENV_EXTS and (ext != ".exr" or exr_directly_supported(raw[:8192]))
+                if direct_ok:
+                    sidecar = out_path.with_suffix(f".world{ext}")
+                    sidecar.write_bytes(raw)
+                    meta["sidecar_ext"] = ext
+                else:
+                    sidecar = out_path.with_suffix(".world.exr")
+                    save_world_env_exr(image, sidecar)
+                    meta["sidecar_ext"] = ".exr"
+            else:
+                if not image.has_data or image.size[0] == 0 or image.size[1] == 0:
+                    return
+                sidecar = out_path.with_suffix(".world.exr")
+                save_world_env_exr(image, sidecar)
+                meta["sidecar_ext"] = ".exr"
+        scene["jolteon_world_env"] = meta
+        return
+
+    if spec and spec[0] == "sky":
+        _, sky_params, strength = spec
+        if strength <= 0.0:
+            scene["jolteon_world"] = [0.0, 0.0, 0.0]
+        else:
+            scene["jolteon_world_sky"] = dict(sky_params, strength=strength)
+        return
+
+    if scene.camera and spec and spec[0] == "solid":
+        scene["jolteon_world"] = list(spec[1])
+
+
+def scene_lighting(scene, objects, lights, out_path, external_paths):
     scene["jolteon_view_transform"] = scene.view_settings.view_transform
     scene["jolteon_exposure_ev"] = scene.view_settings.exposure
     scene["jolteon_cycles"] = dict(max_bounces=scene.cycles.max_bounces,
                                    direct_clamp=scene.cycles.sample_clamp_direct,
                                    indirect_clamp=scene.cycles.sample_clamp_indirect)
-    world = scene.world
-    if scene.camera:
-        radiance = (0, 0, 0) if not world else tuple(world.color)
-        if world and world.node_tree:
-            output = world.node_tree.get_output_node("CYCLES")
-            node = connected(output.inputs["Surface"]) if output else None
-            if node is None:
-                radiance = (0, 0, 0)
-            elif node.type == "BACKGROUND":
-                color = socket_value(node.inputs["Color"])
-                strength = socket_value(node.inputs["Strength"])
-                radiance = (tuple(c * strength for c in color[:3])
-                            if isinstance(color, tuple) and isinstance(strength, (int, float)) else None)
-            else:
-                radiance = None
-        if radiance is not None:
-            scene["jolteon_world"] = list(radiance)
+    export_world_lighting(scene, out_path, external_paths)
     for obj in objects:
         if not obj.visible_shadow:
             obj["jolteon_visible_shadow"] = False
@@ -757,11 +932,11 @@ def scene_lighting(scene, objects, lights):
 def export(path):
     # Blender includes its bundled brush library even in a factory-default scene.
     bundled = Path(bpy.utils.system_resource("DATAFILES")).resolve()
-    external_paths = sorted({
+    external_paths = {
         str(Path(p).resolve())
         for p in bpy.utils.blend_paths(absolute=True, packed=False)
         if p and not Path(p).resolve().is_relative_to(bundled)
-    })
+    }
     camera_optics(SCENE)
     for obj in SCENE.objects:
         if obj.type == "CAMERA" and obj != SCENE.camera:
@@ -804,7 +979,7 @@ def export(path):
             obj["jolteon_visible_shadow"] = False
         if obj.type == "LIGHT":
             objects.append(obj)
-    scene_lighting(SCENE, objects, lights)
+    scene_lighting(SCENE, objects, lights, path, external_paths)
     result = bpy.ops.export_scene.gltf(
         filepath=str(path), export_format="GLB", use_active_scene=True, export_extras=True,
         use_visible=True, use_renderable=True, export_apply=True, export_animations=False,
@@ -813,8 +988,9 @@ def export(path):
     )
     if "FINISHED" not in result:
         raise RuntimeError("glTF exporter did not finish")
+    sorted_deps = sorted(external_paths)
     (path.parent / "deps.txt").write_text(
-        "\n".join(external_paths) + ("\n" if external_paths else ""),
+        "\n".join(sorted_deps) + ("\n" if sorted_deps else ""),
         encoding="utf-8",
     )
 

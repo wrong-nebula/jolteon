@@ -157,6 +157,7 @@ Render options:
   --res WxH                Resolution (default: 512x512)
   --spp N                  Path tracer samples per pixel (default: 16)
   --taa N                  Real-Time mode Halton-jittered TAA accumulation frames (default: 1 = FXAA)
+  --shadow-samples N       Real-Time / Fast stratified soft shadow rays per light 1..16 (default: auto)
   --csm N                  Real-Time mode Cascaded Shadow Map splits 1..4 (default: 3)
   --rt-scale FLOAT         Real-Time internal render scale 0.5..1.0 (Schuiten pattern, default: 1.0)
   --sharpen FLOAT          Real-Time Contrast-Adaptive Sharpening 0.0..1.0 (CAS, default: 0.35)
@@ -164,9 +165,11 @@ Render options:
   --turntable-bench N      Benchmark N consecutive Real-Time orbit frames (reusing BVH/IBL + TAA)
   --tone agx|agx_punchy|pbr_neutral|aces|filmic|standard  Tone mapper (default: agx)
   --denoise atrous|fast|off  Zero-ML À-Trous denoiser (default: atrous)
-  --env PRESET|path.hdr    studio_soft|studio_3point|product_dark_rim|arch_overcast|clear_day_sky|golden_hour_sky|sky or Radiance .hdr
+  --env PRESET|path.exr|hdr|png|jpg  studio_soft|studio_3point|product_dark_rim|arch_overcast|clear_day_sky|golden_hour_sky|sky or custom map
   --env-rot DEG            Environment HDRI azimuth rotation in degrees (default: 0.0)
   --env-ev FLOAT           Environment HDRI exposure EV offset (default: 0.0)
+  --env-bg-blur FLOAT      Camera-visible sky blur 0.0..1.0 without altering lighting (default: 0.0)
+  --env-bg-ev FLOAT        Camera-visible sky EV offset without altering lighting (default: 0.0)
   --ev FLOAT               Exposure EV offset (default: 0.0)
   --lens MM                Perspective lens focal length (36 mm sensor)
   --fstop N                Path-traced aperture (0 = pinhole)
@@ -200,8 +203,10 @@ fn cmd_render(args: &[String]) -> ExitCode {
     let mut sheet_kind: Option<String> = None;
     let mut stdin_fmt = "glb".to_string();
     let mut env_name = String::new();
-    let mut env_rot = 0.0f32;
-    let mut env_ev = 0.0f32;
+    let mut env_rot: Option<f32> = None;
+    let mut env_ev: Option<f32> = None;
+    let mut env_bg_blur: Option<f32> = None;
+    let mut env_bg_ev: Option<f32> = None;
     let mut az = 32.0f32;
     let mut el = 22.0f32;
     let mut fill = 0.72f32;
@@ -240,6 +245,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
             }
             "--spp" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { cfg.spp = v; } }
             "--taa" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<u32>() { cfg.taa_frames = v.clamp(1, 32); } }
+            "--shadow-samples" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<u32>() { cfg.shadow_samples = v.clamp(1, 16); } }
             "--csm" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<u32>() { cfg.csm_cascades = v.clamp(1, 4); } }
             "--rt-scale" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<f32>() { cfg.rt_render_scale = v.clamp(0.5, 1.0); } }
             "--sharpen" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<f32>() { cfg.rt_sharpen = v.clamp(0.0, 1.0); } }
@@ -258,8 +264,10 @@ fn cmd_render(args: &[String]) -> ExitCode {
                 };
             }
             "--env" if i + 1 < args.len() => { i += 1; env_name = args[i].clone(); }
-            "--env-rot" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_rot = v; } }
-            "--env-ev" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_ev = v; } }
+            "--env-rot" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_rot = Some(v); } }
+            "--env-ev" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_ev = Some(v); } }
+            "--env-bg-blur" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<f32>() { env_bg_blur = Some(v.clamp(0.0, 1.0)); } }
+            "--env-bg-ev" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_bg_ev = Some(v); } }
             "--ev" if i + 1 < args.len() => { i += 1; exposure_override = args[i].parse().ok(); }
             "--az" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { az = v; user_framed = true; } }
             "--el" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { el = v; user_framed = true; } }
@@ -334,8 +342,17 @@ fn cmd_render(args: &[String]) -> ExitCode {
             session.config.exposure_ev = ev;
         }
 
-        // Configure studio lighting & environment for solo CLI renders (presets or Radiance .hdr)
-        let authored_world = matches!(session.scene.env.preset, EnvPreset::Solid(_));
+        // Configure studio lighting & environment for solo CLI renders (presets or custom HDRI/EXR/LDR)
+        let authored_world = matches!(
+            session.scene.env.preset,
+            EnvPreset::Solid(_) | EnvPreset::Hdri(_) | EnvPreset::PhysicalSky { .. }
+        );
+        if !env_name.is_empty() {
+            session.scene.env.rotation_deg = 0.0;
+            session.scene.env.exposure_ev = 0.0;
+            session.scene.env.bg_blur = 0.0;
+            session.scene.env.bg_exposure_ev = 0.0;
+        }
         session.scene.env.preset = match env_name.as_str() {
             "" => session.scene.env.preset.clone(),
             "studio_3point" => EnvPreset::Studio3Point,
@@ -347,22 +364,24 @@ fn cmd_render(args: &[String]) -> ExitCode {
                 sun_elevation_deg: 38.0, sun_azimuth_deg: 40.0,
                 air_density: 1.0, dust_density: 1.0, ozone_density: 1.0, altitude_m: 0.0,
             },
-            other if other.to_ascii_lowercase().ends_with(".hdr") || other.to_ascii_lowercase().ends_with(".pic") => {
+            other if jolteon_cpu::env::is_env_image_path(other) => {
                 match std::fs::read(other).and_then(|b| {
-                    jolteon_cpu::env::load_radiance_hdr(other, &b)
+                    jolteon_cpu::env::load_env_image(other, &b)
                         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
                 }) {
                     Ok(tex) => EnvPreset::Hdri(tex),
                     Err(e) => {
-                        eprintln!("ERR [hdr]: '{other}': {e}");
+                        eprintln!("ERR [env]: '{other}': {e}");
                         return Err(ExitCode::from(1));
                     }
                 }
             }
             _ => EnvPreset::StudioSoft,
         };
-        session.scene.env.rotation_deg = env_rot;
-        session.scene.env.exposure_ev = env_ev;
+        if let Some(v) = env_rot { session.scene.env.rotation_deg = v; }
+        if let Some(v) = env_ev { session.scene.env.exposure_ev = v; }
+        if let Some(v) = env_bg_blur { session.scene.env.bg_blur = v; }
+        if let Some(v) = env_bg_ev { session.scene.env.bg_exposure_ev = v; }
 
         let b = session.scene.hero_bounds(cfg.include_collision_hulls, cfg.lod_level);
         let aspect = cfg.width as f32 / cfg.height.max(1) as f32;

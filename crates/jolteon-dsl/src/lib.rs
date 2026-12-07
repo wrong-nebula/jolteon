@@ -33,7 +33,7 @@ Object Pipe (|):
   place(x=, y=, z=) | ground(z=0) | move(x,y,z) | rot(rx,ry,rz) | scale(s)
   shadow_catcher(true|false) | hero(true|false)
 Lighting & Environment:
-  env("studio_soft"|"studio_3point"|"product_dark_rim"|"arch_overcast"|"clear_day_sky"|"golden_hour_sky"|"sky", ev=0, rot=0, sun_el=42, sun_az=35)
+  env("studio_soft"|"studio_3point"|"product_dark_rim"|"arch_overcast"|"clear_day_sky"|"golden_hour_sky"|"sky"|"path.exr|.hdr|.png|.jpg", ev=0, rot=0, bg_blur=0, bg_ev=0, sun_el=42, sun_az=35)
   area_light("key", size=(2.5,1.5), ev=4.2, power=, temp=5600, color=(r,g,b), pos=(x,y,z)) | aim(target, az=38, el=42, dist=5)
   sun_light("sun", az=35, el=42, power=5.0, temp=5800, angle=0.53)
   point_light("fill", pos=(x,y,z), power=100, temp=6500, radius=0.1)
@@ -127,6 +127,8 @@ fn scene_env_fingerprint(scene: &Scene) -> u64 {
     };
     mix(&mut h, scene.env.exposure_ev.to_bits() as u64);
     mix(&mut h, scene.env.rotation_deg.to_bits() as u64);
+    mix(&mut h, scene.env.bg_blur.to_bits() as u64);
+    mix(&mut h, scene.env.bg_exposure_ev.to_bits() as u64);
     match &scene.env.preset {
         EnvPreset::StudioSoft => mix(&mut h, 1),
         EnvPreset::Studio3Point => mix(&mut h, 2),
@@ -744,7 +746,7 @@ impl Session {
                         altitude_m: args.f32_kw("alt").unwrap_or(0.0),
                     },
                     "solid" => EnvPreset::Solid(Vec3::from_array(args.vec3_kw("color").unwrap_or([0.15, 0.15, 0.16]))),
-                    other if other.ends_with(".hdr") || other.ends_with(".pic") => {
+                    other if jolteon_cpu::env::is_env_image_path(other) => {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             let p = std::path::Path::new(preset_name);
@@ -756,8 +758,8 @@ impl Session {
                                 p.to_path_buf()
                             };
                             let bytes = std::fs::read(&resolved)
-                                .map_err(|e| format!("env hdr '{}': {e}", resolved.display()))?;
-                            EnvPreset::Hdri(jolteon_cpu::env::load_radiance_hdr(preset_name, &bytes)?)
+                                .map_err(|e| format!("env image '{}': {e}", resolved.display()))?;
+                            EnvPreset::Hdri(jolteon_cpu::env::load_env_image(preset_name, &bytes)?)
                         }
                         #[cfg(target_arch = "wasm32")]
                         { EnvPreset::StudioSoft }
@@ -767,6 +769,8 @@ impl Session {
                 self.scene.env.preset = preset;
                 if let Some(ev) = args.f32_kw("ev") { self.scene.env.exposure_ev = ev; }
                 if let Some(rot) = args.f32_kw("rot") { self.scene.env.rotation_deg = rot; }
+                if let Some(blur) = args.f32_kw("bg_blur") { self.scene.env.bg_blur = blur.clamp(0.0, 1.0); }
+                if let Some(bg_ev) = args.f32_kw("bg_ev") { self.scene.env.bg_exposure_ev = bg_ev; }
                 Ok(PipeTarget::None)
             }
             "area_light" => {
@@ -851,6 +855,7 @@ impl Session {
                 if let Some(h) = args.f32_kw("h") { self.config.height = (h as u32).clamp(32, 4096); }
                 if let Some(spp) = args.f32_kw("spp") { self.config.spp = (spp as u32).clamp(1, 4096); }
                 if let Some(taa) = args.f32_kw("taa") { self.config.taa_frames = (taa as u32).clamp(1, 32); }
+                if let Some(ss) = args.f32_kw("shadow_samples") { self.config.shadow_samples = (ss as u32).clamp(1, 16); }
                 if let Some(csm) = args.f32_kw("csm") { self.config.csm_cascades = (csm as u32).clamp(1, 4); }
                 if let Some(fxaa) = args.bool_kw("fxaa") { self.config.fxaa_enabled = fxaa; }
                 if let Some(sc) = args.f32_kw("rt_scale").or_else(|| args.f32_kw("scale")) {

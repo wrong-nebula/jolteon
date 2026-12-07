@@ -307,7 +307,7 @@ fn load_gltf_bytes(
         }
     }
     let buf_refs: Vec<&[u8]> = owned_bufs.iter().map(|b| b.as_slice()).collect();
-    load_gltf_core(scene, &root, &BinSource::Slices(&buf_refs), base_dir, alias)
+    load_gltf_core(scene, &root, &BinSource::Slices(&buf_refs), base_dir, None, alias)
 }
 
 enum BinSource<'a> {
@@ -428,7 +428,7 @@ pub(crate) fn load_glb_file(scene: &mut Scene, path: &std::path::Path, alias: &s
     let src = BinSource::GlbFile { file: f, bin_off, bin_len };
     #[cfg(not(unix))]
     let src = BinSource::GlbFile { file: std::sync::Mutex::new(f), bin_off, bin_len };
-    load_gltf_core(scene, &root, &src, path.parent(), alias)
+    load_gltf_core(scene, &root, &src, path.parent(), Some(path), alias)
 }
 
 pub fn load_glb(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usize>, String> {
@@ -457,7 +457,7 @@ pub fn load_glb(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usiz
         .map_err(|_| "glb: invalid utf8 JSON")?;
     let root = parse_json(json_str)?;
     let slices = [bin_slice];
-    load_gltf_core(scene, &root, &BinSource::Slices(&slices), None, alias)
+    load_gltf_core(scene, &root, &BinSource::Slices(&slices), None, None, alias)
 }
 
 fn load_gltf_core<'a>(
@@ -465,8 +465,11 @@ fn load_gltf_core<'a>(
     root: &JVal,
     bin_src: &BinSource<'a>,
     base_dir: Option<&std::path::Path>,
+    source_file: Option<&std::path::Path>,
     alias: &str,
 ) -> Result<Vec<usize>, String> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = source_file;
     let buffer_views = root.get("bufferViews").and_then(|v| v.as_arr()).unwrap_or(&[]);
     let accessors = root.get("accessors").and_then(|v| v.as_arr()).unwrap_or(&[]);
     let images = root.get("images").and_then(|v| v.as_arr()).unwrap_or(&[]);
@@ -1025,6 +1028,54 @@ fn load_gltf_core<'a>(
         if let Some(rgb) = extras.get("jolteon_world").and_then(JVal::as_vec3) {
             scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::from_array(rgb));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(world_env) = extras.get("jolteon_world_env") {
+            let resolved_path: Option<std::path::PathBuf> = world_env
+                .get("path")
+                .and_then(JVal::as_str)
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    let ext = world_env.get("sidecar_ext").and_then(JVal::as_str)?;
+                    let ext_clean = ext.trim_start_matches('.');
+                    source_file.map(|p| p.with_extension(format!("world.{ext_clean}")))
+                });
+            if let Some(env_path) = resolved_path {
+                if let Ok(bytes) = std::fs::read(&env_path) {
+                    let name = env_path.to_string_lossy();
+                    if let Ok(tex) = crate::env::load_env_image(&name, &bytes) {
+                        let strength = world_env.get("strength").and_then(JVal::as_f32).unwrap_or(1.0);
+                        let rot_deg = world_env.get("rotation_deg").and_then(JVal::as_f32).unwrap_or(0.0);
+                        let bg_ev = world_env.get("bg_ev").and_then(JVal::as_f32).unwrap_or(0.0);
+                        if strength <= 0.0 {
+                            scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+                        } else {
+                            scene.env.preset = jolteon_ir::EnvPreset::Hdri(remap_blender_equirect(tex));
+                            scene.env.exposure_ev = strength.log2();
+                            scene.env.rotation_deg = rot_deg;
+                            scene.env.bg_exposure_ev = bg_ev;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(world_sky) = extras.get("jolteon_world_sky") {
+            let strength = world_sky.get("strength").and_then(JVal::as_f32).unwrap_or(1.0);
+            if strength <= 0.0 {
+                scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+            } else {
+                scene.env.preset = jolteon_ir::EnvPreset::PhysicalSky {
+                    sun_elevation_deg: world_sky.get("sun_elevation_deg").and_then(JVal::as_f32).unwrap_or(38.0),
+                    sun_azimuth_deg: world_sky.get("sun_azimuth_deg").and_then(JVal::as_f32).unwrap_or(40.0),
+                    air_density: world_sky.get("air_density").and_then(JVal::as_f32).unwrap_or(1.0),
+                    dust_density: world_sky.get("dust_density").and_then(JVal::as_f32).unwrap_or(1.0),
+                    ozone_density: world_sky.get("ozone_density").and_then(JVal::as_f32).unwrap_or(1.0),
+                    altitude_m: world_sky.get("altitude_m").and_then(JVal::as_f32).unwrap_or(0.0),
+                };
+                scene.env.exposure_ev = strength.log2();
+                scene.env.rotation_deg = 0.0;
+                scene.env.bg_exposure_ev = 0.0;
+            }
+        }
         for area in extras.get("jolteon_area_lights").and_then(JVal::as_arr).unwrap_or_default() {
             let vector = |key| area.get(key).and_then(JVal::as_vec3).map(Vec3::from_array);
             let (Some(pos), Some(dir), Some(up), Some(color)) =
@@ -1457,4 +1508,28 @@ fn parse_usda_u32_array(block: &str, marker: &str) -> Vec<u32> {
     let rest = &block[s + marker.len()..];
     let Some(e) = rest.find(']') else { return Vec::new() };
     rest[..e].split(',').filter_map(|p| p.trim().parse().ok()).collect()
+}
+
+/// Remap an equirectangular environment image from Blender Cycles' horizontal convention
+/// (`u_blender = (0.5 - atan2(y, x) / TAU) mod 1`) into Jolteon's (`u = atan2(y, x) / TAU`).
+#[cfg(not(target_arch = "wasm32"))]
+fn remap_blender_equirect(mut tex: Texture2D) -> Texture2D {
+    let w = tex.width as usize;
+    let h = tex.height as usize;
+    if w < 2 || h == 0 || tex.rgba32f.len() < w * h * 4 {
+        return tex;
+    }
+    let mut remapped = vec![0.0f32; w * h * 4];
+    let half = w / 2;
+    for y in 0..h {
+        let row_off = y * w * 4;
+        for x in 0..w {
+            let src_x = (half + w - 1 - x) % w;
+            let s = row_off + src_x * 4;
+            let d = row_off + x * 4;
+            remapped[d..d + 4].copy_from_slice(&tex.rgba32f[s..s + 4]);
+        }
+    }
+    tex.rgba32f = std::sync::Arc::new(remapped);
+    tex
 }

@@ -765,7 +765,7 @@ fn trace_path_band(
         }
 
         let Some(hit) = mesh_hit else {
-            let env_rad = env.eval_dir(ray.dir);
+            let env_rad = if bounce == 0 { env.eval_background(ray.dir) } else { env.eval_dir(ray.dir) };
             let w_mis = if bounce == 0 || last_was_delta {
                 1.0
             } else {
@@ -853,7 +853,7 @@ fn trace_path_band(
                 if cfg.transparent_bg {
                     return (Vec3::ZERO, 1.0 - ratio, primary_info);
                 } else {
-                    return (env.eval_dir(ray.dir) * ratio, 1.0, primary_info);
+                    return (env.eval_background(ray.dir) * ratio, 1.0, primary_info);
                 }
             }
         }

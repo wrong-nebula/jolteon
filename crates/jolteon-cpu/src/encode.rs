@@ -869,6 +869,11 @@ pub fn compose_contact_sheet(tiles: &[Vec<u8>], tile_w: u32, tile_h: u32, cols: 
 }
 
 #[cfg(test)]
+pub(crate) fn zlib_compress_for_test(data: &[u8]) -> Vec<u8> {
+    zlib_compress_fast(data)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

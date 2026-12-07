@@ -465,6 +465,12 @@ pub struct EnvConfig {
     pub preset: EnvPreset,
     pub exposure_ev: f32,
     pub rotation_deg: f32,
+    /// Camera-visible backdrop blur (`0.0` = sharp full-res env, `1.0` = maximally blurred specular mip).
+    /// Does not alter scene lighting.
+    pub bg_blur: f32,
+    /// Relative EV offset for camera-visible sky background (`0.0` = match lighting exposure).
+    /// Does not alter scene lighting.
+    pub bg_exposure_ev: f32,
 }
 
 impl Default for EnvConfig {
@@ -473,6 +479,8 @@ impl Default for EnvConfig {
             preset: EnvPreset::StudioSoft,
             exposure_ev: 0.0,
             rotation_deg: 0.0,
+            bg_blur: 0.0,
+            bg_exposure_ev: 0.0,
         }
     }
 }
@@ -546,6 +554,8 @@ pub struct RenderConfig {
     pub rt_render_scale: f32,
     /// Real-Time Mode: post-TAA/FXAA Contrast-Adaptive Sharpening (CAS, `0.0..=1.0`, default `0.35`).
     pub rt_sharpen: f32,
+    /// Real-Time / Fast Mode: stratified Vogel-disk soft shadow rays per light (`0` = auto: 1 in RT + denoiser, 2 in Fast; `1..=16`).
+    pub shadow_samples: u32,
     pub seed: u32,
     pub strict: bool,
     pub include_collision_hulls: bool,
@@ -579,6 +589,7 @@ impl Default for RenderConfig {
             fxaa_enabled: true,
             rt_render_scale: 1.0,
             rt_sharpen: 0.35,
+            shadow_samples: 0,
             seed: 42,
             strict: true,
             include_collision_hulls: false,
