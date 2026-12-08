@@ -786,12 +786,60 @@ def extract_background_spec(node):
     return None
 
 
+def export_world_volume(scene, output):
+    """Export homogeneous world Volume Scatter / Principled Volume / Volume Absorption."""
+    if not output:
+        return
+    vol_pin = output.inputs.get("Volume")
+    vol_node, _ = unreroute_socket(vol_pin)
+    if not vol_node:
+        return
+    if vol_node.type == "VOLUME_SCATTER":
+        density = socket_value(vol_node.inputs["Density"])
+        color = socket_value(vol_node.inputs["Color"])
+        aniso = socket_value(vol_node.inputs["Anisotropy"])
+        if isinstance(density, (int, float)) and density > 1e-6:
+            rgb = list(color[:3]) if isinstance(color, tuple) else [0.85, 0.88, 0.92]
+            scene["jolteon_world_volume"] = {
+                "density": float(density),
+                "color": [max(0.0, min(1.0, float(c))) for c in rgb],
+                "anisotropy": float(aniso) if isinstance(aniso, (int, float)) else 0.0,
+                "emission": [0.0, 0.0, 0.0],
+            }
+    elif vol_node.type == "VOLUME_PRINCIPLED":
+        density = socket_value(vol_node.inputs["Density"])
+        color = socket_value(vol_node.inputs["Color"])
+        aniso = socket_value(vol_node.inputs["Anisotropy"])
+        em_str = socket_value(vol_node.inputs.get("Emission Strength")) if vol_node.inputs.get("Emission Strength") else 0.0
+        em_col = socket_value(vol_node.inputs.get("Emission Color")) if vol_node.inputs.get("Emission Color") else (0.0, 0.0, 0.0, 1.0)
+        if isinstance(density, (int, float)) and density > 1e-6:
+            rgb = list(color[:3]) if isinstance(color, tuple) else [0.85, 0.88, 0.92]
+            es = float(em_str) if isinstance(em_str, (int, float)) else 0.0
+            ec = [float(c) * es for c in em_col[:3]] if isinstance(em_col, tuple) else [0.0, 0.0, 0.0]
+            scene["jolteon_world_volume"] = {
+                "density": float(density),
+                "color": [max(0.0, min(1.0, float(c))) for c in rgb],
+                "anisotropy": float(aniso) if isinstance(aniso, (int, float)) else 0.0,
+                "emission": ec,
+            }
+    elif vol_node.type == "VOLUME_ABSORPTION":
+        density = socket_value(vol_node.inputs["Density"])
+        if isinstance(density, (int, float)) and density > 1e-6:
+            scene["jolteon_world_volume"] = {
+                "density": float(density),
+                "color": [0.0, 0.0, 0.0],
+                "anisotropy": 0.0,
+                "emission": [0.0, 0.0, 0.0],
+            }
+
+
 def export_world_lighting(scene, out_path, external_paths):
     world = scene.world
     spec = None
     bg_ev = 0.0
     if world and world.node_tree:
         output = world.node_tree.get_output_node("CYCLES") or world.node_tree.get_output_node("ALL")
+        export_world_volume(scene, output)
         root, _ = unreroute_socket(output.inputs["Surface"]) if output else (None, None)
         if root is None:
             spec = ("solid", (0.0, 0.0, 0.0), 0.0)

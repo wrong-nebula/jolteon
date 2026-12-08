@@ -141,16 +141,19 @@ pub struct GpuLight {
 }
 const _: () = assert!(std::mem::size_of::<GpuLight>() == 112);
 
-/// 192-byte GPU environment header (L2 SH9 + dimensions + rotation).
+/// 240-byte GPU environment + world-volume header (L2 SH9 + dimensions + rotation + spec mips + fog).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuEnvHeader {
     pub sh_l2: [[f32; 4]; 9], // 144 B
     pub dims: [u32; 4],       // width, height, total_weight_bits, rotation_rad_bits
-    pub mip_info: [u32; 4],   // reserved
-    pub _pad: [u32; 4],
+    pub mip_info: [u32; 4],   // mip0_offset, mip0_w, mip0_h, num_mips
+    pub _pad: [u32; 4],       // bg_blur_bits, bg_exposure_scale_bits, 0, 0
+    pub vol_sigma: [f32; 4],  // rgb = scatter_albedo (0..1), w = extinction density sigma_t (m^-1)
+    pub vol_params: [f32; 4], // x = anisotropy g, y = max_distance, z = height_falloff k, w = height_base z0
+    pub vol_emit: [f32; 4],   // rgb = volumetric emission radiance/m, w = 0
 }
-const _: () = assert!(std::mem::size_of::<GpuEnvHeader>() == 192);
+const _: () = assert!(std::mem::size_of::<GpuEnvHeader>() == 240);
 
 /// 240-byte per-frame uniform block (matches `GpuFrameParams` in `shaders.metal`).
 #[repr(C)]
@@ -934,6 +937,8 @@ pub fn pack_scene_metadata_only(
             env_pixels.push([c.x, c.y, c.z, 0.0]);
         }
     }
+    let vol = scene.volume;
+    let vol_col = vol.clamped_color();
     let env_header = GpuEnvHeader {
         sh_l2,
         dims: [
@@ -944,6 +949,14 @@ pub fn pack_scene_metadata_only(
         ],
         mip_info: [mip0_offset, mip0_w, mip0_h, num_mips],
         _pad: [env.bg_blur.to_bits(), env.bg_exposure_scale.to_bits(), 0, 0],
+        vol_sigma: [vol_col.x, vol_col.y, vol_col.z, vol.density.max(0.0)],
+        vol_params: [
+            vol.clamped_anisotropy(),
+            vol.effective_max_distance(),
+            vol.height_falloff.max(0.0),
+            vol.height_base,
+        ],
+        vol_emit: [vol.emission.x.max(0.0), vol.emission.y.max(0.0), vol.emission.z.max(0.0), 0.0],
     };
 
     PackedNonGeometryArrays {

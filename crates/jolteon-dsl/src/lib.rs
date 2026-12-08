@@ -129,6 +129,17 @@ fn scene_env_fingerprint(scene: &Scene) -> u64 {
     mix(&mut h, scene.env.rotation_deg.to_bits() as u64);
     mix(&mut h, scene.env.bg_blur.to_bits() as u64);
     mix(&mut h, scene.env.bg_exposure_ev.to_bits() as u64);
+    mix(&mut h, scene.volume.density.to_bits() as u64);
+    mix(&mut h, scene.volume.color.x.to_bits() as u64);
+    mix(&mut h, scene.volume.color.y.to_bits() as u64);
+    mix(&mut h, scene.volume.color.z.to_bits() as u64);
+    mix(&mut h, scene.volume.anisotropy.to_bits() as u64);
+    mix(&mut h, scene.volume.height_falloff.to_bits() as u64);
+    mix(&mut h, scene.volume.height_base.to_bits() as u64);
+    mix(&mut h, scene.volume.max_distance.to_bits() as u64);
+    mix(&mut h, scene.volume.emission.x.to_bits() as u64);
+    mix(&mut h, scene.volume.emission.y.to_bits() as u64);
+    mix(&mut h, scene.volume.emission.z.to_bits() as u64);
     match &scene.env.preset {
         EnvPreset::StudioSoft => mix(&mut h, 1),
         EnvPreset::Studio3Point => mix(&mut h, 2),
@@ -771,6 +782,30 @@ impl Session {
                 if let Some(rot) = args.f32_kw("rot") { self.scene.env.rotation_deg = rot; }
                 if let Some(blur) = args.f32_kw("bg_blur") { self.scene.env.bg_blur = blur.clamp(0.0, 1.0); }
                 if let Some(bg_ev) = args.f32_kw("bg_ev") { self.scene.env.bg_exposure_ev = bg_ev; }
+                Ok(PipeTarget::None)
+            }
+            "fog" | "volume" => {
+                if let Some(d) = args.f32_pos(0).or_else(|| args.f32_kw("density")) {
+                    self.scene.volume.density = d.max(0.0);
+                }
+                if let Some(c) = args.vec3_kw("color") {
+                    self.scene.volume.color = Vec3::from_array(c).clamp(0.0, 1.0);
+                }
+                if let Some(g) = args.f32_kw("aniso").or_else(|| args.f32_kw("anisotropy")) {
+                    self.scene.volume.anisotropy = g.clamp(-0.95, 0.95);
+                }
+                if let Some(k) = args.f32_kw("height").or_else(|| args.f32_kw("height_falloff")) {
+                    self.scene.volume.height_falloff = k.max(0.0);
+                }
+                if let Some(z0) = args.f32_kw("base").or_else(|| args.f32_kw("height_base")) {
+                    self.scene.volume.height_base = z0;
+                }
+                if let Some(dist) = args.f32_kw("dist").or_else(|| args.f32_kw("max_dist")) {
+                    self.scene.volume.max_distance = dist.max(0.0);
+                }
+                if let Some(em) = args.vec3_kw("emission") {
+                    self.scene.volume.emission = Vec3::from_array(em).max(Vec3::ZERO);
+                }
                 Ok(PipeTarget::None)
             }
             "area_light" => {

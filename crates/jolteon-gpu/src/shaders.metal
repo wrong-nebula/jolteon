@@ -86,6 +86,9 @@ struct GpuEnvHeader {
     uint4 dims;
     uint4 mip_info;
     uint4 _pad;
+    float4 vol_sigma;  // rgb = scatter_albedo (0..1), w = extinction density sigma_t (m^-1)
+    float4 vol_params; // x = anisotropy g, y = max_distance, z = height_falloff k, w = height_base z0
+    float4 vol_emit;   // rgb = volumetric emission radiance/m, w = 0
 };
 
 struct GpuFrameParams {
@@ -1105,7 +1108,7 @@ inline float3 area_radiance(GpuLight light, float3 direction,
 
 // BSDF rays can reach a native area light even when it has no mesh in the BVH.
 inline bool intersect_area_lights(device const GpuLight* lights, uint count, float3 o, float3 d,
-                                  float t_min, float t_max, thread float3& radiance, thread float& pdf,
+                                  float t_min, thread float& t_max, thread float3& radiance, thread float& pdf,
                                   device const GpuTexDesc* descs, device const uchar* pixels, bool primary) {
     bool found = false;
     for (uint i = 0; i < count; ++i) {
@@ -1322,6 +1325,226 @@ inline float light_soft_radius(GpuLight l) {
     return 0.5f * sqrt(l.up_sx.w * l.up_sx.w + l.color_sy.w * l.color_sy.w); // rect half-diagonal (m)
 }
 
+// ── World Participating Media (Homogeneous / Exponential Height Fog, Henyey-Greenstein, God Rays) ──
+inline float vol_density_at(float z, device const GpuEnvHeader& eh) {
+    float d0 = eh.vol_sigma.w;
+    float k = eh.vol_params.z;
+    if (k <= 1e-5f) return d0;
+    float h = max(z - eh.vol_params.w, 0.0f);
+    return d0 * exp(-k * h);
+}
+
+inline float vol_optical_depth_above(float z_start, float z_end, float len, float d0, float k, float z0) {
+    float dz_k = k * (z_end - z_start);
+    if (abs(dz_k) < 1e-4f) {
+        float zm = 0.5f * (z_start + z_end);
+        return d0 * exp(-k * max(zm - z0, 0.0f)) * len;
+    }
+    float ea = exp(-k * max(z_start - z0, 0.0f));
+    float eb = exp(-k * max(z_end - z0, 0.0f));
+    return d0 * len * (ea - eb) / dz_k;
+}
+
+inline float vol_optical_depth(float3 o, float3 d, float t, device const GpuEnvHeader& eh) {
+    float d0 = eh.vol_sigma.w;
+    if (d0 <= 1e-6f || t <= 0.0f) return 0.0f;
+    float k = eh.vol_params.z;
+    if (k <= 1e-5f) return d0 * t;
+    float z0 = eh.vol_params.w;
+    float za = o.z;
+    float zb = o.z + d.z * t;
+    if (za <= z0 && zb <= z0) return d0 * t;
+    if (za >= z0 && zb >= z0) return vol_optical_depth_above(za, zb, t, d0, k, z0);
+    float t_cross = clamp((z0 - za) / d.z, 0.0f, t);
+    if (za < z0) {
+        return d0 * t_cross + vol_optical_depth_above(z0, zb, t - t_cross, d0, k, z0);
+    }
+    return vol_optical_depth_above(za, z0, t_cross, d0, k, z0) + d0 * (t - t_cross);
+}
+
+inline float vol_invert_above(float z_start, float dz, float target_tau, float max_len, float d0, float k, float z0) {
+    float rho_a = d0 * exp(-k * max(z_start - z0, 0.0f));
+    if (rho_a <= 1e-9f) return max_len;
+    float kd = k * dz;
+    if (abs(kd) < 1e-5f) return clamp(target_tau / rho_a, 1e-5f, max_len);
+    float arg = max(1.0f - target_tau * kd / rho_a, 1e-7f);
+    return clamp(-log(arg) / kd, 1e-5f, max_len);
+}
+
+inline bool vol_sample_free_flight(
+    float3 o,
+    float3 d,
+    float t_seg,
+    float u,
+    device const GpuEnvHeader& eh,
+    thread float& t_vol
+) {
+    float d0 = eh.vol_sigma.w;
+    if (d0 <= 1e-6f || t_seg <= 1e-6f) return false;
+    float xi = -log(max(1.0f - clamp(u, 0.0f, 0.999999f), 1e-7f));
+    float tau_tot = vol_optical_depth(o, d, t_seg, eh);
+    if (xi >= tau_tot) return false;
+    float k = eh.vol_params.z;
+    if (k <= 1e-5f) {
+        t_vol = clamp(xi / d0, 1e-5f, t_seg);
+        return true;
+    }
+    float z0 = eh.vol_params.w;
+    float za = o.z;
+    float zb = o.z + d.z * t_seg;
+    float tv;
+    if (za <= z0 && zb <= z0) {
+        tv = xi / d0;
+    } else if (za >= z0 && zb >= z0) {
+        tv = vol_invert_above(za, d.z, xi, t_seg, d0, k, z0);
+    } else {
+        float t_cross = clamp((z0 - za) / d.z, 0.0f, t_seg);
+        if (za < z0) {
+            float tau1 = d0 * t_cross;
+            tv = (xi <= tau1)
+                ? (xi / d0)
+                : (t_cross + vol_invert_above(z0, d.z, xi - tau1, t_seg - t_cross, d0, k, z0));
+        } else {
+            float tau1 = vol_optical_depth_above(za, z0, t_cross, d0, k, z0);
+            tv = (xi <= tau1)
+                ? vol_invert_above(za, d.z, xi, t_cross, d0, k, z0)
+                : (t_cross + (xi - tau1) / d0);
+        }
+    }
+    t_vol = clamp(tv, 1e-5f, t_seg);
+    return true;
+}
+
+inline bool vol_sample_truncated(
+    float3 o,
+    float3 d,
+    float t_seg,
+    float u,
+    device const GpuEnvHeader& eh,
+    thread float& t_vol,
+    thread float& out_tr
+) {
+    float d0 = eh.vol_sigma.w;
+    if (d0 <= 1e-6f || t_seg <= 1e-6f) {
+        out_tr = 1.0f;
+        return false;
+    }
+    float tau_tot = vol_optical_depth(o, d, t_seg, eh);
+    out_tr = exp(-tau_tot);
+    float scatter_prob = 1.0f - out_tr;
+    if (scatter_prob <= 1e-6f) return false;
+    // Sample truncated exponential conditioned on scattering in [0, t_seg]
+    float u_eff = clamp(u, 0.0f, 0.999999f) * scatter_prob;
+    return vol_sample_free_flight(o, d, t_seg, u_eff, eh, t_vol);
+}
+
+inline float vol_eval_hg(float cos_theta, float g) {
+    float gc = clamp(g, -0.95f, 0.95f);
+    float g2 = gc * gc;
+    float denom = max(1.0f + g2 - 2.0f * gc * clamp(cos_theta, -1.0f, 1.0f), 1e-5f);
+    return (1.0f - g2) / (4.0f * PI * denom * sqrt(denom));
+}
+
+inline float3 vol_sample_hg(float3 ray_d, float g, float2 u) {
+    float gc = clamp(g, -0.95f, 0.95f);
+    float cos_t;
+    if (abs(gc) < 1e-3f) {
+        cos_t = 1.0f - 2.0f * u.x;
+    } else {
+        float s = (1.0f - gc * gc) / max(1.0f - gc + 2.0f * gc * u.x, 1e-5f);
+        cos_t = clamp((1.0f + gc * gc - s * s) / (2.0f * gc), -1.0f, 1.0f);
+    }
+    float sin_t = sqrt(max(1.0f - cos_t * cos_t, 0.0f));
+    float phi = TAU * u.y;
+    float3 t_b, b_b;
+    make_onb(ray_d, t_b, b_b);
+    return normalize(t_b * (sin_t * cos(phi)) + b_b * (sin_t * sin(phi)) + ray_d * cos_t);
+}
+
+inline float3 vol_raymarch_single_scatter(
+    instance_acceleration_structure accel,
+    bool has_mask,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    device const GpuMaterial* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar* tex_pixels,
+    device const GpuLight* lights,
+    uint n_lights,
+    device const GpuEnvHeader& eh,
+    float3 ray_o,
+    float3 ray_d,
+    float t_march,
+    float ign_jit,
+    thread uint& rng,
+    thread float& out_tr
+) {
+    float max_d = eh.vol_params.y;
+    float t_end = min(t_march, max_d);
+    if (eh.vol_sigma.w <= 1e-6f || t_end <= 1e-4f) {
+        out_tr = 1.0f;
+        return float3(0.0f);
+    }
+    float3 albedo = eh.vol_sigma.xyz;
+    float d0 = eh.vol_sigma.w;
+    float g = eh.vol_params.x;
+    float3 emit_base = eh.vol_emit.xyz;
+    float3 env_amb = eval_env_sh(ray_d, eh) * (0.25f * INV_PI);
+
+    const uint N_STEPS = 16u;
+    float inv_n = 1.0f / float(N_STEPS);
+    float tr = 1.0f;
+    float3 inscatter = float3(0.0f);
+    uint light_n = min(n_lights, 8u);
+    float prev_t = 0.0f;
+
+    for (uint s = 0u; s < N_STEPS; ++s) {
+        // Quadratic-biased step spacing gives dense shafts near camera/windows & smooth far haze
+        float u1 = float(s + 1u) * inv_n;
+        float next_t = t_end * (u1 * sqrt(u1));
+        float dt = next_t - prev_t;
+        float t_mid = prev_t + dt * ign_jit;
+        prev_t = next_t;
+        if (dt <= 1e-5f) continue;
+
+        float3 p = ray_o + ray_d * t_mid;
+        float rho = vol_density_at(p.z, eh);
+        if (rho <= 1e-7f) continue;
+
+        float step_tau = rho * dt;
+        float tr_mid = tr * exp(-0.5f * step_tau);
+        float3 l_sum = env_amb;
+
+        for (uint ti = 0u; ti < light_n; ++ti) {
+            uint li = (n_lights <= 8u) ? ti : pick_light_cdf(lights, n_lights, rng_f32(rng));
+            float w_pick = (n_lights <= 8u) ? 1.0f : (1.0f / max(float(light_n) * lights[li].cdf_info.x, 1e-5f));
+            float3 wi, lrad;
+            float ldist, lpdf;
+            bool is_d;
+            if (sample_gpu_light(lights[li], p, float2(0.5f, 0.5f), wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) {
+                float phase = vol_eval_hg(dot(ray_d, wi), g);
+                float3 unocc = lrad * (phase * w_pick / max(lpdf, 1e-5f));
+                if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
+                    if (!hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, p, wi, 1e-3f, ldist - 1e-3f)) {
+                        float l_tr = exp(-vol_optical_depth(p, wi, min(ldist, max_d), eh));
+                        l_sum += unocc * l_tr;
+                    }
+                }
+            }
+        }
+
+        float3 emit_local = emit_base * (rho / max(d0, 1e-6f));
+        inscatter += tr_mid * (albedo * (rho * l_sum) + emit_local) * dt;
+        tr *= exp(-step_tau);
+        if (tr < 1e-3f) break;
+    }
+
+    out_tr = exp(-vol_optical_depth(ray_o, ray_d, t_end, eh));
+    return inscatter;
+}
+
 kernel void kernel_realtime(
     instance_acceleration_structure accel [[buffer(0)]],
     device const GpuVertex* verts [[buffer(1)]],
@@ -1352,11 +1575,33 @@ kernel void kernel_realtime(
     float3 ray_o;
     float3 ray_d = generate_primary_dir(gid, fp, float2(0.5f, 0.5f), ray_o);
 
+    // Screen-space Interleaved Gradient Noise (IGN) with temporal frame offset for blue-noise soft shadows, RTAO, and god rays
+    float frame_f = float(fp.flags_seed.w & 31u);
+    float ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y) + 0.137f * frame_f));
+    float ign2 = fract(52.9829189f * fract(0.06711056f * float(gid.x + 17u) + 0.00583715f * float(gid.y + 31u) + 0.293f * frame_f));
+
     HitInfo hit;
     GpuPixelOut po;
     bool has_mask = (fp.opts.x & 2u) != 0u;
+    uint n_lights = fp.flags_seed.y;
     if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, fp.cam_pos_near.w, fp.cam_fwd_far.w, hit)) {
         float3 bg = eval_env_bg(ray_d, *env_hdr, env_pix);
+        if (env_hdr->vol_sigma.w > 1e-6f) {
+            float vol_jit = fract(ign + float(fp.flags_seed.w) * 0.61803399f);
+            float vol_tr = 1.0f;
+            float3 vol_in = vol_raymarch_single_scatter(
+                accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels,
+                lights, n_lights, *env_hdr, ray_o, ray_d, fp.cam_fwd_far.w, vol_jit, rng, vol_tr
+            );
+            bg = bg * vol_tr + vol_in;
+            float taa_a = fp.prev_pos_taa.w;
+            if (taa_a > 0.0f && fp.prev_fwd_still.w > 0.5f) {
+                float4 prev = history_hdr[idx];
+                float w_c = taa_a / (1.0f + luma(bg));
+                float w_h = (1.0f - taa_a) / (1.0f + luma(prev.xyz));
+                bg = (bg * w_c + prev.xyz * w_h) / max(w_c + w_h, 1e-6f);
+            }
+        }
         po.beauty_alpha = float4(bg, fp.opts.y != 0u ? 0.0f : 1.0f);
         po.albedo_rough = float4(1.0f);
         po.normal_depth = float4(0.0f, 0.0f, 0.0f, 1e30f);
@@ -1373,15 +1618,9 @@ kernel void kernel_realtime(
     float3 wo = normalize(-ray_d);
     float3 sh_o = sp.pos + sp.geom_n * 2e-4f;
 
-    // Screen-space Interleaved Gradient Noise (IGN) with temporal frame offset for blue-noise soft shadows + RTAO
-    float frame_f = float(fp.flags_seed.w & 31u);
-    float ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y) + 0.137f * frame_f));
-    float ign2 = fract(52.9829189f * fract(0.06711056f * float(gid.x + 17u) + 0.00583715f * float(gid.y + 31u) + 0.293f * frame_f));
-
     // Direct lights with IGN Vogel-disk soft shadows + physical contact-hardening blocker distance
     float3 direct_occ = float3(0.0f);
     float3 direct_unocc = float3(0.0f);
-    uint n_lights = fp.flags_seed.y;
     uint sh_spp = clamp(uint(fp.aperture_scale.y + 0.5f), 1u, 16u);
     float inv_sh_spp = 1.0f / float(sh_spp);
     float px_per_m = float(h) / max(2.0f * hit.t * fp.cam_up_hh.w, 1e-4f);
@@ -1413,6 +1652,9 @@ kernel void kernel_realtime(
                 if (ndl > 1e-4f && max(max(lrad.x, lrad.y), lrad.z) * ndl > 1e-3f) {
                     float3 f = eval_bsdf_pbr(sp, wo, wi);
                     float3 contrib = f * lrad * ((ndl * weight_mul * inv_taps) / max(lpdf, 1e-5f));
+                    if (env_hdr->vol_sigma.w > 1e-6f) {
+                        contrib *= exp(-vol_optical_depth(sh_o, wi, min(ldist, env_hdr->vol_params.y), *env_hdr));
+                    }
                     direct_unocc += contrib;
                     sh_den += inv_taps;
                     bool occ;
@@ -1494,6 +1736,17 @@ kernel void kernel_realtime(
 
     float3 col = direct + diff_ibl + spec_ibl + sheen_ibl + trans_ibl;
 
+    // Single-scattering shadowed volumetric raymarch & distance haze (zero overhead when density == 0)
+    float vol_surf_tr = 1.0f;
+    if (env_hdr->vol_sigma.w > 1e-6f) {
+        float vol_jit = fract(ign + float(fp.flags_seed.w) * 0.61803399f);
+        float3 vol_in = vol_raymarch_single_scatter(
+            accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels,
+            lights, n_lights, *env_hdr, ray_o, ray_d, hit.t, vol_jit, rng, vol_surf_tr
+        );
+        col = col * vol_surf_tr + vol_in;
+    }
+
     // Stationary/running-average GPU TAA blend when taa_alpha > 0
     float taa_a = fp.prev_pos_taa.w;
     float taa_cur_w = 1.0f;
@@ -1522,7 +1775,7 @@ kernel void kernel_realtime(
     );
     shadow_vis_out[idx] = half4(half3(vis_rgb), half(penumbra_px));
     float has_dir = any(direct_unocc > float3(1e-5f)) ? taa_cur_w : 0.0f;
-    direct_unocc_out[idx] = half4(half3(clamp(direct_unocc, 0.0f, 65000.0f)), half(has_dir));
+    direct_unocc_out[idx] = half4(half3(clamp(direct_unocc * vol_surf_tr, 0.0f, 65000.0f)), half(has_dir));
 }
 
 // ── KERNEL 1B: Contact-Hardening Penumbra-Adaptive Edge-Stopping Shadow Denoiser (2-pass À-Trous) ──
@@ -1741,17 +1994,157 @@ kernel void kernel_pathtrace(
             for (uint bounce = 0u; bounce <= max_b; ++bounce) {
                 HitInfo hit;
                 bool mesh_hit = hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, t_min, t_max, hit);
+                float t_best = mesh_hit ? hit.t : t_max;
+                bool area_hit = false;
+                float3 area_emission = float3(0.0f);
+                float area_pdf = 1.0f;
                 if (has_area_lights) {
-                    float3 emission;
-                    float light_pdf;
-                    if (intersect_area_lights(lights, n_lights, ray_o, ray_d, t_min,
-                                              mesh_hit ? hit.t : t_max, emission, light_pdf, tex_descs, tex_pixels, bounce == 0u)) {
-                        float weight = last_delta ? 1.0f : power_heuristic(last_pdf, light_pdf);
-                        float3 c = clamp_path(thru * emission * weight, bounce, fp.path_clamp);
-                        rad += c;
-                        if (first_is_spec) s_spec += c; else s_diff += c;
-                        break;
+                    area_hit = intersect_area_lights(lights, n_lights, ray_o, ray_d, t_min,
+                                                     t_best, area_emission, area_pdf, tex_descs, tex_pixels, bounce == 0u);
+                }
+
+                // Physically based participating media:
+                // - Bounce 0 (camera ray): variance-reduced transmittance split (deterministic T on surface +
+                //   truncated-CDF single-scattering NEE weighted by 1 - T on every sample, keeping MetalRR G-buffer 100% intact).
+                // - Bounce >= 1: full free-flight volumetric multi-scattering with Henyey-Greenstein phase sampling.
+                if (env_hdr->vol_sigma.w > 1e-6f) {
+                    float vol_max_d = env_hdr->vol_params.y;
+                    float t_seg = min(t_best, vol_max_d);
+                    float vol_d0 = env_hdr->vol_sigma.w;
+                    float vol_g = env_hdr->vol_params.x;
+                    if (bounce == 0u) {
+                        float t_vol = 0.0f;
+                        float tr_seg = 1.0f;
+                        if (vol_sample_truncated(ray_o, ray_d, t_seg, rng_f32(rng), *env_hdr, t_vol, tr_seg)) {
+                            float scatter_w = 1.0f - tr_seg;
+                            float3 p_vol = ray_o + ray_d * t_vol;
+                            float3 v_thru = thru * scatter_w;
+                            float3 v_em = env_hdr->vol_emit.xyz;
+                            if (any(v_em > float3(0.0f))) {
+                                float3 em_c = clamp_path(v_thru * (v_em / max(vol_d0, 1e-6f)), 0u, fp.path_clamp);
+                                rad += em_c;
+                                s_diff += em_c;
+                            }
+                            v_thru *= env_hdr->vol_sigma.xyz;
+
+                            if (n_lights > 0u) {
+                                uint li = pick_light_cdf(lights, n_lights, rng_f32(rng));
+                                float l_pick_pdf = lights[li].cdf_info.x;
+                                float3 wi_v, lrad_v;
+                                float ldist_v, lpdf_v;
+                                bool is_d_v;
+                                if (sample_gpu_light(lights[li], p_vol, float2(rng_f32(rng), rng_f32(rng)), wi_v, ldist_v, lrad_v, lpdf_v, is_d_v, tex_descs, tex_pixels)) {
+                                    float phase = vol_eval_hg(dot(ray_d, wi_v), vol_g);
+                                    float p_src = max(lpdf_v * l_pick_pdf, 1e-6f);
+                                    float3 unocc = v_thru * lrad_v * (phase / p_src);
+                                    if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
+                                        float3 tr = shadow_transmittance(accel, fp.opts.x, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, p_vol, wi_v, ldist_v - 1e-4f);
+                                        if (any(tr > 0.0f)) {
+                                            tr *= exp(-vol_optical_depth(p_vol, wi_v, min(ldist_v, vol_max_d), *env_hdr));
+                                            float3 c = clamp_path(unocc * tr, 0u, fp.path_clamp);
+                                            rad += c;
+                                            s_diff += c;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (as_type<float>(env_hdr->dims.z) > 1e-6f) {
+                                float3 wi_e, erad_e;
+                                float epdf_e;
+                                sample_env(float2(rng_f32(rng), rng_f32(rng)), *env_hdr, env_pix, env_row_cdf, env_cond_cdf, wi_e, erad_e, epdf_e);
+                                float phase = vol_eval_hg(dot(ray_d, wi_e), vol_g);
+                                float3 unocc = v_thru * erad_e * (phase / max(epdf_e, 1e-6f));
+                                if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
+                                    float3 tr = shadow_transmittance(accel, fp.opts.x, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, p_vol, wi_e, 1e6f);
+                                    if (any(tr > 0.0f)) {
+                                        tr *= exp(-vol_optical_depth(p_vol, wi_e, vol_max_d, *env_hdr));
+                                        float3 c = clamp_path(unocc * tr, 0u, fp.path_clamp);
+                                        rad += c;
+                                        s_diff += c;
+                                    }
+                                }
+                            }
+                        }
+                        thru *= tr_seg;
+                    } else {
+                        float t_vol = 0.0f;
+                        if (vol_sample_free_flight(ray_o, ray_d, t_seg, rng_f32(rng), *env_hdr, t_vol)) {
+                            float3 p_vol = ray_o + ray_d * t_vol;
+                            float3 v_em = env_hdr->vol_emit.xyz;
+                            if (any(v_em > float3(0.0f))) {
+                                float3 em_c = clamp_path(thru * (v_em / max(vol_d0, 1e-6f)), bounce, fp.path_clamp);
+                                rad += em_c;
+                                if (first_is_spec) s_spec += em_c; else s_diff += em_c;
+                            }
+                            thru *= env_hdr->vol_sigma.xyz;
+                            uint shadow_flags_v = (bounce >= 2u) ? (fp.opts.x & ~1u) : fp.opts.x;
+
+                            if (n_lights > 0u) {
+                                uint li = pick_light_cdf(lights, n_lights, rng_f32(rng));
+                                float l_pick_pdf = lights[li].cdf_info.x;
+                                float3 wi_v, lrad_v;
+                                float ldist_v, lpdf_v;
+                                bool is_d_v;
+                                if (sample_gpu_light(lights[li], p_vol, float2(rng_f32(rng), rng_f32(rng)), wi_v, ldist_v, lrad_v, lpdf_v, is_d_v, tex_descs, tex_pixels)) {
+                                    float phase = vol_eval_hg(dot(ray_d, wi_v), vol_g);
+                                    float p_src = max(lpdf_v * l_pick_pdf, 1e-6f);
+                                    float3 unocc = thru * lrad_v * (phase / p_src);
+                                    if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
+                                        float3 tr = shadow_transmittance(accel, shadow_flags_v, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, p_vol, wi_v, ldist_v - 1e-4f);
+                                        if (any(tr > 0.0f)) {
+                                            tr *= exp(-vol_optical_depth(p_vol, wi_v, min(ldist_v, vol_max_d), *env_hdr));
+                                            float w_mis = is_d_v ? 1.0f : power_heuristic(p_src, phase);
+                                            float3 c = clamp_path(unocc * tr * w_mis, bounce, fp.path_clamp);
+                                            rad += c;
+                                            if (first_is_spec) s_spec += c; else s_diff += c;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (as_type<float>(env_hdr->dims.z) > 1e-6f) {
+                                float3 wi_e, erad_e;
+                                float epdf_e;
+                                sample_env(float2(rng_f32(rng), rng_f32(rng)), *env_hdr, env_pix, env_row_cdf, env_cond_cdf, wi_e, erad_e, epdf_e);
+                                float phase = vol_eval_hg(dot(ray_d, wi_e), vol_g);
+                                float3 unocc = thru * erad_e * (phase / max(epdf_e, 1e-6f));
+                                if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
+                                    float3 tr = shadow_transmittance(accel, shadow_flags_v, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, p_vol, wi_e, 1e6f);
+                                    if (any(tr > 0.0f)) {
+                                        tr *= exp(-vol_optical_depth(p_vol, wi_e, vol_max_d, *env_hdr));
+                                        float w_mis = power_heuristic(epdf_e, phase);
+                                        float3 c = clamp_path(unocc * tr * w_mis, bounce, fp.path_clamp);
+                                        rad += c;
+                                        if (first_is_spec) s_spec += c; else s_diff += c;
+                                    }
+                                }
+                            }
+
+                            if (bounce == max_b) break;
+                            float3 old_d = ray_d;
+                            ray_d = vol_sample_hg(old_d, vol_g, float2(rng_f32(rng), rng_f32(rng)));
+                            ray_o = p_vol;
+                            t_min = 1e-4f;
+                            last_delta = false;
+                            last_pdf = max(vol_eval_hg(dot(old_d, ray_d), vol_g), 1e-5f);
+                            float max_thru = max(max(thru.x, thru.y), thru.z);
+                            if (bounce >= 2u || max_thru < 0.95f) {
+                                float p_surv = clamp(max_thru, 0.05f, 0.95f);
+                                if (rng_f32(rng) > p_surv) break;
+                                thru *= (1.0f / p_surv);
+                            }
+                            continue;
+                        }
                     }
+                }
+
+                if (area_hit) {
+                    float weight = last_delta ? 1.0f : power_heuristic(last_pdf, area_pdf);
+                    float3 c = clamp_path(thru * area_emission * weight, bounce, fp.path_clamp);
+                    rad += c;
+                    if (first_is_spec) s_spec += c; else s_diff += c;
+                    break;
                 }
                 if (!mesh_hit) {
                     float3 er = (bounce == 0u)
@@ -1868,6 +2261,9 @@ kernel void kernel_pathtrace(
                                 sh_tests_f += 1.0f;
                                 float3 tr = shadow_transmittance(accel, shadow_flags, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, ldist - 1e-4f);
                                 if (any(tr > 0.0f)) {
+                                    if (env_hdr->vol_sigma.w > 1e-6f) {
+                                        tr *= exp(-vol_optical_depth(sh_o, wi, min(ldist, env_hdr->vol_params.y), *env_hdr));
+                                    }
                                     scale_l *= tr;
                                     float w_mis = is_d ? 1.0f : power_heuristic(p_src, eval_bsdf_pdf_pbr(sp, wo, wi));
                                     float3 c = unocc * tr * w_mis;
@@ -1904,6 +2300,9 @@ kernel void kernel_pathtrace(
                         if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
                             float3 tr = shadow_transmittance(accel, shadow_flags, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi_e, 1e6f);
                             if (any(tr > 0.0f)) {
+                                if (env_hdr->vol_sigma.w > 1e-6f) {
+                                    tr *= exp(-vol_optical_depth(sh_o, wi_e, env_hdr->vol_params.y, *env_hdr));
+                                }
                                 scale_e *= tr;
                                 float w_mis = power_heuristic(epdf, eval_bsdf_pdf_pbr(sp, wo, wi_e));
                                 float3 c = unocc * tr * w_mis;

@@ -460,6 +460,197 @@ pub enum EnvPreset {
     Hdri(Texture2D),
 }
 
+/// Homogeneous or exponential height-falloff participating medium for atmospheric haze,
+/// volumetric fog, and god rays across Real-Time, Fast, and Path-Traced engines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldVolume {
+    /// Extinction density `sigma_t` in `m^-1` (`<= 0.0` disables volume evaluation with zero overhead).
+    pub density: f32,
+    /// Linear RGB single-scattering albedo (`sigma_s = color * density`, `sigma_a = (1 - color) * density`).
+    pub color: Vec3,
+    /// Henyey-Greenstein phase anisotropy `g` in `-0.95..=0.95` (`0.0` isotropic, `0.6..0.85` crisp god rays).
+    pub anisotropy: f32,
+    /// Exponential height falloff `k` (`m^-1`) above `height_base` (`0.0` = uniform volume).
+    pub height_falloff: f32,
+    /// Base elevation `z0` (Z-up meters) where density is full strength when `height_falloff > 0`.
+    pub height_base: f32,
+    /// Maximum scattering/marching distance in meters (`<= 0.0` = auto default `60.0 m`).
+    pub max_distance: f32,
+    /// Volumetric emission radiance per meter at base density (`Vec3::ZERO` by default).
+    pub emission: Vec3,
+}
+
+impl Default for WorldVolume {
+    fn default() -> Self {
+        Self {
+            density: 0.0,
+            color: Vec3::new(0.85, 0.88, 0.92),
+            anisotropy: 0.65,
+            height_falloff: 0.0,
+            height_base: 0.0,
+            max_distance: 0.0,
+            emission: Vec3::ZERO,
+        }
+    }
+}
+
+impl WorldVolume {
+    #[inline(always)]
+    pub fn is_active(&self) -> bool {
+        self.density > 1e-6
+    }
+
+    #[inline(always)]
+    pub fn effective_max_distance(&self) -> f32 {
+        if self.max_distance > 0.0 { self.max_distance } else { 60.0 }
+    }
+
+    #[inline(always)]
+    pub fn clamped_anisotropy(&self) -> f32 {
+        self.anisotropy.clamp(-0.95, 0.95)
+    }
+
+    #[inline(always)]
+    pub fn clamped_color(&self) -> Vec3 {
+        self.color.clamp(0.0, 1.0)
+    }
+
+    /// Local extinction density `rho(z)` at world height `z`.
+    #[inline(always)]
+    pub fn density_at(&self, z: f32) -> f32 {
+        if self.height_falloff <= 1e-5 {
+            self.density
+        } else {
+            let h = (z - self.height_base).max(0.0);
+            self.density * (-self.height_falloff * h).exp()
+        }
+    }
+
+    /// Exact closed-form optical depth `integral_0^t rho(o.z + s * d.z) ds`.
+    #[inline]
+    pub fn optical_depth(&self, o: Vec3, d: Vec3, t: f32) -> f32 {
+        if !self.is_active() || t <= 0.0 {
+            return 0.0;
+        }
+        let k = self.height_falloff;
+        if k <= 1e-5 {
+            return self.density * t;
+        }
+        let z0 = self.height_base;
+        let za = o.z;
+        let zb = o.z + d.z * t;
+        let above_piece = |z_start: f32, z_end: f32, len: f32| -> f32 {
+            let dz_k = k * (z_end - z_start);
+            if dz_k.abs() < 1e-4 {
+                let zm = 0.5 * (z_start + z_end);
+                self.density * (-k * (zm - z0).max(0.0)).exp() * len
+            } else {
+                let ea = (-k * (z_start - z0).max(0.0)).exp();
+                let eb = (-k * (z_end - z0).max(0.0)).exp();
+                self.density * len * (ea - eb) / dz_k
+            }
+        };
+        if za <= z0 && zb <= z0 {
+            self.density * t
+        } else if za >= z0 && zb >= z0 {
+            above_piece(za, zb, t)
+        } else {
+            let t_cross = ((z0 - za) / d.z).clamp(0.0, t);
+            if za < z0 {
+                self.density * t_cross + above_piece(z0, zb, t - t_cross)
+            } else {
+                above_piece(za, z0, t_cross) + self.density * (t - t_cross)
+            }
+        }
+    }
+
+    /// Analytic inverse-CDF free-flight distance sample along `[0, t_seg]` (`u` in `[0, 1)`).
+    /// Returns `Some(t_vol)` when a scattering/absorption event occurs before `t_seg`,
+    /// or `None` when the ray transmits through to `t_seg` (exact unit weight `T / P = 1`).
+    #[inline]
+    pub fn sample_free_flight(&self, o: Vec3, d: Vec3, t_seg: f32, u: f32) -> Option<f32> {
+        if !self.is_active() || t_seg <= 1e-6 {
+            return None;
+        }
+        let xi = -(1.0 - u.clamp(0.0, 0.999_999)).ln();
+        let tau_tot = self.optical_depth(o, d, t_seg);
+        if xi >= tau_tot {
+            return None;
+        }
+        let k = self.height_falloff;
+        if k <= 1e-5 {
+            return Some((xi / self.density).clamp(1e-5, t_seg));
+        }
+        let z0 = self.height_base;
+        let invert_above = |z_start: f32, dz: f32, target_tau: f32, max_len: f32| -> f32 {
+            let rho_a = self.density * (-k * (z_start - z0).max(0.0)).exp();
+            if rho_a <= 1e-9 {
+                return max_len;
+            }
+            let kd = k * dz;
+            if kd.abs() < 1e-5 {
+                (target_tau / rho_a).clamp(1e-5, max_len)
+            } else {
+                let arg = (1.0 - target_tau * kd / rho_a).max(1e-7);
+                (-arg.ln() / kd).clamp(1e-5, max_len)
+            }
+        };
+        let za = o.z;
+        let zb = o.z + d.z * t_seg;
+        let t_vol = if za <= z0 && zb <= z0 {
+            xi / self.density
+        } else if za >= z0 && zb >= z0 {
+            invert_above(za, d.z, xi, t_seg)
+        } else {
+            let t_cross = ((z0 - za) / d.z).clamp(0.0, t_seg);
+            if za < z0 {
+                let tau1 = self.density * t_cross;
+                if xi <= tau1 {
+                    xi / self.density
+                } else {
+                    t_cross + invert_above(z0, d.z, xi - tau1, t_seg - t_cross)
+                }
+            } else {
+                let tau1 = self.optical_depth(o, d, t_cross);
+                if xi <= tau1 {
+                    invert_above(za, d.z, xi, t_cross)
+                } else {
+                    t_cross + (xi - tau1) / self.density
+                }
+            }
+        };
+        Some(t_vol.clamp(1e-5, t_seg))
+    }
+
+    /// Normalized Henyey-Greenstein phase function `P_HG(cos_theta, g)` (integrates to 1 over sphere).
+    #[inline(always)]
+    pub fn eval_hg(cos_theta: f32, g: f32) -> f32 {
+        let g = g.clamp(-0.95, 0.95);
+        let g2 = g * g;
+        let denom = (1.0 + g2 - 2.0 * g * cos_theta.clamp(-1.0, 1.0)).max(1e-5);
+        (1.0 - g2) / (4.0 * PI * denom * denom.sqrt())
+    }
+
+    /// Exact Henyey-Greenstein importance-sampled direction around `ray_dir` (`cos_theta = dot(ray_dir, wi)`).
+    #[inline]
+    pub fn sample_hg(ray_dir: Vec3, g: f32, u: Vec2) -> Vec3 {
+        let g = g.clamp(-0.95, 0.95);
+        let cos_t = if g.abs() < 1e-3 {
+            1.0 - 2.0 * u.x
+        } else {
+            let s = (1.0 - g * g) / (1.0 - g + 2.0 * g * u.x).max(1e-5);
+            ((1.0 + g * g - s * s) / (2.0 * g)).clamp(-1.0, 1.0)
+        };
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let phi = crate::TAU * u.y;
+        let w = ray_dir.normalize();
+        let up = if w.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
+        let t = up.cross(w).normalize();
+        let b = w.cross(t);
+        (t * (sin_t * phi.cos()) + b * (sin_t * phi.sin()) + w * cos_t).normalize()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EnvConfig {
     pub preset: EnvPreset,
@@ -634,6 +825,7 @@ pub struct Scene {
     pub exposure_ev: Option<f32>,
     pub cycles_sampling: Option<CyclesSampling>,
     pub env: EnvConfig,
+    pub volume: WorldVolume,
     /// Non-fatal diagnostics (e.g. `.blend` unsupported nodes, loader warnings).
     pub warnings: Vec<String>,
     /// Fatal preflight issues when `--strict` is active (e.g. `.blend` unapplied modifiers/GeoNodes).
@@ -654,6 +846,7 @@ impl Default for Scene {
             exposure_ev: None,
             cycles_sampling: None,
             env: EnvConfig::default(),
+            volume: WorldVolume::default(),
             warnings: Vec::new(),
             preflight_errors: Vec::new(),
         }
@@ -720,5 +913,66 @@ impl Scene {
 
     pub fn find_object(&self, name: &str) -> Option<usize> {
         self.objects.iter().position(|o| o.name == name)
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+
+    #[test]
+    fn world_volume_optical_depth_and_free_flight_match_quadrature() {
+        let vol = WorldVolume {
+            density: 0.25,
+            color: Vec3::new(0.8, 0.85, 0.9),
+            anisotropy: 0.72,
+            height_falloff: 0.4,
+            height_base: 1.5,
+            max_distance: 30.0,
+            emission: Vec3::ZERO,
+        };
+        // Test ray crossing height_base both upward and downward
+        for &(o, d, t) in &[
+            (Vec3::new(0.0, 0.0, 0.5), Vec3::new(0.3, 0.2, 0.6).normalize(), 8.0f32),
+            (Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.1, -0.2, -0.8).normalize(), 6.0f32),
+            (Vec3::new(0.0, 0.0, 2.5), Vec3::new(1.0, 0.0, 0.0), 5.0f32),
+        ] {
+            let analytic = vol.optical_depth(o, d, t);
+            let n = 4096;
+            let dt = t / n as f32;
+            let mut quad = 0.0f32;
+            for i in 0..n {
+                let s = (i as f32 + 0.5) * dt;
+                quad += vol.density_at(o.z + d.z * s) * dt;
+            }
+            assert!(
+                (analytic - quad).abs() < 1e-4,
+                "optical_depth mismatch: analytic={analytic} quad={quad}"
+            );
+
+            // Inverse CDF consistency: optical_depth(t_vol) == -ln(1 - u)
+            for &u in &[0.1f32, 0.35, 0.65] {
+                if let Some(tv) = vol.sample_free_flight(o, d, t, u) {
+                    let tau_tv = vol.optical_depth(o, d, tv);
+                    let expected_tau = -(1.0 - u).ln();
+                    assert!(
+                        (tau_tv - expected_tau).abs() < 1e-3,
+                        "free-flight inverse CDF mismatch at u={u}: tau(tv)={tau_tv} expected={expected_tau}"
+                    );
+                }
+            }
+        }
+
+        // Henyey-Greenstein normalization over sphere (integral_{-1}^1 2*pi * P_HG(mu) dmu == 1)
+        for &g in &[0.0f32, 0.72, -0.5] {
+            let n = 4096;
+            let dmu = 2.0 / n as f32;
+            let mut sum = 0.0f32;
+            for i in 0..n {
+                let mu = -1.0 + (i as f32 + 0.5) * dmu;
+                sum += WorldVolume::eval_hg(mu, g) * (2.0 * PI) * dmu;
+            }
+            assert!((sum - 1.0).abs() < 1e-3, "HG integral for g={g} was {sum}");
+        }
     }
 }

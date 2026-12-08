@@ -256,6 +256,12 @@ tree.links.new(bg_light.outputs[0], mix.inputs[1])
 tree.links.new(bg_cam.outputs[0], mix.inputs[2])
 tree.links.new(mix.outputs[0], out.inputs["Surface"])
 
+vol = tree.nodes.new("ShaderNodeVolumeScatter")
+vol.inputs["Color"].default_value = (0.75, 0.85, 0.95, 1.0)
+vol.inputs["Density"].default_value = 0.05
+vol.inputs["Anisotropy"].default_value = 0.7
+tree.links.new(vol.outputs[0], out.inputs["Volume"])
+
 bpy.ops.wm.save_as_mainfile(filepath=ext_blend)
 env.image.pack()
 bpy.ops.wm.save_as_mainfile(filepath=packed_blend)
@@ -343,6 +349,21 @@ bpy.ops.wm.save_as_mainfile(filepath=packed_blend)
         (scene.env.bg_exposure_ev - (-2.0)).abs() < 1e-4,
         "expected bg_exposure_ev=-2.0 (cam_strength=0.5 / light_strength=2.0), got {}",
         scene.env.bg_exposure_ev
+    );
+    assert!(
+        (scene.volume.density - 0.05).abs() < 1e-4,
+        "expected world volume density=0.05, got {}",
+        scene.volume.density
+    );
+    assert!(
+        (scene.volume.anisotropy - 0.7).abs() < 1e-4,
+        "expected world volume anisotropy=0.7, got {}",
+        scene.volume.anisotropy
+    );
+    assert!(
+        (scene.volume.color.x - 0.75).abs() < 1e-3 && (scene.volume.color.z - 0.95).abs() < 1e-3,
+        "expected world volume color (0.75,0.85,0.95), got {:?}",
+        scene.volume.color
     );
     let baked = jolteon_cpu::env::BakedEnv::build(&scene.env);
     // Hotspot at u_blender=0.5 (+X) with Mapping POINT rot_z=+90 deg aligns with dir=(0, -1, 0):
