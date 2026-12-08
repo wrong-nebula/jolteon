@@ -1,0 +1,90 @@
+--- a/crates/jolteon-cpu/src/path_cycles.rs
++++ b/crates/jolteon-cpu/src/path_cycles.rs
+@@ -17,6 +17,10 @@
+     Camera, CameraProjection, Light, LightKind, Ray, RenderConfig, Scene, Vec2, Vec3,
+     LOBE_ALPHA_MASK, LOBE_EMISSION, LOBE_TRANSMISSION, PI, TAU,
+ };
++
++#[path = "radiant_probe.rs"]
++mod radiant_probe;
++use radiant_probe::Probe;
+ 
+ const PT_TILE: usize = 16;
+ 
+@@ -435,6 +439,10 @@
+         .iter()
+         .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0) || scene.objects.iter().any(|o| !o.casts_shadow);
+ 
++    let probe = std::env::var("JOLTEON_PROBE_MODE").ok().map(|mode| {
++        let dir = std::env::var_os("JOLTEON_PROBE_DIR").expect("missing probe directory");
++        Probe::prepare(scene, bvh, std::path::Path::new(&dir), &mode).expect("prepare Radiant benchmark")
++    });
+     // Morton-ordered 16×16 tiles for L1 cache coherence
+     let tx_cnt = (w + PT_TILE - 1) / PT_TILE;
+     let ty_cnt = (h + PT_TILE - 1) / PT_TILE;
+@@ -483,7 +491,7 @@
+                     );
+ 
+                     let (rad, alpha, primary_info) = trace_path(
+-                        scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, ray, &mut sampler, cfg, mis_mode,
++                        scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, ray, &mut sampler, cfg, mis_mode, probe.as_ref(),
+                         &mut l_energy, &mut e_energy, &mut sh_hits, &mut sh_tests,
+                     );
+ 
+@@ -611,7 +619,7 @@
+                     u_pix, u_lens, cam_r, cam_u, cam_f, half_w, half_h,
+                 );
+                 let (rad, alpha, primary_info) = trace_path(
+-                    scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, ray, &mut sampler, cfg, MisMode::FullMis,
++                    scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, ray, &mut sampler, cfg, MisMode::FullMis, None,
+                     &mut l_e, &mut e_e, &mut sh_h, &mut sh_t,
+                 );
+                 if s == 0 {
+@@ -657,6 +665,7 @@
+     sampler: &mut ZSobolSampler,
+     cfg: &RenderConfig,
+     mis_mode: MisMode,
++    probe: Option<&Probe>,
+     l_energy: &mut [f64],
+     e_energy: &mut f64,
+     sh_hits: &mut u64,
+@@ -666,7 +675,7 @@
+     let mut dispersive_hit = false;
+     let mut trace_band = |band, sampler: &mut ZSobolSampler, hit: &mut bool| {
+         trace_path_band(scene, bvh, env, light_sampler, has_transmissive, has_alpha_mask,
+-            ray, sampler, cfg, mis_mode, l_energy, e_energy, sh_hits, sh_tests, band, hit)
++            ray, sampler, cfg, mis_mode, probe, l_energy, e_energy, sh_hits, sh_tests, band, hit)
+     };
+     let (base, alpha, primary) = trace_band(0, sampler, &mut dispersive_hit);
+     let mut rgb = base;
+@@ -692,6 +701,7 @@
+     sampler: &mut ZSobolSampler,
+     cfg: &RenderConfig,
+     mis_mode: MisMode,
++    probe: Option<&Probe>,
+     l_energy: &mut [f64],
+     e_energy: &mut f64,
+     sh_hits: &mut u64,
+@@ -702,6 +712,7 @@
+     let mut radiance = Vec3::ZERO;
+     let mut throughput = Vec3::ONE;
+     let mut primary_info = None;
++    let mut direct_segment_only = false;
+     let mut last_bsdf_pdf = 1.0f32;
+     let mut last_was_delta = true;
+     let mut min_rough_clamp = 0.0f32; // Filter Glossy to prevent specular-on-diffuse fireflies
+@@ -844,6 +855,14 @@
+         if sp.emission.max_elem() > 0.0 {
+             let em = throughput * sp.emission;
+             radiance += clamp_indirect(em, bounce);
++        }
++
++        if direct_segment_only { break; }
++        if bounce < max_bounces {
++            if let Some(bounce_light) = probe.and_then(|p| p.bounce((tri.obj_idx, tri.mat_idx), &sp)) {
++                radiance += clamp_indirect(throughput * bounce_light, bounce + 1);
++                direct_segment_only = true;
++            }
+         }
+ 
+         if bounce == max_bounces && scene.cycles_sampling.is_none() { break; }

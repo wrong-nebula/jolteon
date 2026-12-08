@@ -1,0 +1,4 @@
+chair = import("SheenChair.glb")
+rig = env("studio_3point",rot=45,ev=0.0) + area_light("key",size=(1.2,1.8),ev=3.5,temp=5100) | aim(chair,az=-45,el=35,dist=3)
+cam = camera(fov=38) | frame(chair,fill=0.78,az=29,el=14)
+render(engine="pt",spp=4,bloom=0,denoise="atrous",strict=false)

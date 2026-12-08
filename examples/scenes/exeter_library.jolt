@@ -1,0 +1,6 @@
+# Louis Kahn Phillips Exeter Academy Library Atrium (Third & The Seventh Style)
+exeter = import("exeter_library.glb")
+rig = env("arch_overcast", ev=0.35, rot=18)
+  + sun_light("clerestory_sun", az=36, el=54, power=24.0, temp=5350, angle=1.8)
+cam = camera(fov=58, pos=(-5.3, -5.7, 1.85), target=(1.2, 5.0, 9.6))
+render(engine="pt", res=(1280, 720), spp=48, tone="agx", denoise="atrous", ev=0.30, bloom=0.04, strict=false)

@@ -1,0 +1,6 @@
+# Suspended Refractive Water Spheres & Mullion Curtain Wall (Third & The Seventh M2)
+optics = import("refractive_optics_hall.glb")
+rig = env("arch_overcast", ev=1.45, rot=0)
+  + area_light("back_grid", size=(7.2, 5.8), ev=3.2, temp=6100, pos=(0.0, 7.6, 3.4)) | aim((0.0, 2.4, 2.0))
+cam = camera(fov=32, pos=(0.0, -2.5, 2.02), target=(0.0, 3.0, 2.02))
+render(engine="pt", res=(1280, 720), spp=112, tone="agx", denoise="atrous", ev=-0.12, bloom=0.05, strict=false)

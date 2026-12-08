@@ -1,0 +1,167 @@
+--- a/crates/jolteon-gpu/src/lib.rs
++++ b/crates/jolteon-gpu/src/lib.rs
+@@ -48,5 +48,5 @@
+ 
+     #[cfg(target_os = "macos")]
+-    const MSL_SOURCE: &str = include_str!("shaders.metal");
++    const MSL_SOURCE: &str = include_str!("shaders_radiant.metal");
+     const METAL_SR_WEIGHTS: &[u8] = include_bytes!("../weights/metal_sr_kpcn.bin");
+     const METAL_RR_WEIGHTS: &[u8] = include_bytes!("../weights/metal_rr_kpcn.bin");
+@@ -124,6 +124,13 @@
+ 
+     pub const BACKEND_NAME: &str = if cfg!(target_os = "macos") { "metal" } else { "vulkan" };
+ 
++    #[cfg(target_os = "macos")]
++    fn realtime_control_define() -> &'static str {
++        if std::env::var_os("JOLTEON_RT_ENDPOINT_CONTROL").is_some() {
++            "#define RADIANT_ENDPOINT_CONTROL 1\n"
++        } else { "" }
++    }
++
+     impl GpuContext {
+         pub fn new() -> Result<Self, String> {
+             let sr_env = std::env::var("JOLTEON_SR_WEIGHTS")
+@@ -179,7 +186,7 @@
+                 if !device.supports_raytracing() {
+                     return Err(format!("Metal device '{}' does not support Metal 3 hardware ray tracing", device.name()));
+                 }
+-                let source = crate::shader_preamble::generate() + MSL_SOURCE;
++                let source = realtime_control_define().to_owned() + &crate::shader_preamble::generate() + MSL_SOURCE;
+                 device.new_library_with_source(&source)?
+             };
+             #[cfg(any(target_os = "linux", target_os = "windows"))]
+@@ -228,6 +235,10 @@
+     /// Scene geometry, materials, flat RGBA8 textures, lights and environment buffers.
+     /// Reused across turntable / interactive camera frames with 0 ms re-upload.
+     pub struct GpuUploadedScene {
++        #[cfg(target_os = "macos")]
++        radiant: Option<(ComputePipeline, Buffer, Buffer)>,
++        #[cfg(target_os = "macos")]
++        pub radiant_enabled: bool,
+         pub accel: AccelerationStructure,
+         pub tri_shades: Buffer,
+         pub materials: Buffer,
+@@ -246,6 +257,21 @@
+     }
+ 
+     impl GpuUploadedScene {
++        #[cfg(target_os = "macos")]
++        pub fn install_radiant(&mut self, ctx: &GpuContext, ranges: &[[u32; 2]], patches: &[[f32; 4]]) -> Result<(), String> {
++            if patches.is_empty() || patches.len() % 8 != 0 ||
++                ranges.len() != self.tri_shades.len_bytes() / std::mem::size_of::<crate::upload::GpuTriShade>() ||
++                ranges.iter().any(|r| u64::from(r[0]) + u64::from(r[1]) > (patches.len()/8) as u64) {
++                return Err("Invalid Radiant patch ranges".into());
++            }
++            let source = "#define RADIANT_RT 1\n".to_owned() + realtime_control_define() + &crate::shader_preamble::generate()
++                + &MSL_SOURCE.replace("__RADIANT_BOUNCE_SOURCE__", include_str!("bounce.metal"));
++            let lib = ctx.device.new_library_with_source(&source)?;
++            self.radiant = Some((ctx.device.new_compute_pipeline(&lib, "kernel_realtime")?,
++                ctx.device.new_buffer_from_slice(ranges)?, ctx.device.new_buffer_from_slice(patches)?));
++            Ok(())
++        }
++
+         pub fn upload(
+             ctx: &GpuContext,
+             scene: &Scene,
+@@ -274,6 +300,10 @@
+             let env_row_cdf = ctx.device.new_buffer_from_slice(&packed.env_row_cdf)?;
+             let env_cond_cdf = ctx.device.new_buffer_from_slice(&packed.env_cond_cdf)?;
+             Ok(Self {
++                #[cfg(target_os = "macos")]
++                radiant: None,
++                #[cfg(target_os = "macos")]
++                radiant_enabled: false,
+                 accel,
+                 tri_shades,
+                 materials,
+@@ -1014,6 +1044,18 @@
+             Arg::Buffer(&gpu_scene.shader_ops),
+         ];
+ 
++        #[cfg(target_os = "macos")]
++        let extra_args;
++        let (pipeline, args): (_, &[Arg<'_>]) = (&ctx.pso_realtime, &args1);
++        #[cfg(target_os = "macos")]
++        let (pipeline, args): (_, &[Arg<'_>]) = match gpu_scene.radiant.as_ref().filter(|_| gpu_scene.radiant_enabled) {
++            Some((pso, ranges, patches)) => {
++                let mut iter = args1.into_iter().chain([Arg::Buffer(ranges), Arg::Buffer(patches)]);
++                extra_args = std::array::from_fn::<_, 15, _>(|_| iter.next().unwrap());
++                (pso, &extra_args)
++            }
++            None => (pipeline, args),
++        };
+         if use_metal_sr {
+             session.np_buf.as_mut_slice::<GpuNeuralParams>(1)[0] = GpuNeuralParams {
+                 dims: [rw, rh, ow, oh],
+@@ -1060,7 +1102,7 @@
+                 Arg::Buffer(&ctx.filmic_lut),
+             ];
+             ctx.queue.dispatch_2d_chain_sync(&[
+-                (&ctx.pso_realtime, &args1, rw as usize, rh as usize),
++                (pipeline, args, rw as usize, rh as usize),
+                 (&ctx.pso_sr_analysis, &sr1, rw as usize, rh as usize),
+                 (&ctx.pso_sr_resolve, &sr2, ow as usize, oh as usize),
+                 (&ctx.pso_copy_prev_nd, &cp, rw as usize, rh as usize),
+@@ -1075,7 +1117,7 @@
+                 Arg::Buffer(&ctx.filmic_lut),
+             ];
+             ctx.queue.dispatch_2d_chain_sync(&[
+-                (&ctx.pso_realtime, &args1, rw as usize, rh as usize),
++                (pipeline, args, rw as usize, rh as usize),
+                 (&ctx.pso_tonemap_cas, &args2, ow as usize, oh as usize),
+             ])?;
+         }
+--- a/crates/jolteon-gpu/src/shaders.metal
++++ b/crates/jolteon-gpu/src/shaders.metal
+@@ -945,6 +945,10 @@
+     float2 prev_uv = float2(0.5f * (ndc_x + 1.0f), 0.5f * (1.0f - ndc_y));
+     return (prev_uv - curr_uv) * float2(w, h);
+ }
++
++#ifdef RADIANT_RT
++__RADIANT_BOUNCE_SOURCE__
++#endif
+ 
+ kernel void kernel_realtime(
+     primitive_acceleration_structure accel [[buffer(0)]],
+@@ -960,6 +964,10 @@
+     device float4* history_hdr [[buffer(10)]],
+     device float2* mv_buf [[buffer(11)]],
+     device const uint4* shader_ops [[buffer(12)]],
++#ifdef RADIANT_RT
++    device const uint2* radiant_ranges [[buffer(13)]],
++    device const float4* radiant_patches [[buffer(14)]],
++#endif
+     uint2 gid [[thread_position_in_grid]]
+ ) {
+     GpuFrameParams fp = *fp_ptr;
+@@ -1002,7 +1010,17 @@
+         if (sample_gpu_light(lights[li], sp.pos, u, wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) {
+             float ndl = dot(sp.n, wi);
+             if (ndl > 1e-4f) {
+-                bool occ = hw_occluded(accel, has_mask, shades, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f);
++                float3 shadow_dir = wi;
++                float shadow_end = ldist - 1e-4f;
++#ifdef RADIANT_ENDPOINT_CONTROL
++                if (lights[li].pos_kind.w == 5.f) {
++                    float3 to_target = (sp.pos - sh_o) + wi * ldist;
++                    float distance = length(to_target);
++                    shadow_dir = to_target / distance;
++                    shadow_end = distance - max(1e-4f, distance * 1e-6f);
++                }
++#endif
++                bool occ = hw_occluded(accel, has_mask, shades, mats, tex_descs, tex_pixels, sh_o, shadow_dir, 1e-4f, shadow_end);
+                 if (!occ) {
+                     float3 f = eval_bsdf_pbr(sp, wo, wi);
+                     direct += f * lrad * (ndl / max(lpdf, 1e-5f));
+@@ -1066,6 +1084,10 @@
+ 
+     float3 col = direct + diff_ibl + spec_ibl + sheen_ibl + trans_ibl;
+ 
++#ifdef RADIANT_RT
++    col += radiant_bounce(sp, radiant_ranges[hit.tri_idx], radiant_patches);
++#endif
++
+     // Stationary/running-average GPU TAA blend when taa_alpha > 0
+     float taa_a = fp.prev_pos_taa.w;
+     if (taa_a > 0.0f && fp.prev_fwd_still.w > 0.5f) {

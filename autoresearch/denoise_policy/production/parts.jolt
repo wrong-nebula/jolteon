@@ -1,0 +1,8 @@
+floor = studio_cyclorama(size=14, color=(0.16,0.16,0.16), rough=0.8)
+base = box(2.8,1.0,0.18,z0=0) | mat("metal",base=(0.18,0.21,0.25),metallic=0.8,rough=0.28)
+ring = torus(0.52,0.12,z0=0.0) | rot(74,0,0) | move(-0.66,0,0.78) | mat("metal",base=(0.85,0.5,0.15),metallic=0.92,rough=0.13)
+body = cyl(0.31,0.93,z0=0.18) | move(0.25,0.16,0) | mat("ceramic",base=(0.08,0.4,0.5),rough=0.27)
+end = sphere(0.28,z0=0.18) | move(0.95,-0.1,0) | mat("glass",trans=1,ior=1.53,rough=0.03)
+rig = env("studio_soft",ev=-0.5) + area_light("key",size=(1.0,1.7),ev=4.2,temp=5400) | aim(body,az=65,el=35,dist=4)
+cam = camera(fov=32,pos=(2.8,-4.5,2.1),target=(0,0,0.65))
+render(engine="pt",spp=4,bloom=0,denoise="atrous",strict=false)

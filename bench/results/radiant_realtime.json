@@ -1,0 +1,566 @@
+{
+  "method": {
+    "radiant_revision": "43784223b520773c5ed17c0d76a6a6abcbb82d37",
+    "gpu": "Apple M1 Metal realtime, published RDG8 three-bounce WebGPU weights",
+    "frame": "Static camera, scale 1, MetalSR temporal path, 16 warm-up and 64 measured frames per block, eight balanced blocks, seeds and frame indices matched",
+    "reference": "128-spp Cycles, authored display settings, RGB composited over (74,77,80)"
+  },
+  "scenes": {
+    "cornell": {
+      "on": {
+        "frames": 256,
+        "median_ms": 3.137979,
+        "p95_ms": 3.4254687500000003,
+        "block_medians_ms": [
+          3.0998965,
+          3.135021,
+          3.1713959999999997,
+          3.1269790000000004
+        ],
+        "mae": 44.41943359375,
+        "psnr_db": 11.644442465358773,
+        "display_luma": 62.40212402148437
+      },
+      "off": {
+        "frames": 256,
+        "median_ms": 2.7755625,
+        "p95_ms": 3.10749,
+        "block_medians_ms": [
+          2.7799165,
+          2.7875625,
+          2.8108545,
+          2.7020835
+        ],
+        "mae": 47.899615885416665,
+        "psnr_db": 11.056998552432596,
+        "display_luma": 58.88354268554687
+      },
+      "size": [
+        320,
+        320
+      ],
+      "patches": 192
+    },
+    "base_color": {
+      "on": {
+        "frames": 256,
+        "median_ms": 1.443875,
+        "p95_ms": 1.66473925,
+        "block_medians_ms": [
+          1.170229,
+          1.3686665,
+          1.5970620000000002,
+          1.521542
+        ],
+        "mae": 57.667278645833335,
+        "psnr_db": 12.343904196279285,
+        "display_luma": 113.5403902265625
+      },
+      "off": {
+        "frames": 256,
+        "median_ms": 1.2404380000000002,
+        "p95_ms": 1.5852392499999999,
+        "block_medians_ms": [
+          1.178,
+          1.5265415,
+          1.2316250000000002,
+          1.2571249999999998
+        ],
+        "mae": 57.45299045138889,
+        "psnr_db": 12.40665222476463,
+        "display_luma": 113.32198771354167
+      },
+      "size": [
+        320,
+        240
+      ],
+      "patches": 112
+    },
+    "camera_depth_of_field": {
+      "on": {
+        "frames": 256,
+        "median_ms": 4.5992085,
+        "p95_ms": 4.8392815,
+        "block_medians_ms": [
+          4.6115829999999995,
+          4.5606465,
+          4.490354,
+          4.658125
+        ],
+        "mae": 14.443727213541667,
+        "psnr_db": 19.433936448454155,
+        "display_luma": 68.77956690039063
+      },
+      "off": {
+        "frames": 256,
+        "median_ms": 4.339062500000001,
+        "p95_ms": 5.1880625,
+        "block_medians_ms": [
+          4.2574165,
+          4.2081465,
+          4.412875,
+          4.391541999999999
+        ],
+        "mae": 14.443567708333333,
+        "psnr_db": 19.433990247447532,
+        "display_luma": 68.77837980859374
+      },
+      "size": [
+        320,
+        320
+      ],
+      "patches": 224
+    },
+    "camera_polygonal_bokeh": {
+      "on": {
+        "frames": 256,
+        "median_ms": 2.612854,
+        "p95_ms": 3.14999,
+        "block_medians_ms": [
+          2.7026665000000003,
+          2.5888545,
+          2.4571664999999996,
+          2.6473125
+        ],
+        "mae": 38.34455078125,
+        "psnr_db": 13.153665091318103,
+        "display_luma": 100.21160578906249
+      },
+      "off": {
+        "frames": 256,
+        "median_ms": 2.248291,
+        "p95_ms": 3.28344725,
+        "block_medians_ms": [
+          2.228542,
+          2.2965005,
+          2.1947295,
+          2.272021
+        ],
+        "mae": 38.346103515625,
+        "psnr_db": 13.153514346076172,
+        "display_luma": 100.20799586132813
+      },
+      "size": [
+        320,
+        320
+      ],
+      "patches": 352
+    },
+    "dispersion": {
+      "on": {
+        "frames": 256,
+        "median_ms": 1.0801665,
+        "p95_ms": 1.3805,
+        "block_medians_ms": [
+          1.2284165,
+          1.1487500000000002,
+          1.0190625,
+          1.014542
+        ],
+        "mae": 3.73890625,
+        "psnr_db": 31.285475578522856,
+        "display_luma": 64.18091150347222
+      },
+      "off": {
+        "frames": 256,
+        "median_ms": 1.0361669999999998,
+        "p95_ms": 1.428344,
+        "block_medians_ms": [
+          1.285167,
+          1.059375,
+          0.9604375,
+          0.9758955
+        ],
+        "mae": 3.7388368055555556,
+        "psnr_db": 31.28549324653018,
+        "display_luma": 64.18084700347222
+      },
+      "size": [
+        320,
+        180
+      ],
+      "patches": 160
+    },
+    "tex_voronoi": {
+      "on": {
+        "frames": 256,
+        "median_ms": 5.3669165,
+        "p95_ms": 6.230093500000001,
+        "block_medians_ms": [
+          5.4248335,
+          5.332104,
+          5.429062500000001,
+          5.308187500000001
+        ],
+        "mae": 12.607679036458334,
+        "psnr_db": 20.516511543249216,
+        "display_luma": 106.41900590429688
+      },
+      "off": {
+        "frames": 256,
+        "median_ms": 5.165395999999999,
+        "p95_ms": 5.693365,
+        "block_medians_ms": [
+          5.1658124999999995,
+          5.223542,
+          5.030229500000001,
+          5.1607705
+        ],
+        "mae": 12.610888671875,
+        "psnr_db": 20.515694590026044,
+        "display_luma": 106.41104380078124
+      },
+      "size": [
+        320,
+        320
+      ],
+      "patches": 160
+    },
+    "bmw27_cpu": {
+      "on": {
+        "frames": 256,
+        "median_ms": 4.443270999999999,
+        "p95_ms": 4.9973645,
+        "block_medians_ms": [
+          4.313103999999999,
+          4.4894165,
+          4.3252295,
+          4.5595835000000005
+        ],
+        "mae": 50.05696180555555,
+        "psnr_db": 12.21690830565575,
+        "display_luma": 102.50013834375001
+      },
+      "off": {
+        "frames": 256,
+        "median_ms": 4.5402495,
+        "p95_ms": 5.3047395,
+        "block_medians_ms": [
+          4.559125,
+          4.3776875,
+          4.5539165,
+          4.622667
+        ],
+        "mae": 50.05693865740741,
+        "psnr_db": 12.216910121590509,
+        "display_luma": 102.50004402430555
+      },
+      "size": [
+        320,
+        180
+      ],
+      "patches": 400
+    },
+    "cube_diorama": {
+      "on": {
+        "frames": 256,
+        "median_ms": 4.1309795000000005,
+        "p95_ms": 4.673927,
+        "block_medians_ms": [
+          4.1718335,
+          4.2322085000000005,
+          4.093521,
+          4.1137295
+        ],
+        "mae": 56.20715494791666,
+        "psnr_db": 11.609842552242695,
+        "display_luma": 106.21379870898437
+      },
+      "off": {
+        "frames": 256,
+        "median_ms": 3.9954585,
+        "p95_ms": 5.021395249999999,
+        "block_medians_ms": [
+          3.832563,
+          4.1870415,
+          4.1141665,
+          3.93025
+        ],
+        "mae": 56.15043619791667,
+        "psnr_db": 11.612986614886347,
+        "display_luma": 106.11943926562499
+      },
+      "size": [
+        320,
+        320
+      ],
+      "patches": 404
+    },
+    "classroom": {
+      "on": {
+        "frames": 256,
+        "median_ms": 28.386771,
+        "p95_ms": 30.110760749999997,
+        "block_medians_ms": [
+          28.676771000000002,
+          28.815375,
+          28.404479000000002,
+          28.0987085
+        ],
+        "mae": 43.01997106481482,
+        "psnr_db": 12.15920482011185,
+        "display_luma": 76.25451680902778
+      },
+      "off": {
+        "frames": 256,
+        "median_ms": 28.046187500000002,
+        "p95_ms": 29.77831275,
+        "block_medians_ms": [
+          28.864229,
+          28.239771,
+          27.884812,
+          27.606021
+        ],
+        "mae": 44.9609375,
+        "psnr_db": 11.967435862942901,
+        "display_luma": 73.33075168055555
+      },
+      "size": [
+        320,
+        180
+      ],
+      "patches": 424
+    },
+    "cozy_kitchen": {
+      "on": {
+        "frames": 256,
+        "median_ms": 34.494083,
+        "p95_ms": 37.26711475,
+        "block_medians_ms": [
+          34.9215625,
+          35.8532295,
+          34.276478999999995,
+          33.7228125
+        ],
+        "mae": 26.17390642303433,
+        "psnr_db": 16.086879869246424,
+        "display_luma": 107.83171650955147
+      },
+      "off": {
+        "frames": 256,
+        "median_ms": 33.778333,
+        "p95_ms": 35.20942675,
+        "block_medians_ms": [
+          34.1496045,
+          34.313312499999995,
+          33.7135835,
+          33.3725205
+        ],
+        "mae": 26.174103682170543,
+        "psnr_db": 16.086839437075653,
+        "display_luma": 107.82996492524917
+      },
+      "size": [
+        320,
+        301
+      ],
+      "patches": 432
+    }
+  },
+  "cornell_controls": {
+    "face": {
+      "cycles": {
+        "mean_display_luma": 35.19316506960181,
+        "mae": 0.0
+      },
+      "off": {
+        "mean_display_luma": 0.0,
+        "mae": 36.12247760871911
+      },
+      "on": {
+        "mean_display_luma": 0.0,
+        "mae": 36.12247760871911
+      },
+      "traced": {
+        "mean_display_luma": 28.376831595985752,
+        "mae": 9.697906550124097
+      },
+      "endpoint_off": {
+        "mean_display_luma": 0.0,
+        "mae": 36.12247760871911
+      },
+      "endpoint_on": {
+        "mean_display_luma": 0.0,
+        "mae": 36.12247760871911
+      },
+      "endpoint_traced": {
+        "mean_display_luma": 28.375925801230174,
+        "mae": 9.698715873529729
+      },
+      "pixels": 6178
+    },
+    "top": {
+      "cycles": {
+        "mean_display_luma": 254.49863355263153,
+        "mae": 0.0
+      },
+      "off": {
+        "mean_display_luma": 0.0,
+        "mae": 254.29276315789474
+      },
+      "on": {
+        "mean_display_luma": 1.6482407894736841,
+        "mae": 253.52302631578948
+      },
+      "traced": {
+        "mean_display_luma": 92.6161302631579,
+        "mae": 175.5186403508772
+      },
+      "endpoint_off": {
+        "mean_display_luma": 250.95556052631576,
+        "mae": 2.5646929824561404
+      },
+      "endpoint_on": {
+        "mean_display_luma": 250.96943881578946,
+        "mae": 2.5592105263157894
+      },
+      "endpoint_traced": {
+        "mean_display_luma": 254.00099144736842,
+        "mae": 0.7489035087719298
+      },
+      "pixels": 304
+    },
+    "source_cosine_range": [
+      -0.5160443,
+      -0.15264684
+    ],
+    "same_patch_tracing_rays_per_position": 65536,
+    "front_patches": 6,
+    "patch_incident_luma": {
+      "pred": 8.385991358799998e-06,
+      "traced": 0.024558498578866664
+    },
+    "endpoint_quality": {
+      "off": {
+        "mae": 47.899615885416665,
+        "psnr_db": 11.056998552432596,
+        "display_luma": 58.88354268554687
+      },
+      "on": {
+        "mae": 44.41943359375,
+        "psnr_db": 11.644442465358773,
+        "display_luma": 62.40212402148437
+      },
+      "traced": {
+        "mae": 18.86111002604167,
+        "psnr_db": 16.52269747783567,
+        "display_luma": 96.16101565625
+      },
+      "endpoint_off": {
+        "mae": 33.400498046875,
+        "psnr_db": 14.057318517775222,
+        "display_luma": 73.94691275585939
+      },
+      "endpoint_on": {
+        "mae": 30.164993489583335,
+        "psnr_db": 15.108449117013972,
+        "display_luma": 77.16627203515624
+      },
+      "endpoint_traced": {
+        "mae": 9.182005208333333,
+        "psnr_db": 23.31464117586258,
+        "display_luma": 106.72060171484374
+      }
+    },
+    "zero_coefficients_match_off": true,
+    "gpu_update": {
+      "adapter": {
+        "vendor": "apple",
+        "architecture": "metal-3",
+        "device": "0x0000",
+        "description": "Apple M1",
+        "features": [
+          "shader-f16",
+          "timestamp-query",
+          "subgroups"
+        ],
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+        "isQ8Turbo": true,
+        "hasF16": true,
+        "activeKernels": "v4",
+        "timestampQuery": true,
+        "header": {
+          "version": 2,
+          "dModel": 256,
+          "nHeads": 8,
+          "nLayers": 9,
+          "dFF": 1024,
+          "nTensors": 1719296,
+          "flags": 776,
+          "posScale": 4,
+          "hasAreaPrior": true,
+          "isMultiBounce": true
+        }
+      },
+      "timings": {
+        "id": "jolteon",
+        "nTokens": 192,
+        "perStage": false,
+        "kernels": "v4",
+        "forwardInfo": {
+          "kernels": "v4",
+          "dispatches": 80,
+          "macs": 1500708864,
+          "stemCached": false
+        },
+        "gpuMs": {
+          "n": 15,
+          "min": 3.752308,
+          "p25": 3.975784,
+          "median": 4.106186,
+          "p75": 5.470082,
+          "p95": 5.714234,
+          "max": 5.917285,
+          "mean": 4.464484333333333
+        },
+        "gpuSpanMs": {
+          "n": 15,
+          "min": 3.752308,
+          "p25": 3.975784,
+          "median": 4.106186,
+          "p75": 5.470082,
+          "p95": 5.714234,
+          "max": 5.917285,
+          "mean": 4.464484333333333
+        },
+        "wallMs": {
+          "n": 15,
+          "min": 4.5999999940395355,
+          "p25": 4.9000000059604645,
+          "median": 5,
+          "p75": 6.300000004470348,
+          "p95": 6.5999999940395355,
+          "max": 6.899999998509884,
+          "mean": 5.373333332439263
+        },
+        "nPasses": 1
+      }
+    },
+    "tokens_sha256": "4718a5200d9f6185e0c577ab4f4a088118155a50222554e1aef03aaf4840b145",
+    "sh_sha256": "0f0207173d6c7cfc14d0d51898693fe14999345a132a7d72f0a0dc4a60f0174c",
+    "endpoint_timings": {
+      "on": {
+        "frames": 256,
+        "median_ms": 3.2045624999999998,
+        "p95_ms": 5.436958499999999,
+        "block_medians_ms": [
+          3.0399585,
+          3.1167915,
+          3.59275,
+          3.2407505
+        ]
+      },
+      "off": {
+        "frames": 256,
+        "median_ms": 2.695125,
+        "p95_ms": 4.812594,
+        "block_medians_ms": [
+          2.707583,
+          2.6009580000000003,
+          2.946208,
+          2.7024999999999997
+        ]
+      }
+    }
+  }
+}
