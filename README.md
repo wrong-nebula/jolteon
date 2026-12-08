@@ -262,6 +262,12 @@ python3 scripts/generate_readme_assets.py
 
 ---
 
+## Roadmap
+
+Planned work, in priority order: surface programs on Vulkan, a Cycles comparison corpus, Mix and Add Shader blending, compiling Blender shader nodes to surface programs, MaterialX import, reading `.blend` materials without Blender, and optional GPU rasterization. See [ROADMAP.md](ROADMAP.md) for details and what is not planned.
+
+---
+
 ## License
 
 Jolteon is licensed under the [MIT License](LICENSE).

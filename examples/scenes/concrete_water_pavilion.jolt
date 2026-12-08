@@ -1,0 +1,6 @@
+# Monumental Concrete Oculus & Mirror-Water Pavilion (Third & The Seventh M1+M5)
+pavilion = import("concrete_water_pavilion.glb")
+rig = env("arch_overcast", ev=0.55, rot=12)
+  + sun_light("slot_sun", az=34, el=46, power=24.0, temp=5450, angle=1.4)
+cam = camera(fov=40, pos=(0.15, -0.6, 2.30), target=(0.0, 14.8, 2.70))
+render(engine="pt", res=(1280, 720), spp=48, tone="agx", denoise="atrous", ev=0.22, bloom=0.04, strict=false)

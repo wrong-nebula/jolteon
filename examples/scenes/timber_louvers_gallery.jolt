@@ -1,0 +1,6 @@
+# Smoked-Oak Louvers, Travertine Bench & Birch Courtyard (Third & The Seventh M3)
+gallery = import("timber_louvers_gallery.glb")
+rig = env("arch_overcast", ev=0.18, rot=10)
+  + sun_light("low_raking_sun", az=152, el=24, power=28.0, temp=5150, angle=1.0)
+cam = camera(fov=36, pos=(-2.8, -4.4, 1.32), target=(1.0, 2.4, 1.25))
+render(engine="pt", res=(1280, 720), spp=48, tone="agx", denoise="atrous", ev=0.22, bloom=0.04, strict=false)

@@ -1,0 +1,1620 @@
+{
+  "jolteon_base": "380bb9ce9e4f503bdcd3ea03c9682e2165c5de2d",
+  "jolteon_source": "working tree snapshot with benchmark patch",
+  "binary_sha256": "54e23c97825c9910bc1e3e2ebc7ba8da2216f3d1d007a2d06fc52a2f1f1e39b1",
+  "radiant_commit": "43784223b520773c5ed17c0d76a6a6abcbb82d37",
+  "rdg8_sha256": "81ccac40c2e72f2fbe8470bbf5e368d2e7d154fab883d834d937061c2680fa39",
+  "method": "Three-bounce WebGPU RDG8 diffuse lookup in the CPU path tracer. MAE in display RGB 0\u2013255, alpha over RGB (74,77,80).",
+  "scenes": {
+    "cornell": {
+      "size": [
+        320,
+        320
+      ],
+      "spp_cap": 16,
+      "seed": 173,
+      "cycles_spp": 128,
+      "cycles_seed": 4153,
+      "gpu": {
+        "adapter": {
+          "vendor": "apple",
+          "architecture": "metal-3",
+          "device": "0x0000",
+          "description": "Apple M1",
+          "features": [
+            "shader-f16",
+            "timestamp-query",
+            "subgroups"
+          ],
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+          "isQ8Turbo": true,
+          "hasF16": true,
+          "activeKernels": "v4",
+          "timestampQuery": true,
+          "header": {
+            "version": 2,
+            "dModel": 256,
+            "nHeads": 8,
+            "nLayers": 9,
+            "dFF": 1024,
+            "nTensors": 1719296,
+            "flags": 776,
+            "posScale": 4,
+            "hasAreaPrior": true,
+            "isMultiBounce": true
+          }
+        },
+        "timings": {
+          "id": "jolteon",
+          "nTokens": 192,
+          "perStage": false,
+          "kernels": "v4",
+          "forwardInfo": {
+            "kernels": "v4",
+            "dispatches": 80,
+            "macs": 1500708864,
+            "stemCached": false
+          },
+          "gpuMs": {
+            "n": 15,
+            "min": 3.739434,
+            "p25": 4.100103,
+            "median": 4.12785,
+            "p75": 4.44036,
+            "p95": 4.521933,
+            "max": 5.023297,
+            "mean": 4.228841666666667
+          },
+          "gpuSpanMs": {
+            "n": 15,
+            "min": 3.739434,
+            "p25": 4.100103,
+            "median": 4.12785,
+            "p75": 4.44036,
+            "p95": 4.521933,
+            "max": 5.023297,
+            "mean": 4.228841666666667
+          },
+          "wallMs": {
+            "n": 15,
+            "min": 4.5999999940395355,
+            "p25": 5,
+            "median": 5.100000001490116,
+            "p75": 5.200000002980232,
+            "p95": 5.399999998509884,
+            "max": 5.600000001490116,
+            "mean": 5.099999999503295
+          },
+          "nPasses": 1
+        }
+      },
+      "gpu_harness_wall_s": 1.624066791999212,
+      "probe": "192 groups=6/6 area_lights=0 peak=104.25521 scale=0.01072961",
+      "sha256": {
+        "scene.glb": "5e117c53ccf2250310b50fde82e24ba95c671a76a65aaa40c9442f7582a191bb",
+        "reference.png": "7f646a6db237dd17919d15cca54ebf3f5a12f775a86d89589c974e1c6479ee7c",
+        "tokens.f32": "4718a5200d9f6185e0c577ab4f4a088118155a50222554e1aef03aaf4840b145",
+        "sh.f32": "0f0207173d6c7cfc14d0d51898693fe14999345a132a7d72f0a0dc4a60f0174c"
+      },
+      "modes": {
+        "path": {
+          "mae": 11.635029296875,
+          "psnr_db": 22.525402405263456,
+          "render_ms": [
+            486.9,
+            541.3,
+            515.5
+          ],
+          "median_ms": 515.5,
+          "cli_wall_s": [
+            0.5064455829997314,
+            0.5616742920028628,
+            0.5362668330053566
+          ],
+          "sha256": "c36f9e3f9b4991e10e4eb864ae1c1d3c1e3417543bdbd05705c66f35bdc01b9a",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "direct": {
+          "mae": 27.488528645833334,
+          "psnr_db": 15.681193792681503,
+          "render_ms": [
+            241.7,
+            313.1,
+            253.0
+          ],
+          "median_ms": 253.0,
+          "cli_wall_s": [
+            0.2591916249948554,
+            0.3327377079986036,
+            0.271422582998639
+          ],
+          "sha256": "3d38872b7c9dfca7458d1d50c0b93db6124129dc1a0c92d5fc8c96ce9dbd147a",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "radiant": {
+          "mae": 25.159527994791667,
+          "psnr_db": 16.60112423198121,
+          "render_ms": [
+            431.6,
+            516.7,
+            511.2
+          ],
+          "median_ms": 511.2,
+          "cli_wall_s": [
+            0.4511205420058104,
+            0.5375295829944662,
+            0.5311043330002576
+          ],
+          "sha256": "0af2be93160f08a856edeaee9944d569b12666dc82e4bad2bdcdaaccc64012b3",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        }
+      },
+      "source": {
+        "download": "https://raw.githubusercontent.com/LucasReSilva/Cornell-Box/b4164de582689c4c06d867802f09f3fe3d399d5b/Blender%20files/Cycles.blend",
+        "sha256": "f29e06f286a23d877c70fc2f403c561c88d34dc8490b28a36d317e4147655862"
+      },
+      "radiant_changed_pixels_pct_vs_direct": 52.095703125
+    },
+    "base_color": {
+      "size": [
+        320,
+        240
+      ],
+      "spp_cap": 16,
+      "seed": 173,
+      "cycles_spp": 128,
+      "cycles_seed": 4153,
+      "gpu": {
+        "adapter": {
+          "vendor": "apple",
+          "architecture": "metal-3",
+          "device": "0x0000",
+          "description": "Apple M1",
+          "features": [
+            "shader-f16",
+            "timestamp-query",
+            "subgroups"
+          ],
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+          "isQ8Turbo": true,
+          "hasF16": true,
+          "activeKernels": "v4",
+          "timestampQuery": true,
+          "header": {
+            "version": 2,
+            "dModel": 256,
+            "nHeads": 8,
+            "nLayers": 9,
+            "dFF": 1024,
+            "nTensors": 1719296,
+            "flags": 776,
+            "posScale": 4,
+            "hasAreaPrior": true,
+            "isMultiBounce": true
+          }
+        },
+        "timings": {
+          "id": "jolteon",
+          "nTokens": 112,
+          "perStage": false,
+          "kernels": "v4",
+          "forwardInfo": {
+            "kernels": "v4",
+            "dispatches": 80,
+            "macs": 834125824,
+            "stemCached": false
+          },
+          "gpuMs": {
+            "n": 15,
+            "min": 2.434865,
+            "p25": 2.781912,
+            "median": 3.381764,
+            "p75": 3.892334,
+            "p95": 4.57147,
+            "max": 4.577553,
+            "mean": 3.390387733333333
+          },
+          "gpuSpanMs": {
+            "n": 15,
+            "min": 2.434865,
+            "p25": 2.781912,
+            "median": 3.381764,
+            "p75": 3.892334,
+            "p95": 4.57147,
+            "max": 4.577553,
+            "mean": 3.390387733333333
+          },
+          "wallMs": {
+            "n": 15,
+            "min": 3.2000000029802322,
+            "p25": 3.899999998509884,
+            "median": 4.200000002980232,
+            "p75": 4.799999997019768,
+            "p95": 5.200000002980232,
+            "max": 5.5,
+            "mean": 4.253333332637946
+          },
+          "nPasses": 1
+        }
+      },
+      "gpu_harness_wall_s": 0.9950267079984769,
+      "probe": "112 groups=3/3 area_lights=2 peak=35.367764 scale=0.6",
+      "sha256": {
+        "scene.glb": "1763aeb5b4b0db7f44ef234337914f2fb203e2857419315e5366ee44af7ab20a",
+        "reference.png": "62369682d94236b9326e242f2289705a28957ef03ba43a033b535dc834a09838",
+        "tokens.f32": "76909dadc19da95454eb5759e3bc43dc35ff1e5423079d9837bd6663323b69c3",
+        "sh.f32": "953524d26c4c711a94e304637af545d8c86340c053fdef2d97fa0f9a84f4e050"
+      },
+      "modes": {
+        "path": {
+          "mae": 57.99484809027778,
+          "psnr_db": 12.34012626790096,
+          "render_ms": [
+            37.3,
+            39.9,
+            36.7
+          ],
+          "median_ms": 37.3,
+          "cli_wall_s": [
+            0.05747216699819546,
+            0.057217291003325954,
+            0.054255041999567766
+          ],
+          "sha256": "bd3f52ca45e1df09bb6c34b2a6eaf329c603e846ce5dbb9febae7db291aad5f8",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "direct": {
+          "mae": 57.9589453125,
+          "psnr_db": 12.350820434897296,
+          "render_ms": [
+            35.9,
+            33.4,
+            39.2
+          ],
+          "median_ms": 35.9,
+          "cli_wall_s": [
+            0.05366058299841825,
+            0.05084258299757494,
+            0.05647270800545812
+          ],
+          "sha256": "91a7b7e4651a45ceb11c195b81ea8b5aea5a78dcffe575bce1e5709767a47250",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "radiant": {
+          "mae": 58.187625868055555,
+          "psnr_db": 12.286084103211563,
+          "render_ms": [
+            45.1,
+            46.7,
+            45.0
+          ],
+          "median_ms": 45.1,
+          "cli_wall_s": [
+            0.061992374998226296,
+            0.06387962499866262,
+            0.06252083400613628
+          ],
+          "sha256": "046e44f86ccc119ef185e60f50640254e31c630104ee5cdcd8b2e09e0d3ce874",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        }
+      },
+      "source": {
+        "download": "https://raw.githubusercontent.com/KhronosGroup/glTF-Blender-IO/620515ef37b8f420b71b37fd8f4140637eb2b176/tests/scenes/01_base_color.blend",
+        "sha256": "d1f3db998dee0ce005c02fd4d73ee3f350a55777301c38fe5be7d2be74f1e1e0"
+      },
+      "radiant_changed_pixels_pct_vs_direct": 5.17578125
+    },
+    "camera_depth_of_field": {
+      "size": [
+        320,
+        320
+      ],
+      "spp_cap": 16,
+      "seed": 173,
+      "cycles_spp": 128,
+      "cycles_seed": 4153,
+      "gpu": {
+        "adapter": {
+          "vendor": "apple",
+          "architecture": "metal-3",
+          "device": "0x0000",
+          "description": "Apple M1",
+          "features": [
+            "shader-f16",
+            "timestamp-query",
+            "subgroups"
+          ],
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+          "isQ8Turbo": true,
+          "hasF16": true,
+          "activeKernels": "v4",
+          "timestampQuery": true,
+          "header": {
+            "version": 2,
+            "dModel": 256,
+            "nHeads": 8,
+            "nLayers": 9,
+            "dFF": 1024,
+            "nTensors": 1719296,
+            "flags": 776,
+            "posScale": 4,
+            "hasAreaPrior": true,
+            "isMultiBounce": true
+          }
+        },
+        "timings": {
+          "id": "jolteon",
+          "nTokens": 224,
+          "perStage": false,
+          "kernels": "v4",
+          "forwardInfo": {
+            "kernels": "v4",
+            "dispatches": 80,
+            "macs": 1783857152,
+            "stemCached": false
+          },
+          "gpuMs": {
+            "n": 15,
+            "min": 4.191387,
+            "p25": 4.219384,
+            "median": 4.256241,
+            "p75": 4.271168,
+            "p95": 4.30204,
+            "max": 4.611174,
+            "mean": 4.2680202
+          },
+          "gpuSpanMs": {
+            "n": 15,
+            "min": 4.191387,
+            "p25": 4.219384,
+            "median": 4.256241,
+            "p75": 4.271168,
+            "p95": 4.30204,
+            "max": 4.611174,
+            "mean": 4.2680202
+          },
+          "wallMs": {
+            "n": 15,
+            "min": 4.800000004470348,
+            "p25": 4.899999998509884,
+            "median": 5,
+            "p75": 5,
+            "p95": 5.100000001490116,
+            "max": 5.300000004470348,
+            "mean": 4.9666666676600775
+          },
+          "nPasses": 1
+        }
+      },
+      "gpu_harness_wall_s": 1.1215179589999025,
+      "probe": "224 groups=7/7 area_lights=0 peak=0 scale=0.43478256",
+      "sha256": {
+        "scene.glb": "b8a223cc0673089cbb38a9168e4b450fa33dee2812e72755814f65af5adb59a6",
+        "reference.png": "30fc3a2812738076bce2e614abfb41f5c5ab1d965c08493b4234c58de7ab5464",
+        "tokens.f32": "a66a0816ff0d587f2b869c5f2853cdeb1815bd7a0dac9ba14c0ecbc98d107e49",
+        "sh.f32": "6e9c50922d780344722037d53416e5b7fa519f2f8ec0ba3ac14928a94ac72392"
+      },
+      "modes": {
+        "path": {
+          "mae": 2.440657552083333,
+          "psnr_db": 34.51287129903037,
+          "render_ms": [
+            197.7,
+            195.0,
+            186.3
+          ],
+          "median_ms": 195.0,
+          "cli_wall_s": [
+            0.24301808300515404,
+            0.24033054200117476,
+            0.23095570899749873
+          ],
+          "sha256": "26890e64be87da5255318b7a7a4432b98c828997335c09821790b0312f4412ab",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "direct": {
+          "mae": 2.440657552083333,
+          "psnr_db": 34.51287129903037,
+          "render_ms": [
+            187.3,
+            222.8,
+            184.5
+          ],
+          "median_ms": 187.3,
+          "cli_wall_s": [
+            0.23112841599504463,
+            0.26788008400035324,
+            0.2291075000030105
+          ],
+          "sha256": "26890e64be87da5255318b7a7a4432b98c828997335c09821790b0312f4412ab",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "radiant": {
+          "mae": 2.440657552083333,
+          "psnr_db": 34.51287129903037,
+          "render_ms": [
+            193.4,
+            200.6,
+            186.9
+          ],
+          "median_ms": 193.4,
+          "cli_wall_s": [
+            0.23678912500326987,
+            0.24554495899792528,
+            0.23031391700351378
+          ],
+          "sha256": "26890e64be87da5255318b7a7a4432b98c828997335c09821790b0312f4412ab",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        }
+      },
+      "source": {
+        "download": "https://projects.blender.org/blender/blender-test-data/media/branch/main/render/camera/camera_depth_of_field.blend",
+        "sha256": "e95261b5b83546a5f49d88c1dd17eec60267ab07aea4b31e8b61684e76129253"
+      },
+      "radiant_changed_pixels_pct_vs_direct": 0.0
+    },
+    "camera_polygonal_bokeh": {
+      "size": [
+        320,
+        320
+      ],
+      "spp_cap": 16,
+      "seed": 173,
+      "cycles_spp": 128,
+      "cycles_seed": 4153,
+      "gpu": {
+        "adapter": {
+          "vendor": "apple",
+          "architecture": "metal-3",
+          "device": "0x0000",
+          "description": "Apple M1",
+          "features": [
+            "shader-f16",
+            "timestamp-query",
+            "subgroups"
+          ],
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+          "isQ8Turbo": true,
+          "hasF16": true,
+          "activeKernels": "v4",
+          "timestampQuery": true,
+          "header": {
+            "version": 2,
+            "dModel": 256,
+            "nHeads": 8,
+            "nLayers": 9,
+            "dFF": 1024,
+            "nTensors": 1719296,
+            "flags": 776,
+            "posScale": 4,
+            "hasAreaPrior": true,
+            "isMultiBounce": true
+          }
+        },
+        "timings": {
+          "id": "jolteon",
+          "nTokens": 352,
+          "perStage": false,
+          "kernels": "v4",
+          "forwardInfo": {
+            "kernels": "v4",
+            "dispatches": 80,
+            "macs": 3010822144,
+            "stemCached": false
+          },
+          "gpuMs": {
+            "n": 15,
+            "min": 6.392124,
+            "p25": 6.460995,
+            "median": 6.553574,
+            "p75": 6.664635,
+            "p95": 6.772045,
+            "max": 6.913995,
+            "mean": 6.570915733333334
+          },
+          "gpuSpanMs": {
+            "n": 15,
+            "min": 6.392124,
+            "p25": 6.460995,
+            "median": 6.553574,
+            "p75": 6.664635,
+            "p95": 6.772045,
+            "max": 6.913995,
+            "mean": 6.570915733333334
+          },
+          "wallMs": {
+            "n": 15,
+            "min": 7.100000001490116,
+            "p25": 7.399999998509884,
+            "median": 7.399999998509884,
+            "p75": 7.600000001490116,
+            "p95": 7.699999995529652,
+            "max": 7.899999998509884,
+            "mean": 7.419999999801318
+          },
+          "nPasses": 1
+        }
+      },
+      "gpu_harness_wall_s": 1.3220587920004618,
+      "probe": "352 groups=11/11 area_lights=0 peak=20 scale=0.3",
+      "sha256": {
+        "scene.glb": "4b7829cb1daf5c099e25dfbb349315a36dad6d6d2bb7423d7fc66d59ce1f2e0b",
+        "reference.png": "b8fc8bef19970d92f0e159a1f1fb17b4e08cb59d02454752769a6afd71623238",
+        "tokens.f32": "d56195a0e1db04a3bf0780dd45d5ea051d9c2f71b45aa70a8789baa9a43d83dd",
+        "sh.f32": "02a6e20b730d06cf4ac63fe6e5d89c03f24b56a71aac5083c84e2994a8a9a6d7"
+      },
+      "modes": {
+        "path": {
+          "mae": 13.67166015625,
+          "psnr_db": 20.18818232158577,
+          "render_ms": [
+            310.4,
+            292.6,
+            321.7
+          ],
+          "median_ms": 310.4,
+          "cli_wall_s": [
+            0.33614104200387374,
+            0.3163060000006226,
+            0.34500004200526746
+          ],
+          "sha256": "ef544448b816eb37846be9bb346122bf01ad92a9ee3ca1d8b1be36e155f0daea",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "direct": {
+          "mae": 17.549873046875,
+          "psnr_db": 19.317580924131196,
+          "render_ms": [
+            257.8,
+            254.1,
+            290.2
+          ],
+          "median_ms": 257.8,
+          "cli_wall_s": [
+            0.2811618330015335,
+            0.27687737499945797,
+            0.31326308300049277
+          ],
+          "sha256": "c1ff16be1ccf752d3f72e38edc4cada819225bef33a0aafb138bcd0db68b82d0",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "radiant": {
+          "mae": 17.548372395833333,
+          "psnr_db": 19.31789164509634,
+          "render_ms": [
+            418.9,
+            422.0,
+            411.2
+          ],
+          "median_ms": 418.9,
+          "cli_wall_s": [
+            0.44327079199865693,
+            0.4449637919969973,
+            0.43439470900193555
+          ],
+          "sha256": "143873bf6e49a5d7f15ec1e6cce1b279cd3e41c04d7cfe7caabf6f30d941ea54",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        }
+      },
+      "source": {
+        "download": "https://projects.blender.org/blender/blender-test-data/media/branch/main/render/camera/camera_polygonal_bokeh.blend",
+        "sha256": "bcf6bc3be52c4ac54d194066a601b3b344c34bb39d0d02f94f6c58476f01d42a"
+      },
+      "radiant_changed_pixels_pct_vs_direct": 0.46582031249999994
+    },
+    "dispersion": {
+      "size": [
+        320,
+        180
+      ],
+      "spp_cap": 16,
+      "seed": 173,
+      "cycles_spp": 128,
+      "cycles_seed": 4153,
+      "gpu": {
+        "adapter": {
+          "vendor": "apple",
+          "architecture": "metal-3",
+          "device": "0x0000",
+          "description": "Apple M1",
+          "features": [
+            "shader-f16",
+            "timestamp-query",
+            "subgroups"
+          ],
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+          "isQ8Turbo": true,
+          "hasF16": true,
+          "activeKernels": "v4",
+          "timestampQuery": true,
+          "header": {
+            "version": 2,
+            "dModel": 256,
+            "nHeads": 8,
+            "nLayers": 9,
+            "dFF": 1024,
+            "nTensors": 1719296,
+            "flags": 776,
+            "posScale": 4,
+            "hasAreaPrior": true,
+            "isMultiBounce": true
+          }
+        },
+        "timings": {
+          "id": "jolteon",
+          "nTokens": 160,
+          "perStage": false,
+          "kernels": "v4",
+          "forwardInfo": {
+            "kernels": "v4",
+            "dispatches": 80,
+            "macs": 1226997760,
+            "stemCached": false
+          },
+          "gpuMs": {
+            "n": 15,
+            "min": 3.123624,
+            "p25": 3.330769,
+            "median": 3.500668,
+            "p75": 3.794469,
+            "p95": 3.857046,
+            "max": 4.254546,
+            "mean": 3.5217960666666666
+          },
+          "gpuSpanMs": {
+            "n": 15,
+            "min": 3.123624,
+            "p25": 3.330769,
+            "median": 3.500668,
+            "p75": 3.794469,
+            "p95": 3.857046,
+            "max": 4.254546,
+            "mean": 3.5217960666666666
+          },
+          "wallMs": {
+            "n": 15,
+            "min": 3.7999999970197678,
+            "p25": 4,
+            "median": 4.100000001490116,
+            "p75": 4.5,
+            "p95": 4.700000002980232,
+            "max": 4.899999998509884,
+            "mean": 4.220000000298024
+          },
+          "nPasses": 1
+        }
+      },
+      "gpu_harness_wall_s": 1.0575330840001698,
+      "probe": "160 groups=5/5 area_lights=0 peak=0 scale=0.32555985",
+      "sha256": {
+        "scene.glb": "77babdb9276cf09aa8b851e5aec7cf458b2005af52b45eb1e3e639cb262bcb77",
+        "reference.png": "127ca331f79f990239130c7ab4a49e5d660e198bcfd0ca7d0198aa81e80a38d5",
+        "tokens.f32": "1454750032cdf61c7a586039af8bcbcea85911a408645bf1dc9e711e4d9584c7",
+        "sh.f32": "13953ded8bc29acbac23e585a301ee2398bd2cd3178613b1d636c26e10c69171"
+      },
+      "modes": {
+        "path": {
+          "mae": 4.9114409722222225,
+          "psnr_db": 27.848812939754183,
+          "render_ms": [
+            690.3,
+            671.7,
+            665.3
+          ],
+          "median_ms": 671.7,
+          "cli_wall_s": [
+            0.7044335000027786,
+            0.6857586670012097,
+            0.6790321249936824
+          ],
+          "sha256": "345df23cbad7ca36ed0a7eee8c7646722af0a1315038f140f25ce8d3838d4e35",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "direct": {
+          "mae": 4.911469907407407,
+          "psnr_db": 27.847873522417153,
+          "render_ms": [
+            733.9,
+            774.2,
+            716.1
+          ],
+          "median_ms": 733.9,
+          "cli_wall_s": [
+            0.747852916996635,
+            0.7894599170031142,
+            0.7297634159986046
+          ],
+          "sha256": "c0b2e41c3122d3d0acf0357b961f6a8349f08ece60b703e044bb0d79b1a6e44f",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "radiant": {
+          "mae": 4.91146412037037,
+          "psnr_db": 27.847880351240907,
+          "render_ms": [
+            718.9,
+            852.6,
+            687.7
+          ],
+          "median_ms": 718.9,
+          "cli_wall_s": [
+            0.7327290829998674,
+            0.8678127499952097,
+            0.7015838749939576
+          ],
+          "sha256": "4468ccadd1c8180a9d978240d0b8751a9697b226fcd0451596f331b14485c916",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        }
+      },
+      "source": {
+        "download": "https://raw.githubusercontent.com/KhronosGroup/glTF-Blender-IO/620515ef37b8f420b71b37fd8f4140637eb2b176/tests/scenes/01_dispersion.blend",
+        "sha256": "7a540c5c0b9bd1f031ac10aac919b98ceb834d49a09ac033ea6fa0ed551ff518"
+      },
+      "radiant_changed_pixels_pct_vs_direct": 0.001736111111111111
+    },
+    "tex_voronoi": {
+      "size": [
+        320,
+        320
+      ],
+      "spp_cap": 16,
+      "seed": 173,
+      "cycles_spp": 128,
+      "cycles_seed": 4153,
+      "gpu": {
+        "adapter": {
+          "vendor": "apple",
+          "architecture": "metal-3",
+          "device": "0x0000",
+          "description": "Apple M1",
+          "features": [
+            "shader-f16",
+            "timestamp-query",
+            "subgroups"
+          ],
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+          "isQ8Turbo": true,
+          "hasF16": true,
+          "activeKernels": "v4",
+          "timestampQuery": true,
+          "header": {
+            "version": 2,
+            "dModel": 256,
+            "nHeads": 8,
+            "nLayers": 9,
+            "dFF": 1024,
+            "nTensors": 1719296,
+            "flags": 776,
+            "posScale": 4,
+            "hasAreaPrior": true,
+            "isMultiBounce": true
+          }
+        },
+        "timings": {
+          "id": "jolteon",
+          "nTokens": 160,
+          "perStage": false,
+          "kernels": "v4",
+          "forwardInfo": {
+            "kernels": "v4",
+            "dispatches": 80,
+            "macs": 1226997760,
+            "stemCached": false
+          },
+          "gpuMs": {
+            "n": 15,
+            "min": 3.150558,
+            "p25": 3.540414,
+            "median": 3.740934,
+            "p75": 4.151807,
+            "p95": 4.72837,
+            "max": 4.809529,
+            "mean": 3.8475544
+          },
+          "gpuSpanMs": {
+            "n": 15,
+            "min": 3.150558,
+            "p25": 3.540414,
+            "median": 3.740934,
+            "p75": 4.151807,
+            "p95": 4.72837,
+            "max": 4.809529,
+            "mean": 3.8475544
+          },
+          "wallMs": {
+            "n": 15,
+            "min": 3.6999999955296516,
+            "p25": 4.299999997019768,
+            "median": 4.5,
+            "p75": 5,
+            "p95": 5.600000001490116,
+            "max": 5.700000002980232,
+            "mean": 4.62666666607062
+          },
+          "nPasses": 1
+        }
+      },
+      "gpu_harness_wall_s": 1.122717541999009,
+      "probe": "160 groups=5/5 area_lights=0 peak=0.98225087 scale=0.43478256",
+      "sha256": {
+        "scene.glb": "7c13e99203ae3047e90dd47238e34b2ff248b5d6f0f81a7e2b7f298113db04a9",
+        "reference.png": "fb732fa7512da587dc5f29c3640384d132c7650e45ffa4e090250193334dacda",
+        "tokens.f32": "91a3dfb2c9f74c91f17ca0d1ca0768576c8c2f627bde77b39c1ed4bba7de3f49",
+        "sh.f32": "4be405a36dd73913685b60a3ffa36e24e8fd316560ca6880be80a4cac62b48bd"
+      },
+      "modes": {
+        "path": {
+          "mae": 5.097314453125,
+          "psnr_db": 28.587609990383175,
+          "render_ms": [
+            412.6,
+            371.6,
+            542.4
+          ],
+          "median_ms": 412.6,
+          "cli_wall_s": [
+            0.46960704200319014,
+            0.4105973330006236,
+            0.6116440420009894
+          ],
+          "sha256": "8528a1bb44fc7eae74f5373fd8eceb04bc6e9ded86b0aac7b94f7ce7a3f15bd0",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "direct": {
+          "mae": 5.427115885416667,
+          "psnr_db": 28.4405130021322,
+          "render_ms": [
+            409.4,
+            350.6,
+            426.6
+          ],
+          "median_ms": 409.4,
+          "cli_wall_s": [
+            0.4552394580023247,
+            0.3904537919952418,
+            0.47050141699583037
+          ],
+          "sha256": "0c53c7baab11ef90ccfa2d79a1989e50a136218fd72e324c2f3bccf8f4832698",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "radiant": {
+          "mae": 5.425296223958333,
+          "psnr_db": 28.441576036407273,
+          "render_ms": [
+            437.2,
+            407.8,
+            595.9
+          ],
+          "median_ms": 437.2,
+          "cli_wall_s": [
+            0.4770248749991879,
+            0.44774833300471073,
+            0.6351810000051046
+          ],
+          "sha256": "2a090d41aac52c1448a7cc14a03c8c66abce97869d5c8f95c59436ce5959b0ee",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        }
+      },
+      "source": {
+        "download": "https://projects.blender.org/blender/blender-test-data/media/branch/main/render/shader/tex_voronoi.blend",
+        "sha256": "a3e94462a89fd8fd2be0afbb4ec444d0840e245d6ef31db7bde722b374421304"
+      },
+      "radiant_changed_pixels_pct_vs_direct": 1.0546875
+    },
+    "bmw27_cpu": {
+      "size": [
+        320,
+        180
+      ],
+      "spp_cap": 16,
+      "seed": 173,
+      "cycles_spp": 128,
+      "cycles_seed": 4153,
+      "gpu": {
+        "adapter": {
+          "vendor": "apple",
+          "architecture": "metal-3",
+          "device": "0x0000",
+          "description": "Apple M1",
+          "features": [
+            "shader-f16",
+            "timestamp-query",
+            "subgroups"
+          ],
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+          "isQ8Turbo": true,
+          "hasF16": true,
+          "activeKernels": "v4",
+          "timestampQuery": true,
+          "header": {
+            "version": 2,
+            "dModel": 256,
+            "nHeads": 8,
+            "nLayers": 9,
+            "dFF": 1024,
+            "nTensors": 1719296,
+            "flags": 776,
+            "posScale": 4,
+            "hasAreaPrior": true,
+            "isMultiBounce": true
+          }
+        },
+        "timings": {
+          "id": "jolteon",
+          "nTokens": 400,
+          "perStage": false,
+          "kernels": "v4",
+          "forwardInfo": {
+            "kernels": "v4",
+            "dispatches": 80,
+            "macs": 3509862400,
+            "stemCached": false
+          },
+          "gpuMs": {
+            "n": 15,
+            "min": 7.495584,
+            "p25": 7.62816,
+            "median": 7.660949,
+            "p75": 7.933182,
+            "p95": 8.023549,
+            "max": 8.030552,
+            "mean": 7.7284376
+          },
+          "gpuSpanMs": {
+            "n": 15,
+            "min": 7.495584,
+            "p25": 7.62816,
+            "median": 7.660949,
+            "p75": 7.933182,
+            "p95": 8.023549,
+            "max": 8.030552,
+            "mean": 7.7284376
+          },
+          "wallMs": {
+            "n": 15,
+            "min": 8.300000004470348,
+            "p25": 8.5,
+            "median": 8.5,
+            "p75": 8.700000002980232,
+            "p95": 8.800000004470348,
+            "max": 9,
+            "mean": 8.573333334426085
+          },
+          "nPasses": 1
+        }
+      },
+      "gpu_harness_wall_s": 1.152045167000324,
+      "probe": "400 groups=96/141 area_lights=2 peak=40 scale=0.11349359",
+      "sha256": {
+        "scene.glb": "5bc5c561d313a138955f59926b314c43b227ee66d5a6294094f98a9800f9891f",
+        "reference.png": "013830bb45019c17afe4d75555ced0e45d881b4fb4c9c3a0f55eaa9ac519d6ac",
+        "tokens.f32": "bed651b76a9ba5f8ebe2cbdc563f2341509146334c5fabf9885b77d0a349408f",
+        "sh.f32": "6df1bdc6eeb72698c75ac63ef769c7b820913eb93ac100873b540fb22b89d1f2"
+      },
+      "modes": {
+        "path": {
+          "mae": 14.559346064814815,
+          "psnr_db": 19.23742679436224,
+          "render_ms": [
+            447.7,
+            493.5,
+            442.2
+          ],
+          "median_ms": 447.7,
+          "cli_wall_s": [
+            0.9455558330009808,
+            1.0023550410041935,
+            0.9240353329951176
+          ],
+          "sha256": "f9cc51cdc59d4a1c24d3f5ad85cb8235d790abac107894580880a4cd71219277",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "direct": {
+          "mae": 14.461412037037038,
+          "psnr_db": 19.32528684846661,
+          "render_ms": [
+            457.5,
+            434.3,
+            406.4
+          ],
+          "median_ms": 434.3,
+          "cli_wall_s": [
+            0.9666950829996495,
+            0.9203153749986086,
+            0.909811958001228
+          ],
+          "sha256": "346ad50a0a4498d6cf78126be7d9851f914c268767091372f60399d79b5aa1f3",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "radiant": {
+          "mae": 14.461388888888889,
+          "psnr_db": 19.325290620659892,
+          "render_ms": [
+            385.3,
+            426.9,
+            385.3
+          ],
+          "median_ms": 385.3,
+          "cli_wall_s": [
+            0.8673256670008413,
+            0.9169692499999655,
+            0.8732207919965731
+          ],
+          "sha256": "bebddfef2e72194bfdd25d51e3d9612be531bbd6dbde806c1245f7ba7802a8e1",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        }
+      },
+      "source": {
+        "download": "https://download.blender.org/demo/test/BMW27_2.blend.zip",
+        "sha256": "4f0a12eee016342507a672b66c3c0d317925ecef493d42250191c16864878ea9"
+      },
+      "radiant_changed_pixels_pct_vs_direct": 0.010416666666666668
+    },
+    "cube_diorama": {
+      "size": [
+        320,
+        320
+      ],
+      "spp_cap": 16,
+      "seed": 173,
+      "cycles_spp": 128,
+      "cycles_seed": 4153,
+      "gpu": {
+        "adapter": {
+          "vendor": "apple",
+          "architecture": "metal-3",
+          "device": "0x0000",
+          "description": "Apple M1",
+          "features": [
+            "shader-f16",
+            "timestamp-query",
+            "subgroups"
+          ],
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+          "isQ8Turbo": true,
+          "hasF16": true,
+          "activeKernels": "v4",
+          "timestampQuery": true,
+          "header": {
+            "version": 2,
+            "dModel": 256,
+            "nHeads": 8,
+            "nLayers": 9,
+            "dFF": 1024,
+            "nTensors": 1719296,
+            "flags": 776,
+            "posScale": 4,
+            "hasAreaPrior": true,
+            "isMultiBounce": true
+          }
+        },
+        "timings": {
+          "id": "jolteon",
+          "nTokens": 404,
+          "perStage": false,
+          "kernels": "v4",
+          "forwardInfo": {
+            "kernels": "v4",
+            "dispatches": 80,
+            "macs": 3552407552,
+            "stemCached": false
+          },
+          "gpuMs": {
+            "n": 15,
+            "min": 7.772776,
+            "p25": 7.87643,
+            "median": 7.985012,
+            "p75": 8.408862,
+            "p95": 8.521979,
+            "max": 8.549066,
+            "mean": 8.0845826
+          },
+          "gpuSpanMs": {
+            "n": 15,
+            "min": 7.772776,
+            "p25": 7.87643,
+            "median": 7.985012,
+            "p75": 8.408862,
+            "p95": 8.521979,
+            "max": 8.549066,
+            "mean": 8.0845826
+          },
+          "wallMs": {
+            "n": 15,
+            "min": 8.599999994039536,
+            "p25": 8.799999997019768,
+            "median": 9,
+            "p75": 9.400000005960464,
+            "p95": 9.599999994039536,
+            "max": 9.799999997019768,
+            "mean": 9.066666665673257
+          },
+          "nPasses": 1
+        }
+      },
+      "gpu_harness_wall_s": 1.5126087500029826,
+      "probe": "404 groups=19/19 area_lights=3 peak=1.7076957 scale=2.7821715",
+      "sha256": {
+        "scene.glb": "fd6d1c5f4041ecd1a5c598248cb430d7eaef343289f78c6b1ccecad782d44f4c",
+        "reference.png": "d5f98c45cbe380821d975640ecd13ca6b066b2e3d4eb54c86db4bd5d38671d4e",
+        "tokens.f32": "f91e52473404c49991c3f538e6936eea477f8ac531c843a4b61cb209e6167a23",
+        "sh.f32": "268e858fd662a701755ed5d4948e98de49c14061fb33a01b6e2bba0b9832f5a4"
+      },
+      "modes": {
+        "path": {
+          "mae": 51.81410807291667,
+          "psnr_db": 11.879892857053992,
+          "render_ms": [
+            489.4,
+            401.8,
+            355.7
+          ],
+          "median_ms": 401.8,
+          "cli_wall_s": [
+            2.0794772090011975,
+            1.9937902089950512,
+            1.924337332995492
+          ],
+          "sha256": "7b71b7c6d8ec3b63c1502a58317ae04755c39e02c36264d72b839b534045af1d",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "direct": {
+          "mae": 50.3290625,
+          "psnr_db": 11.94417287108635,
+          "render_ms": [
+            295.3,
+            376.5,
+            352.4
+          ],
+          "median_ms": 352.4,
+          "cli_wall_s": [
+            1.8685502919979626,
+            1.97433679200185,
+            1.8860172919958131
+          ],
+          "sha256": "60a0e71e4c42116c3ce022465a0ab60a489b6bc4b846f260cc83bfa230713770",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "radiant": {
+          "mae": 50.377688802083334,
+          "psnr_db": 11.942472610365119,
+          "render_ms": [
+            443.6,
+            528.1,
+            418.5
+          ],
+          "median_ms": 443.6,
+          "cli_wall_s": [
+            1.9915208330057794,
+            2.0463167920024716,
+            1.9401342080018367
+          ],
+          "sha256": "97c0c4bd6f484485c5e9a7105714db44c06c2d2e4eb1c4c1fcb47700c77bf72b",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        }
+      },
+      "source": {
+        "download": "https://cdn.extensions.blender.org/asset-libraries/cube-diorama/cube_diorama.blend",
+        "sha256": "56ed3c6ae8c57e633240cc66667a6361f1c3e4b24467f8b575059d805dce32e9"
+      },
+      "radiant_changed_pixels_pct_vs_direct": 22.4306640625
+    },
+    "classroom": {
+      "size": [
+        320,
+        180
+      ],
+      "spp_cap": 16,
+      "seed": 173,
+      "cycles_spp": 128,
+      "cycles_seed": 4153,
+      "gpu": {
+        "adapter": {
+          "vendor": "apple",
+          "architecture": "metal-3",
+          "device": "0x0000",
+          "description": "Apple M1",
+          "features": [
+            "shader-f16",
+            "timestamp-query",
+            "subgroups"
+          ],
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+          "isQ8Turbo": true,
+          "hasF16": true,
+          "activeKernels": "v4",
+          "timestampQuery": true,
+          "header": {
+            "version": 2,
+            "dModel": 256,
+            "nHeads": 8,
+            "nLayers": 9,
+            "dFF": 1024,
+            "nTensors": 1719296,
+            "flags": 776,
+            "posScale": 4,
+            "hasAreaPrior": true,
+            "isMultiBounce": true
+          }
+        },
+        "timings": {
+          "id": "jolteon",
+          "nTokens": 424,
+          "perStage": false,
+          "kernels": "v4",
+          "forwardInfo": {
+            "kernels": "v4",
+            "dispatches": 80,
+            "macs": 3767345152,
+            "stemCached": false
+          },
+          "gpuMs": {
+            "n": 15,
+            "min": 8.066922,
+            "p25": 8.212124,
+            "median": 9.501981,
+            "p75": 10.294331,
+            "p95": 10.345401,
+            "max": 10.390741,
+            "mean": 9.308993066666666
+          },
+          "gpuSpanMs": {
+            "n": 15,
+            "min": 8.066922,
+            "p25": 8.212124,
+            "median": 9.501981,
+            "p75": 10.294331,
+            "p95": 10.345401,
+            "max": 10.390741,
+            "mean": 9.308993066666666
+          },
+          "wallMs": {
+            "n": 15,
+            "min": 8.899999998509884,
+            "p25": 9.700000002980232,
+            "median": 10.600000001490116,
+            "p75": 11.100000001490116,
+            "p95": 11.399999998509884,
+            "max": 11.399999998509884,
+            "mean": 10.359999998907249
+          },
+          "nPasses": 1
+        }
+      },
+      "gpu_harness_wall_s": 1.6711669169962988,
+      "probe": "424 groups=96/864 area_lights=5 peak=100.401596 scale=0.589927",
+      "sha256": {
+        "scene.glb": "796a10d5ea1e49de1abb424680bc23a7f8e2176c339b710cbc4ff3250dd39ada",
+        "reference.png": "0a947d94e1ad97a84d9182a1c4da2f9af0ef387ffd98c7e13824267b00c9024c",
+        "tokens.f32": "c6a7e43c7e506e95ff8994d49facc6ee3754fc184bceb1093cfd07bde15283f4",
+        "sh.f32": "0e542ce7055d73d734fbcbd3cf053158af25d15f61e4dc28eac68c82d23cb155"
+      },
+      "modes": {
+        "path": {
+          "mae": 23.801591435185184,
+          "psnr_db": 17.96694806504106,
+          "render_ms": [
+            1082.0,
+            1163.1,
+            994.3
+          ],
+          "median_ms": 1082.0,
+          "cli_wall_s": [
+            2.544145624997327,
+            2.597668166999938,
+            2.466146917002334
+          ],
+          "sha256": "6e5c66d79cfabf2a25c1a90eb2d0f27b23998f5cfb1809d9b76a02d110a35ce9",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "direct": {
+          "mae": 29.68806712962963,
+          "psnr_db": 15.96669485348343,
+          "render_ms": [
+            823.9,
+            787.1,
+            729.4
+          ],
+          "median_ms": 787.1,
+          "cli_wall_s": [
+            2.243190290995699,
+            2.172309708003013,
+            2.113490042000194
+          ],
+          "sha256": "6a5baf9fc6b244592bf8394416b7dee78383c7c107b02a02ced7644c94d19ce3",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "radiant": {
+          "mae": 27.847609953703703,
+          "psnr_db": 16.456552198643802,
+          "render_ms": [
+            599.6,
+            905.4,
+            673.3
+          ],
+          "median_ms": 673.3,
+          "cli_wall_s": [
+            1.9886832500051241,
+            2.3209149579997757,
+            2.0686765409991494
+          ],
+          "sha256": "344a517c4ebd0aab9d3bb0406c57e606e83636f8f9f2f87be852150b7ce4d7e8",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        }
+      },
+      "source": {
+        "download": "https://download.blender.org/demo/test/classroom.zip",
+        "sha256": "5c526ea3f280566e80253673c9955640527cd0f247ea41b1742620b5bc39f7a4"
+      },
+      "radiant_changed_pixels_pct_vs_direct": 68.12326388888889
+    },
+    "cozy_kitchen": {
+      "size": [
+        320,
+        301
+      ],
+      "spp_cap": 16,
+      "seed": 173,
+      "cycles_spp": 128,
+      "cycles_seed": 4153,
+      "gpu": {
+        "adapter": {
+          "vendor": "apple",
+          "architecture": "metal-3",
+          "device": "0x0000",
+          "description": "Apple M1",
+          "features": [
+            "shader-f16",
+            "timestamp-query",
+            "subgroups"
+          ],
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+          "isQ8Turbo": true,
+          "hasF16": true,
+          "activeKernels": "v4",
+          "timestampQuery": true,
+          "header": {
+            "version": 2,
+            "dModel": 256,
+            "nHeads": 8,
+            "nLayers": 9,
+            "dFF": 1024,
+            "nTensors": 1719296,
+            "flags": 776,
+            "posScale": 4,
+            "hasAreaPrior": true,
+            "isMultiBounce": true
+          }
+        },
+        "timings": {
+          "id": "jolteon",
+          "nTokens": 432,
+          "perStage": false,
+          "kernels": "v4",
+          "forwardInfo": {
+            "kernels": "v4",
+            "dispatches": 80,
+            "macs": 3854352384,
+            "stemCached": false
+          },
+          "gpuMs": {
+            "n": 15,
+            "min": 8.115926,
+            "p25": 8.204916,
+            "median": 8.254954,
+            "p75": 10.087344,
+            "p95": 10.138577,
+            "max": 10.38295,
+            "mean": 8.869788466666668
+          },
+          "gpuSpanMs": {
+            "n": 15,
+            "min": 8.115926,
+            "p25": 8.204916,
+            "median": 8.254954,
+            "p75": 10.087344,
+            "p95": 10.138577,
+            "max": 10.38295,
+            "mean": 8.869788466666668
+          },
+          "wallMs": {
+            "n": 15,
+            "min": 8.899999998509884,
+            "p25": 9,
+            "median": 9.100000001490116,
+            "p75": 10.899999998509884,
+            "p95": 11.100000001490116,
+            "max": 11.300000004470348,
+            "mean": 9.700000000496706
+          },
+          "nPasses": 1
+        }
+      },
+      "gpu_harness_wall_s": 1.7301262080000015,
+      "probe": "432 groups=96/2135 area_lights=6 peak=26.57832 scale=0.3634774",
+      "sha256": {
+        "scene.glb": "74257be68058c379eddd569b5e0b64a14f27fb15d034f98e8be55455a54512f9",
+        "reference.png": "c7c619a33eeef2636f61b69e217ff7380707c6dd6e8ce2de44e7fd1a3d52a811",
+        "tokens.f32": "90a21c9a46ec1da518c786e0741011d470a47c509af13900896e22c7a2e43642",
+        "sh.f32": "e106024043e78ecdca9baffbd61361daad978b27f3bdc90256b27ddd087ba46b"
+      },
+      "modes": {
+        "path": {
+          "mae": 15.3234219269103,
+          "psnr_db": 20.955770580332967,
+          "render_ms": [
+            1302.4,
+            1285.0,
+            1851.0
+          ],
+          "median_ms": 1302.4,
+          "cli_wall_s": [
+            5.686103416002879,
+            5.620643124995695,
+            6.664774791999662
+          ],
+          "sha256": "f4ca8064cbbcf5f6ad0ddfa88f56002aa89f123d232260680eab8e3305bfd9de",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "direct": {
+          "mae": 20.365393133997785,
+          "psnr_db": 18.23057174146647,
+          "render_ms": [
+            1134.2,
+            1362.0,
+            1050.8
+          ],
+          "median_ms": 1134.2,
+          "cli_wall_s": [
+            5.504927583002427,
+            5.716927749999741,
+            6.037911125000392
+          ],
+          "sha256": "4890c3571cc1b6776c7bea304fb504d12eb34bd90d539e9103e9d3bd00bffc3d",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        },
+        "radiant": {
+          "mae": 20.395836794019935,
+          "psnr_db": 18.205360000092547,
+          "render_ms": [
+            1189.0,
+            1198.2,
+            1295.2
+          ],
+          "median_ms": 1198.2,
+          "cli_wall_s": [
+            5.521622125001159,
+            6.289955208005267,
+            5.624449957998877
+          ],
+          "sha256": "1314e60189493ed99739eea44697992fac2452b498f82a26d223403a96472e09",
+          "strict": [
+            "FAIL",
+            "FAIL",
+            "FAIL"
+          ]
+        }
+      },
+      "source": {
+        "download": "https://download.blender.org/demo/splash/blender-3.5-splash.blend",
+        "sha256": "5f27c41cf828ca15ffd06fc3ad3d971343f6af4a29828c834252229a26dce395"
+      },
+      "radiant_changed_pixels_pct_vs_direct": 0.4391611295681063
+    }
+  }
+}

@@ -1,0 +1,307 @@
+{
+  "experiment": "Five-pass CPU atrous denoiser tile pass selection",
+  "tile_size": 16,
+  "reference_spp": 256,
+  "low_spp": [
+    2,
+    8
+  ],
+  "model_bytes": 140,
+  "model_sha256": "e5e752a591afbb99a121ef8d850c409556d5993041f3a7f11c9413b994ebfce2",
+  "test_design": "Leave one scene out across six scenes and two sample counts. Repeat timings in reverse scene order with identical held-out weights.",
+  "dimensions": "160x96 for four architectural scenes, 160x160 for two studio scenes",
+  "wasm": "All 880 prequantized feature vectors across six folds matched Colab x86-64 Rust, macOS arm64 Rust, WebAssembly, and the Python evaluator.",
+  "environment": {
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "cpu": "model name\t: AMD EPYC 7B12",
+    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "packages": {
+      "harness.tgz": "580f8566ecec69ea3b64b5a637e18550d456c7f99be1724a769c595664d75000",
+      "jolteon-source.tgz": "a4779816cf39d31c85ae1dcebddede05b49e6f7cdf8ac704e2ca54cd00484afe"
+    }
+  },
+  "runs": [
+    {
+      "run": "pass-policy-results.zip",
+      "summary": {
+        "stock": {
+          "color": 0.020316399905520182,
+          "boundary_gradient": 0.022569419777331252,
+          "filter_ms": 66.469014,
+          "trace_plus_filter_ms": 404.575438,
+          "active_pixel_weighted_passes": 5.0,
+          "cached_frame_ms": 397.1292700833333
+        },
+        "fixed": {
+          "color": 0.020316399905520182,
+          "boundary_gradient": 0.022569419777331252,
+          "filter_ms": 63.31844775,
+          "trace_plus_filter_ms": 401.42487175,
+          "active_pixel_weighted_passes": 5.0
+        },
+        "variance": {
+          "color": 0.020342038983168702,
+          "boundary_gradient": 0.022717044805176556,
+          "filter_ms": 64.41971116666667,
+          "trace_plus_filter_ms": 402.5261351666667,
+          "active_pixel_weighted_passes": 4.841606105409913,
+          "cached_frame_ms": 395.8018720833333
+        },
+        "learned": {
+          "color": 0.020086587484305102,
+          "boundary_gradient": 0.022409976343624294,
+          "filter_ms": 61.82831516666666,
+          "trace_plus_filter_ms": 399.93473916666665,
+          "active_pixel_weighted_passes": 4.632105730190558,
+          "cached_frame_ms": 386.56105608333337
+        },
+        "hindsight": {
+          "color": 0.02000633937617143,
+          "boundary_gradient": 0.023153586584764223,
+          "filter_ms": 41.57512308333333,
+          "trace_plus_filter_ms": 379.6815470833333,
+          "active_pixel_weighted_passes": 3.018798565655911
+        }
+      },
+      "learned_vs_stock": [
+        {
+          "scene": "concrete_water_pavilion",
+          "spp": 2,
+          "color_change_pct": -0.8169109421782506,
+          "boundary_gradient_change_pct": -0.5255153741102525,
+          "filter_ms_change_pct": -12.397356826984996,
+          "cached_frame_change_pct": -2.801478581009298
+        },
+        {
+          "scene": "concrete_water_pavilion",
+          "spp": 8,
+          "color_change_pct": -2.232900065891197,
+          "boundary_gradient_change_pct": 2.152844742538651,
+          "filter_ms_change_pct": -11.83486859005205,
+          "cached_frame_change_pct": 4.499142352219865
+        },
+        {
+          "scene": "exeter_library",
+          "spp": 2,
+          "color_change_pct": -1.1275809394378777,
+          "boundary_gradient_change_pct": -0.748344452435501,
+          "filter_ms_change_pct": -8.619615344845254,
+          "cached_frame_change_pct": -3.1323564279058247
+        },
+        {
+          "scene": "exeter_library",
+          "spp": 8,
+          "color_change_pct": -1.8004360087201743,
+          "boundary_gradient_change_pct": -0.753916976146618,
+          "filter_ms_change_pct": -11.678754898875365,
+          "cached_frame_change_pct": -4.00492409919525
+        },
+        {
+          "scene": "programmable_glass",
+          "spp": 2,
+          "color_change_pct": 0.3046870004475899,
+          "boundary_gradient_change_pct": 0.5524628100114004,
+          "filter_ms_change_pct": 29.171430427510046,
+          "cached_frame_change_pct": 2.016282656955548
+        },
+        {
+          "scene": "programmable_glass",
+          "spp": 8,
+          "color_change_pct": 0.13150191117461407,
+          "boundary_gradient_change_pct": 0.6673315309278838,
+          "filter_ms_change_pct": -7.733200502267934,
+          "cached_frame_change_pct": -0.5441868561280372
+        },
+        {
+          "scene": "refractive_optics_hall",
+          "spp": 2,
+          "color_change_pct": 0.0,
+          "boundary_gradient_change_pct": 0.0,
+          "filter_ms_change_pct": -4.108689930038167,
+          "cached_frame_change_pct": -1.6176810171568357
+        },
+        {
+          "scene": "refractive_optics_hall",
+          "spp": 8,
+          "color_change_pct": 0.0,
+          "boundary_gradient_change_pct": 0.0,
+          "filter_ms_change_pct": -4.091640657147256,
+          "cached_frame_change_pct": 1.952143331944578
+        },
+        {
+          "scene": "studio_showcase_pt",
+          "spp": 2,
+          "color_change_pct": 0.06523717408633001,
+          "boundary_gradient_change_pct": 0.2679648718036054,
+          "filter_ms_change_pct": -7.204337535839789,
+          "cached_frame_change_pct": -28.341488656804902
+        },
+        {
+          "scene": "studio_showcase_pt",
+          "spp": 8,
+          "color_change_pct": -0.43826835942489817,
+          "boundary_gradient_change_pct": 0.10005630256166853,
+          "filter_ms_change_pct": -5.131922941805822,
+          "cached_frame_change_pct": -2.329592096986033
+        },
+        {
+          "scene": "timber_louvers_gallery",
+          "spp": 2,
+          "color_change_pct": -2.3238584981509547,
+          "boundary_gradient_change_pct": -2.0568268239378296,
+          "filter_ms_change_pct": -27.142302020086063,
+          "cached_frame_change_pct": -6.7379664883297385
+        },
+        {
+          "scene": "timber_louvers_gallery",
+          "spp": 8,
+          "color_change_pct": -5.086836724248133,
+          "boundary_gradient_change_pct": -4.007945149459802,
+          "filter_ms_change_pct": -27.948068894918087,
+          "cached_frame_change_pct": -6.932151346147142
+        }
+      ]
+    },
+    {
+      "run": "pass-policy-repeat.zip",
+      "summary": {
+        "stock": {
+          "color": 0.020316399905520182,
+          "boundary_gradient": 0.022569419777331252,
+          "filter_ms": 67.81004391666667,
+          "trace_plus_filter_ms": 408.48966875,
+          "active_pixel_weighted_passes": 5.0,
+          "cached_frame_ms": 382.74445108333333
+        },
+        "fixed": {
+          "color": 0.020316399905520182,
+          "boundary_gradient": 0.022569419777331252,
+          "filter_ms": 64.48681625,
+          "trace_plus_filter_ms": 405.1664410833333,
+          "active_pixel_weighted_passes": 5.0
+        },
+        "variance": {
+          "color": 0.020342038983168702,
+          "boundary_gradient": 0.022717044805176556,
+          "filter_ms": 63.87301175,
+          "trace_plus_filter_ms": 404.5526365833333,
+          "active_pixel_weighted_passes": 4.841606105409913,
+          "cached_frame_ms": 396.38742958333336
+        },
+        "learned": {
+          "color": 0.020086587484305102,
+          "boundary_gradient": 0.022409976343624294,
+          "filter_ms": 60.68070758333333,
+          "trace_plus_filter_ms": 401.36033241666667,
+          "active_pixel_weighted_passes": 4.632105730190558,
+          "cached_frame_ms": 380.1360721666667
+        },
+        "hindsight": {
+          "color": 0.02000633937617143,
+          "boundary_gradient": 0.023153586584764223,
+          "filter_ms": 42.91863525,
+          "trace_plus_filter_ms": 383.59826008333334,
+          "active_pixel_weighted_passes": 3.018798565655911
+        }
+      },
+      "learned_vs_stock": [
+        {
+          "scene": "concrete_water_pavilion",
+          "spp": 2,
+          "color_change_pct": -0.8169109421782506,
+          "boundary_gradient_change_pct": -0.5255153741102525,
+          "filter_ms_change_pct": -10.543198145108146,
+          "cached_frame_change_pct": -2.3459362313237753
+        },
+        {
+          "scene": "concrete_water_pavilion",
+          "spp": 8,
+          "color_change_pct": -2.232900065891197,
+          "boundary_gradient_change_pct": 2.152844742538651,
+          "filter_ms_change_pct": -9.76027693778645,
+          "cached_frame_change_pct": -1.0593904014531752
+        },
+        {
+          "scene": "exeter_library",
+          "spp": 2,
+          "color_change_pct": -1.1275809394378777,
+          "boundary_gradient_change_pct": -0.748344452435501,
+          "filter_ms_change_pct": -4.08739755951204,
+          "cached_frame_change_pct": 10.222074707771922
+        },
+        {
+          "scene": "exeter_library",
+          "spp": 8,
+          "color_change_pct": -1.8004360087201743,
+          "boundary_gradient_change_pct": -0.753916976146618,
+          "filter_ms_change_pct": -11.132539626698023,
+          "cached_frame_change_pct": 1.4734871014884021
+        },
+        {
+          "scene": "programmable_glass",
+          "spp": 2,
+          "color_change_pct": 0.3046870004475899,
+          "boundary_gradient_change_pct": 0.5524628100114004,
+          "filter_ms_change_pct": -7.9094081439484825,
+          "cached_frame_change_pct": -1.2202056219247748
+        },
+        {
+          "scene": "programmable_glass",
+          "spp": 8,
+          "color_change_pct": 0.13150191117461407,
+          "boundary_gradient_change_pct": 0.6673315309278838,
+          "filter_ms_change_pct": -6.781068773320431,
+          "cached_frame_change_pct": -3.1345999526305013
+        },
+        {
+          "scene": "refractive_optics_hall",
+          "spp": 2,
+          "color_change_pct": 0.0,
+          "boundary_gradient_change_pct": 0.0,
+          "filter_ms_change_pct": -4.4713096721829775,
+          "cached_frame_change_pct": -1.7394021294642958
+        },
+        {
+          "scene": "refractive_optics_hall",
+          "spp": 8,
+          "color_change_pct": 0.0,
+          "boundary_gradient_change_pct": 0.0,
+          "filter_ms_change_pct": -3.8463998423496792,
+          "cached_frame_change_pct": 4.284207480565239
+        },
+        {
+          "scene": "studio_showcase_pt",
+          "spp": 2,
+          "color_change_pct": 0.06523717408633001,
+          "boundary_gradient_change_pct": 0.2679648718036054,
+          "filter_ms_change_pct": -5.822709235924906,
+          "cached_frame_change_pct": 0.4046527317406623
+        },
+        {
+          "scene": "studio_showcase_pt",
+          "spp": 8,
+          "color_change_pct": -0.43826835942489817,
+          "boundary_gradient_change_pct": 0.10005630256166853,
+          "filter_ms_change_pct": -6.601291493209094,
+          "cached_frame_change_pct": 1.7817076149638567
+        },
+        {
+          "scene": "timber_louvers_gallery",
+          "spp": 2,
+          "color_change_pct": -2.3238584981509547,
+          "boundary_gradient_change_pct": -2.0568268239378296,
+          "filter_ms_change_pct": -27.65661869819558,
+          "cached_frame_change_pct": -12.171273793128679
+        },
+        {
+          "scene": "timber_louvers_gallery",
+          "spp": 8,
+          "color_change_pct": -5.086836724248133,
+          "boundary_gradient_change_pct": -4.007945149459802,
+          "filter_ms_change_pct": -27.876225683763522,
+          "cached_frame_change_pct": -1.3281122015725733
+        }
+      ]
+    }
+  ]
+}

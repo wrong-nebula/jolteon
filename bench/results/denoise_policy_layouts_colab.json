@@ -1,0 +1,778 @@
+{
+  "checkpoint_sha256": "e5e752a591afbb99a121ef8d850c409556d5993041f3a7f11c9413b994ebfce2",
+  "test": "Frozen weights, identical samples, 1080p/4 spp on two held-out scenes. Full-frame wall clock includes acceleration structure and lighting setup, path tracing, reconstruction, tone mapping and audit. Times for shape comparison come from a separate mirrored-order run. Reading the PNG and writing the output are outside the timer. Signed seam error deltas are relative to stock five-pass filtering on identical 256-spp reference segments. The worst targeted increase is the maximum observed across the common pool of eight-pixel stress segments, not a whole-image maximum.",
+  "cases": [
+    {
+      "scene": "chair",
+      "width": 1920,
+      "height": 1080,
+      "spp": 4,
+      "timings": [
+        [
+          0,
+          0,
+          "square",
+          5.776156,
+          1.049316
+        ],
+        [
+          0,
+          1,
+          "wide",
+          4.806537,
+          1.003138
+        ],
+        [
+          0,
+          2,
+          "tall",
+          6.392004,
+          1.163822
+        ],
+        [
+          0,
+          3,
+          "adaptive",
+          4.878976,
+          1.006149
+        ],
+        [
+          1,
+          0,
+          "adaptive",
+          5.273737,
+          1.228019
+        ],
+        [
+          1,
+          1,
+          "tall",
+          5.972978,
+          1.005136
+        ],
+        [
+          1,
+          2,
+          "wide",
+          4.836879,
+          1.011414
+        ],
+        [
+          1,
+          3,
+          "square",
+          6.295943,
+          1.378872
+        ],
+        [
+          2,
+          0,
+          "wide",
+          4.808286,
+          0.998383
+        ],
+        [
+          2,
+          1,
+          "tall",
+          4.973039,
+          0.997035
+        ],
+        [
+          2,
+          2,
+          "adaptive",
+          6.399124,
+          1.033048
+        ],
+        [
+          2,
+          3,
+          "square",
+          4.867561,
+          1.023577
+        ],
+        [
+          3,
+          0,
+          "square",
+          6.403875,
+          1.531124
+        ],
+        [
+          3,
+          1,
+          "adaptive",
+          4.814147,
+          1.018606
+        ],
+        [
+          3,
+          2,
+          "tall",
+          4.863599,
+          1.016632
+        ],
+        [
+          3,
+          3,
+          "wide",
+          6.580912,
+          1.001479
+        ]
+      ],
+      "methods": {
+        "stock": {
+          "uniform_color": 0.17953125,
+          "uniform_grid": 0.23811011904761903,
+          "stress_segment_deltas": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "worst_stress_delta": 0.0,
+          "original_seam_delta": 0.0
+        },
+        "square": {
+          "uniform_color": 0.17945638020833335,
+          "uniform_grid": 0.23805059523809527,
+          "stress_segment_deltas": [
+            0.0,
+            0.875,
+            0.0,
+            0.0,
+            1.7916666666666667,
+            0.875,
+            0.0,
+            1.6249999999999998,
+            1.333333333333333,
+            0.45833333333333304
+          ],
+          "worst_stress_delta": 1.7916666666666667,
+          "original_seam_delta": 1.4791666666666665,
+          "median_frame_s": 6.036049500000001,
+          "median_filter_s": 1.214094,
+          "uniform_switch_edge_count": 160,
+          "uniform_switch_delta": -0.016666666666666698,
+          "actual_leaf_counts_w_by_h": [
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              8160,
+              0
+            ],
+            [
+              0,
+              0,
+              0
+            ]
+          ]
+        },
+        "wide": {
+          "uniform_color": 0.1794205729166667,
+          "uniform_grid": 0.23800595238095237,
+          "stress_segment_deltas": [
+            0.08333333333333215,
+            0.0,
+            0.4166666666666665,
+            0.0,
+            0.0,
+            0.0,
+            0.75,
+            1.6249999999999998,
+            1.333333333333333,
+            0.45833333333333304
+          ],
+          "worst_stress_delta": 1.6249999999999998,
+          "original_seam_delta": 1.4791666666666665,
+          "median_frame_s": 4.822582499999999,
+          "median_filter_s": 1.0023085,
+          "uniform_switch_edge_count": 216,
+          "uniform_switch_delta": -0.032407407407407426,
+          "actual_leaf_counts_w_by_h": [
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              8100,
+              0,
+              0
+            ]
+          ]
+        },
+        "tall": {
+          "uniform_color": 0.17961263020833335,
+          "uniform_grid": 0.23903273809523812,
+          "stress_segment_deltas": [
+            0.16666666666666607,
+            0.0,
+            0.0,
+            0.9166666666666679,
+            0.0,
+            0.875,
+            0.0,
+            0.04166666666666652,
+            0.08333333333333304,
+            0.45833333333333304
+          ],
+          "worst_stress_delta": 0.9166666666666679,
+          "original_seam_delta": 0.0625,
+          "median_frame_s": 5.473008500000001,
+          "median_filter_s": 1.010884,
+          "uniform_switch_edge_count": 128,
+          "uniform_switch_delta": 8.673617379884035e-18,
+          "actual_leaf_counts_w_by_h": [
+            [
+              0,
+              0,
+              8160
+            ],
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0
+            ]
+          ]
+        },
+        "adaptive": {
+          "uniform_color": 0.17952473958333337,
+          "uniform_grid": 0.23809523809523805,
+          "stress_segment_deltas": [
+            0.0,
+            0.0,
+            0.0,
+            0.9166666666666679,
+            0.0,
+            0.875,
+            0.0,
+            1.6249999999999998,
+            1.333333333333333,
+            0.45833333333333304
+          ],
+          "worst_stress_delta": 1.6249999999999998,
+          "original_seam_delta": 1.4791666666666665,
+          "median_frame_s": 5.076356499999999,
+          "median_filter_s": 1.025827,
+          "uniform_switch_edge_count": 144,
+          "uniform_switch_delta": -0.027777777777777804,
+          "actual_leaf_counts_w_by_h": [
+            [
+              256,
+              66,
+              43
+            ],
+            [
+              58,
+              12,
+              29
+            ],
+            [
+              57,
+              48,
+              1942
+            ]
+          ]
+        }
+      },
+      "segments": [
+        [
+          0,
+          464,
+          1128
+        ],
+        [
+          0,
+          656,
+          1048
+        ],
+        [
+          0,
+          664,
+          1080
+        ],
+        [
+          1,
+          904,
+          464
+        ],
+        [
+          1,
+          1104,
+          728
+        ],
+        [
+          1,
+          1136,
+          480
+        ],
+        [
+          1,
+          1152,
+          488
+        ],
+        [
+          1,
+          1152,
+          656
+        ],
+        [
+          1,
+          1152,
+          664
+        ],
+        [
+          1,
+          1152,
+          680
+        ]
+      ],
+      "candidate_segments": {
+        "square": [
+          [
+            1,
+            1104,
+            728
+          ],
+          [
+            0,
+            656,
+            1048
+          ],
+          [
+            1,
+            1152,
+            656
+          ]
+        ],
+        "wide": [
+          [
+            1,
+            1152,
+            488
+          ],
+          [
+            1,
+            1152,
+            656
+          ],
+          [
+            0,
+            664,
+            1080
+          ]
+        ],
+        "tall": [
+          [
+            1,
+            904,
+            464
+          ],
+          [
+            1,
+            1152,
+            680
+          ],
+          [
+            1,
+            1136,
+            480
+          ]
+        ],
+        "adaptive": [
+          [
+            1,
+            904,
+            464
+          ],
+          [
+            1,
+            1152,
+            656
+          ],
+          [
+            0,
+            464,
+            1128
+          ]
+        ]
+      },
+      "original_seam": [
+        1,
+        1152,
+        656
+      ],
+      "checkpoint_sha256": "e5e752a591afbb99a121ef8d850c409556d5993041f3a7f11c9413b994ebfce2"
+    },
+    {
+      "scene": "parts",
+      "width": 1920,
+      "height": 1080,
+      "spp": 4,
+      "timings": [
+        [
+          0,
+          0,
+          "square",
+          35.553953,
+          13.667385
+        ],
+        [
+          0,
+          1,
+          "wide",
+          33.37678,
+          13.586047
+        ],
+        [
+          0,
+          2,
+          "tall",
+          33.647606,
+          13.315573
+        ],
+        [
+          0,
+          3,
+          "adaptive",
+          34.126634,
+          13.359277
+        ],
+        [
+          1,
+          0,
+          "adaptive",
+          33.07061,
+          13.338848
+        ],
+        [
+          1,
+          1,
+          "tall",
+          35.137374,
+          13.633419
+        ],
+        [
+          1,
+          2,
+          "wide",
+          33.180948,
+          13.44124
+        ],
+        [
+          1,
+          3,
+          "square",
+          33.835073,
+          13.470424
+        ]
+      ],
+      "methods": {
+        "stock": {
+          "uniform_color": 1.7468131510416667,
+          "uniform_grid": 1.9492113095238097,
+          "stress_segment_deltas": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "worst_stress_delta": 0.0,
+          "original_seam_delta": 0.0
+        },
+        "square": {
+          "uniform_color": 1.6778515625,
+          "uniform_grid": 1.940625,
+          "stress_segment_deltas": [
+            9.125,
+            12.333333333333334,
+            0.0,
+            0.0,
+            5.833333333333333,
+            -1.208333333333334,
+            -0.625,
+            -1.291666666666666
+          ],
+          "worst_stress_delta": 12.333333333333334,
+          "original_seam_delta": 10.729166666666666,
+          "median_frame_s": 34.694513,
+          "median_filter_s": 13.568904499999999,
+          "uniform_switch_edge_count": 192,
+          "uniform_switch_delta": 0.40451388888888884,
+          "actual_leaf_counts_w_by_h": [
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              8160,
+              0
+            ],
+            [
+              0,
+              0,
+              0
+            ]
+          ]
+        },
+        "wide": {
+          "uniform_color": 1.6917285156249997,
+          "uniform_grid": 1.9504017857142857,
+          "stress_segment_deltas": [
+            0.0,
+            0.04166666666666674,
+            11.708333333333332,
+            10.75,
+            5.833333333333333,
+            -1.208333333333334,
+            0.16666666666666607,
+            -5.458333333333333
+          ],
+          "worst_stress_delta": 11.708333333333332,
+          "original_seam_delta": 0.02083333333333326,
+          "median_frame_s": 33.278864,
+          "median_filter_s": 13.5136435,
+          "uniform_switch_edge_count": 328,
+          "uniform_switch_delta": 0.4878048780487805,
+          "actual_leaf_counts_w_by_h": [
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              8100,
+              0,
+              0
+            ]
+          ]
+        },
+        "tall": {
+          "uniform_color": 1.672669270833333,
+          "uniform_grid": 1.9377529761904762,
+          "stress_segment_deltas": [
+            9.041666666666666,
+            12.333333333333334,
+            0.0,
+            0.0,
+            5.833333333333333,
+            6.208333333333334,
+            -0.625,
+            -5.458333333333333
+          ],
+          "worst_stress_delta": 12.333333333333334,
+          "original_seam_delta": 10.6875,
+          "median_frame_s": 34.39249,
+          "median_filter_s": 13.474496,
+          "uniform_switch_edge_count": 232,
+          "uniform_switch_delta": 0.23419540229885058,
+          "actual_leaf_counts_w_by_h": [
+            [
+              0,
+              0,
+              8160
+            ],
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0
+            ]
+          ]
+        },
+        "adaptive": {
+          "uniform_color": 1.6705436197916663,
+          "uniform_grid": 1.939672619047619,
+          "stress_segment_deltas": [
+            0.125,
+            12.333333333333334,
+            11.708333333333332,
+            10.75,
+            5.833333333333333,
+            -1.208333333333334,
+            -0.625,
+            -5.458333333333333
+          ],
+          "worst_stress_delta": 12.333333333333334,
+          "original_seam_delta": 6.229166666666667,
+          "median_frame_s": 33.598622000000006,
+          "median_filter_s": 13.3490625,
+          "uniform_switch_edge_count": 368,
+          "uniform_switch_delta": 0.24547101449275366,
+          "actual_leaf_counts_w_by_h": [
+            [
+              564,
+              135,
+              86
+            ],
+            [
+              109,
+              15,
+              73
+            ],
+            [
+              74,
+              88,
+              1850
+            ]
+          ]
+        }
+      },
+      "segments": [
+        [
+          0,
+          672,
+          688
+        ],
+        [
+          0,
+          672,
+          696
+        ],
+        [
+          0,
+          680,
+          744
+        ],
+        [
+          0,
+          680,
+          760
+        ],
+        [
+          0,
+          768,
+          1200
+        ],
+        [
+          1,
+          712,
+          600
+        ],
+        [
+          1,
+          896,
+          560
+        ],
+        [
+          1,
+          912,
+          408
+        ]
+      ],
+      "candidate_segments": {
+        "square": [
+          [
+            0,
+            672,
+            696
+          ],
+          [
+            1,
+            912,
+            408
+          ],
+          [
+            0,
+            768,
+            1200
+          ]
+        ],
+        "wide": [
+          [
+            0,
+            680,
+            744
+          ],
+          [
+            0,
+            768,
+            1200
+          ],
+          [
+            1,
+            896,
+            560
+          ]
+        ],
+        "tall": [
+          [
+            0,
+            672,
+            696
+          ],
+          [
+            1,
+            712,
+            600
+          ],
+          [
+            0,
+            768,
+            1200
+          ]
+        ],
+        "adaptive": [
+          [
+            0,
+            672,
+            696
+          ],
+          [
+            0,
+            680,
+            760
+          ],
+          [
+            0,
+            768,
+            1200
+          ]
+        ]
+      },
+      "original_seam": [
+        0,
+        672,
+        688
+      ],
+      "checkpoint_sha256": "e5e752a591afbb99a121ef8d850c409556d5993041f3a7f11c9413b994ebfce2"
+    }
+  ]
+}

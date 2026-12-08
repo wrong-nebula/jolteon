@@ -1,0 +1,1089 @@
+{
+  "date": "2026-12-05",
+  "provider": "Google Colab",
+  "os": "Ubuntu 24.04.4 LTS",
+  "vulkan_device_type": "DISCRETE_GPU",
+  "vulkan_api_version": "1.4.312",
+  "driver_info": "NVIDIA 580.82.07",
+  "rustc": "1.100.1 (20ddd0171 2026-11-25)",
+  "build": "cargo +stable build --locked --release --features gpu --bin jolteon",
+  "gpu_tests": {
+    "command": "VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation JOLTEON_REQUIRE_GPU=1 cargo test --locked --release -p jolteon-gpu -- --nocapture --test-threads=1",
+    "layer_version": "1.3.275",
+    "passed": 6,
+    "failed": 0,
+    "reported_validation_errors": 0,
+    "parity_128x128_16spp_mean_l1": 0.0307
+  },
+  "method": {
+    "warmups_per_backend_per_case": 1,
+    "timed_trials_per_backend_per_case": 3,
+    "order": "Alternating CPU/Vulkan order by trial, including warmup. Each trial launches a fresh CLI process.",
+    "still_wall_ms": "End-to-end eval process time including PNG output.",
+    "still_render_ms": "Time reported by the renderer.",
+    "mean_abs_rgb_0_1": "Mean absolute per-channel difference between the last CPU and Vulkan output PNGs, normalized to [0,1].",
+    "turntable": "24 orbit frames per invocation. CLI uses a persistent scene, omits PNG output, and times each frame. Reported FPS is 1000 divided by the median trial mean frame time.",
+    "validation_layers_during_timing": false
+  },
+  "source": {
+    "baseline_snapshot": {
+      "base_commit": "380bb9ce9e4f503bdcd3ea03c9682e2165c5de2d",
+      "working_tree_includes_uncommitted_changes": true,
+      "snapshot_sha256": "86e3920c13b08c001ebefc9b8328443b8f68f8ba454e6f89c2931c882cdb9b31"
+    },
+    "changed_renderer_files_sha256": {
+      "crates/jolteon-gpu/src/lib.rs": "7b33d66d5c9b6444c0aae31ec74139d862985e2abf725969de7d69179b7cc362",
+      "crates/jolteon-gpu/src/metal_ffi.rs": "c952c2180ec7decf7510ee0ae93cff36eaa685fec32d4ff52d827a6b2b49eca6",
+      "crates/jolteon-gpu/src/vulkan/acceleration.rs": "ea7f2b9fc0d738b38a3a61af0f748d0d2cf349e3b9dda5227e03c5d16f374f90",
+      "crates/jolteon-gpu/src/vulkan/compute.rs": "5d0f1b6b53a01cd2fa2b51a8115bc381ed78a1ac2fc7e3f33cf8e00cb90976d4",
+      "crates/jolteon-gpu/src/vulkan/buffer.rs": "cca8d3210c0c6d668322fc4f3f6dfb6f42ef5808b8093463c3362f420e00844b"
+    }
+  },
+  "baseline_results": "colab_t4_vulkan_cpu.json",
+  "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "binary_sha256": "432b26cebde5e707ed8a9f6965058cc490c1daff2eb642f27e2e128b945dfe87",
+  "cpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  2\nOn-line CPU(s) list:                     0,1\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) CPU @ 2.00GHz\nCPU family:                              6\nModel:                                   85\nThread(s) per core:                      2\nCore(s) per socket:                      1\nSocket(s):                               1\nStepping:                                3\nBogoMIPS:                                4000.25\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch ssbd ibrs ibpb stibp fsgsbase tsc_adjust bmi1 hle avx2 smep bmi2 erms invpcid rtm mpx avx512f avx512dq rdseed adx smap clflushopt clwb avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves arat md_clear arch_capabilities\nHypervisor vendor:                       KVM\nVirtualization type:                     full\nL1d cache:                               32 KiB (1 instance)\nL1i cache:                               32 KiB (1 instance)\nL2 cache:                                1 MiB (1 instance)\nL3 cache:                                38.5 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0,1\nVulnerability Gather data sampling:      Not affected\nVulnerability Indirect target selection: Vulnerable\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Mitigation; PTE Inversion\nVulnerability Mds:                       Vulnerable; SMT Host state unknown\nVulnerability Meltdown:                  Vulnerable\nVulnerability Mmio stale data:           Vulnerable\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Vulnerable\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Vulnerable\nVulnerability Spectre v1:                Vulnerable: __user pointer sanitization and usercopy barriers only; no swapgs barriers\nVulnerability Spectre v2:                Vulnerable; IBPB: disabled; STIBP: disabled; PBRSB-eIBRS: Not affected; BHI: Vulnerable\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Vulnerable\nVulnerability Vmscape:                   Not affected",
+  "cpu_affinity": [
+    0,
+    1
+  ],
+  "gpu": "name, driver_version, memory.total [MiB]\nTesla T4, 580.82.07, 15360 MiB",
+  "cpu_quota": "max 100000",
+  "repeats": 3,
+  "cases": [
+    {
+      "scene": "examples/studio_showcase_pt.jolt",
+      "settings": "render(engine=\"pt\", res=(512,512), spp=8, bounces=6, taa=1, rt_scale=1.0, denoise=\"off\", bloom=0, ev=0, tone=\"agx\", strict=false)",
+      "warmup": {
+        "cpu": {
+          "wall_ms": 4617.496,
+          "render_ms": 4519.5,
+          "backend": "cpu",
+          "summary": "OK [4519.5ms cpu:pt 8spp] 512x512 hash=84891600f19cdd2e strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.24 p50=0.41 p95=0.54 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.481 (0.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#62636a\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#7f828a\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#793436\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#676e76\nlights(3): key=48% rim=17% env=35% (shadow_cov=7%)",
+          "png_sha256": "e42876980975e68e279e915ddfbefc0084e18ee952fe747d1dac0251ae43218c"
+        },
+        "vulkan": {
+          "wall_ms": 816.027,
+          "render_ms": 116.9,
+          "backend": "vulkan(Tesla T4)",
+          "summary": "OK [116.9ms vulkan(Tesla T4):pt 8spp] 512x512 hash=030da22b096efca5 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.21 p50=0.39 p95=0.56 | black=0.0% blown=0.0% stdev=0.12 | noise_p95=0.068 (61.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#5e5e65\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#767981\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#994446\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#646b73\nlights(3): key=0% rim=0% env=0% (shadow_cov=9%)",
+          "png_sha256": "03afe263dbb5f8fba7341a3791d364af517e0ab1130169d7631fd8c660a1463c"
+        }
+      },
+      "samples": {
+        "cpu": [
+          {
+            "wall_ms": 3821.06,
+            "render_ms": 3754.1,
+            "backend": "cpu",
+            "summary": "OK [3754.1ms cpu:pt 8spp] 512x512 hash=84891600f19cdd2e strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.24 p50=0.41 p95=0.54 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.481 (0.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#62636a\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#7f828a\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#793436\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#676e76\nlights(3): key=48% rim=17% env=35% (shadow_cov=7%)",
+            "png_sha256": "e42876980975e68e279e915ddfbefc0084e18ee952fe747d1dac0251ae43218c"
+          },
+          {
+            "wall_ms": 3908.294,
+            "render_ms": 3829.8,
+            "backend": "cpu",
+            "summary": "OK [3829.8ms cpu:pt 8spp] 512x512 hash=84891600f19cdd2e strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.24 p50=0.41 p95=0.54 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.481 (0.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#62636a\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#7f828a\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#793436\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#676e76\nlights(3): key=48% rim=17% env=35% (shadow_cov=7%)",
+            "png_sha256": "e42876980975e68e279e915ddfbefc0084e18ee952fe747d1dac0251ae43218c"
+          },
+          {
+            "wall_ms": 5357.222,
+            "render_ms": 5289.6,
+            "backend": "cpu",
+            "summary": "OK [5289.6ms cpu:pt 8spp] 512x512 hash=84891600f19cdd2e strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.24 p50=0.41 p95=0.54 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.481 (0.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#62636a\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#7f828a\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#793436\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#676e76\nlights(3): key=48% rim=17% env=35% (shadow_cov=7%)",
+            "png_sha256": "e42876980975e68e279e915ddfbefc0084e18ee952fe747d1dac0251ae43218c"
+          }
+        ],
+        "vulkan": [
+          {
+            "wall_ms": 603.321,
+            "render_ms": 82.0,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [82.0ms vulkan(Tesla T4):pt 8spp] 512x512 hash=030da22b096efca5 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.21 p50=0.39 p95=0.56 | black=0.0% blown=0.0% stdev=0.12 | noise_p95=0.068 (61.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#5e5e65\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#767981\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#994446\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#646b73\nlights(3): key=0% rim=0% env=0% (shadow_cov=9%)",
+            "png_sha256": "03afe263dbb5f8fba7341a3791d364af517e0ab1130169d7631fd8c660a1463c"
+          },
+          {
+            "wall_ms": 672.715,
+            "render_ms": 89.1,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [89.1ms vulkan(Tesla T4):pt 8spp] 512x512 hash=030da22b096efca5 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.21 p50=0.39 p95=0.56 | black=0.0% blown=0.0% stdev=0.12 | noise_p95=0.068 (61.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#5e5e65\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#767981\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#994446\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#646b73\nlights(3): key=0% rim=0% env=0% (shadow_cov=9%)",
+            "png_sha256": "03afe263dbb5f8fba7341a3791d364af517e0ab1130169d7631fd8c660a1463c"
+          },
+          {
+            "wall_ms": 624.781,
+            "render_ms": 83.5,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [83.5ms vulkan(Tesla T4):pt 8spp] 512x512 hash=030da22b096efca5 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.21 p50=0.39 p95=0.56 | black=0.0% blown=0.0% stdev=0.12 | noise_p95=0.068 (61.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#5e5e65\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#767981\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#994446\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#646b73\nlights(3): key=0% rim=0% env=0% (shadow_cov=9%)",
+            "png_sha256": "03afe263dbb5f8fba7341a3791d364af517e0ab1130169d7631fd8c660a1463c"
+          }
+        ]
+      },
+      "median": {
+        "cpu": {
+          "wall_ms": 3908.294,
+          "render_ms": 3829.8
+        },
+        "vulkan": {
+          "wall_ms": 624.781,
+          "render_ms": 83.5
+        }
+      },
+      "cpu_over_vulkan": {
+        "wall_ms": 6.255462313994824,
+        "render_ms": 45.865868263473054
+      },
+      "mean_abs_rgb_0_1": 0.04335488213433159,
+      "png_matches_baseline": {
+        "cpu": true,
+        "vulkan": true
+      }
+    },
+    {
+      "scene": "examples/studio_showcase_pt.jolt",
+      "settings": "render(engine=\"realtime\", res=(512,512), spp=1, bounces=6, taa=1, rt_scale=1.0, denoise=\"off\", bloom=0, ev=0, tone=\"agx\", strict=false)",
+      "warmup": {
+        "cpu": {
+          "wall_ms": 252.332,
+          "render_ms": 189.9,
+          "backend": "cpu",
+          "summary": "OK [189.9ms cpu:realtime 5.3fps csm=3 fxaa] 512x512 hash=09ff9a996d554c11 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.27 p50=0.46 p95=0.56 | black=0.0% blown=0.0% stdev=0.12 | noise_p95=0.000 (100.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#6a6c74\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#92949a\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#ae5857\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#575d62\nlights(3): key=40% rim=16% env=45% (shadow_cov=2%)",
+          "png_sha256": "74a91e851c784080efd03cc9580c350ff58e465920b79829988985427ddf85aa"
+        },
+        "vulkan": {
+          "wall_ms": 642.474,
+          "render_ms": 84.8,
+          "backend": "vulkan(Tesla T4)",
+          "summary": "OK [84.8ms vulkan(Tesla T4):realtime 11.8fps csm=3 fxaa] 512x512 hash=0c0ac6911be0a606 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.27 p50=0.42 p95=0.58 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.000 (100.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#686a71\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#6b6f76\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#943e40\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#565c61\nlights(3): key=0% rim=0% env=0% (shadow_cov=16%)",
+          "png_sha256": "72a39289e86c16543311305de3c0cd04cd21df87dfd9b617a24ccc39fc52be94"
+        }
+      },
+      "samples": {
+        "cpu": [
+          {
+            "wall_ms": 263.398,
+            "render_ms": 184.9,
+            "backend": "cpu",
+            "summary": "OK [184.9ms cpu:realtime 5.4fps csm=3 fxaa] 512x512 hash=09ff9a996d554c11 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.27 p50=0.46 p95=0.56 | black=0.0% blown=0.0% stdev=0.12 | noise_p95=0.000 (100.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#6a6c74\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#92949a\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#ae5857\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#575d62\nlights(3): key=40% rim=16% env=45% (shadow_cov=2%)",
+            "png_sha256": "74a91e851c784080efd03cc9580c350ff58e465920b79829988985427ddf85aa"
+          },
+          {
+            "wall_ms": 254.382,
+            "render_ms": 190.8,
+            "backend": "cpu",
+            "summary": "OK [190.8ms cpu:realtime 5.2fps csm=3 fxaa] 512x512 hash=09ff9a996d554c11 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.27 p50=0.46 p95=0.56 | black=0.0% blown=0.0% stdev=0.12 | noise_p95=0.000 (100.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#6a6c74\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#92949a\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#ae5857\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#575d62\nlights(3): key=40% rim=16% env=45% (shadow_cov=2%)",
+            "png_sha256": "74a91e851c784080efd03cc9580c350ff58e465920b79829988985427ddf85aa"
+          },
+          {
+            "wall_ms": 260.139,
+            "render_ms": 197.6,
+            "backend": "cpu",
+            "summary": "OK [197.6ms cpu:realtime 5.1fps csm=3 fxaa] 512x512 hash=09ff9a996d554c11 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.27 p50=0.46 p95=0.56 | black=0.0% blown=0.0% stdev=0.12 | noise_p95=0.000 (100.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#6a6c74\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#92949a\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#ae5857\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#575d62\nlights(3): key=40% rim=16% env=45% (shadow_cov=2%)",
+            "png_sha256": "74a91e851c784080efd03cc9580c350ff58e465920b79829988985427ddf85aa"
+          }
+        ],
+        "vulkan": [
+          {
+            "wall_ms": 573.211,
+            "render_ms": 76.2,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [76.2ms vulkan(Tesla T4):realtime 13.1fps csm=3 fxaa] 512x512 hash=0c0ac6911be0a606 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.27 p50=0.42 p95=0.58 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.000 (100.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#686a71\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#6b6f76\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#943e40\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#565c61\nlights(3): key=0% rim=0% env=0% (shadow_cov=16%)",
+            "png_sha256": "72a39289e86c16543311305de3c0cd04cd21df87dfd9b617a24ccc39fc52be94"
+          },
+          {
+            "wall_ms": 556.402,
+            "render_ms": 76.0,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [76.0ms vulkan(Tesla T4):realtime 13.2fps csm=3 fxaa] 512x512 hash=0c0ac6911be0a606 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.27 p50=0.42 p95=0.58 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.000 (100.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#686a71\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#6b6f76\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#943e40\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#565c61\nlights(3): key=0% rim=0% env=0% (shadow_cov=16%)",
+            "png_sha256": "72a39289e86c16543311305de3c0cd04cd21df87dfd9b617a24ccc39fc52be94"
+          },
+          {
+            "wall_ms": 552.355,
+            "render_ms": 77.4,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [77.4ms vulkan(Tesla T4):realtime 12.9fps csm=3 fxaa] 512x512 hash=0c0ac6911be0a606 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.27 p50=0.42 p95=0.58 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.000 (100.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#686a71\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#6b6f76\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#943e40\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#565c61\nlights(3): key=0% rim=0% env=0% (shadow_cov=16%)",
+            "png_sha256": "72a39289e86c16543311305de3c0cd04cd21df87dfd9b617a24ccc39fc52be94"
+          }
+        ]
+      },
+      "median": {
+        "cpu": {
+          "wall_ms": 260.139,
+          "render_ms": 190.8
+        },
+        "vulkan": {
+          "wall_ms": 556.402,
+          "render_ms": 76.2
+        }
+      },
+      "cpu_over_vulkan": {
+        "wall_ms": 0.46753785931754377,
+        "render_ms": 2.5039370078740157
+      },
+      "mean_abs_rgb_0_1": 0.03759615530375562,
+      "png_matches_baseline": {
+        "cpu": true,
+        "vulkan": true
+      }
+    },
+    {
+      "scene": "examples/scenes/timber_louvers_gallery.jolt",
+      "settings": "render(engine=\"pt\", res=(512,512), spp=8, bounces=6, taa=1, rt_scale=1.0, denoise=\"off\", bloom=0, ev=0, tone=\"agx\", strict=false)",
+      "warmup": {
+        "cpu": {
+          "wall_ms": 9098.675,
+          "render_ms": 8899.4,
+          "backend": "cpu",
+          "summary": "OK [8899.4ms cpu:pt 8spp] 512x512 hash=81d68515e3fd384a strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1892 nan=0\nphoto: Y_p05=0.02 p50=0.24 p95=0.84 | black=5.4% blown=1.8% stdev=0.27 | noise_p95=1.000 (7.7% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1892 dom=#4c4840\nlights(2): low_raking_sun=84% env=16% (shadow_cov=66%)",
+          "png_sha256": "290dde0ed13ff1b88d11dc8045f667d54eb8f84d2f9e2e9ca50d790494bcad7b"
+        },
+        "vulkan": {
+          "wall_ms": 932.113,
+          "render_ms": 131.0,
+          "backend": "vulkan(Tesla T4)",
+          "summary": "OK [131.0ms vulkan(Tesla T4):pt 8spp] 512x512 hash=05d1c51c5540d7eb strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.02 p50=0.22 p95=0.84 | black=5.5% blown=1.7% stdev=0.27 | noise_p95=0.300 (59.0% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#4b463e\nlights(2): low_raking_sun=0% env=0% (shadow_cov=92%)",
+          "png_sha256": "1af452d9fa6f0647c0ff41eaaff3af21de90549ea4e1fbd9c1588068b079a935"
+        }
+      },
+      "samples": {
+        "cpu": [
+          {
+            "wall_ms": 7899.129,
+            "render_ms": 7734.4,
+            "backend": "cpu",
+            "summary": "OK [7734.4ms cpu:pt 8spp] 512x512 hash=81d68515e3fd384a strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1892 nan=0\nphoto: Y_p05=0.02 p50=0.24 p95=0.84 | black=5.4% blown=1.8% stdev=0.27 | noise_p95=1.000 (7.7% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1892 dom=#4c4840\nlights(2): low_raking_sun=84% env=16% (shadow_cov=66%)",
+            "png_sha256": "290dde0ed13ff1b88d11dc8045f667d54eb8f84d2f9e2e9ca50d790494bcad7b"
+          },
+          {
+            "wall_ms": 9274.678,
+            "render_ms": 9104.0,
+            "backend": "cpu",
+            "summary": "OK [9104.0ms cpu:pt 8spp] 512x512 hash=81d68515e3fd384a strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1892 nan=0\nphoto: Y_p05=0.02 p50=0.24 p95=0.84 | black=5.4% blown=1.8% stdev=0.27 | noise_p95=1.000 (7.7% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1892 dom=#4c4840\nlights(2): low_raking_sun=84% env=16% (shadow_cov=66%)",
+            "png_sha256": "290dde0ed13ff1b88d11dc8045f667d54eb8f84d2f9e2e9ca50d790494bcad7b"
+          },
+          {
+            "wall_ms": 9279.051,
+            "render_ms": 9110.5,
+            "backend": "cpu",
+            "summary": "OK [9110.5ms cpu:pt 8spp] 512x512 hash=81d68515e3fd384a strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1892 nan=0\nphoto: Y_p05=0.02 p50=0.24 p95=0.84 | black=5.4% blown=1.8% stdev=0.27 | noise_p95=1.000 (7.7% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1892 dom=#4c4840\nlights(2): low_raking_sun=84% env=16% (shadow_cov=66%)",
+            "png_sha256": "290dde0ed13ff1b88d11dc8045f667d54eb8f84d2f9e2e9ca50d790494bcad7b"
+          }
+        ],
+        "vulkan": [
+          {
+            "wall_ms": 781.184,
+            "render_ms": 127.7,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [127.7ms vulkan(Tesla T4):pt 8spp] 512x512 hash=05d1c51c5540d7eb strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.02 p50=0.22 p95=0.84 | black=5.5% blown=1.7% stdev=0.27 | noise_p95=0.300 (59.0% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#4b463e\nlights(2): low_raking_sun=0% env=0% (shadow_cov=92%)",
+            "png_sha256": "1af452d9fa6f0647c0ff41eaaff3af21de90549ea4e1fbd9c1588068b079a935"
+          },
+          {
+            "wall_ms": 806.659,
+            "render_ms": 119.8,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [119.8ms vulkan(Tesla T4):pt 8spp] 512x512 hash=05d1c51c5540d7eb strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.02 p50=0.22 p95=0.84 | black=5.5% blown=1.7% stdev=0.27 | noise_p95=0.300 (59.0% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#4b463e\nlights(2): low_raking_sun=0% env=0% (shadow_cov=92%)",
+            "png_sha256": "1af452d9fa6f0647c0ff41eaaff3af21de90549ea4e1fbd9c1588068b079a935"
+          },
+          {
+            "wall_ms": 696.97,
+            "render_ms": 107.0,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [107.0ms vulkan(Tesla T4):pt 8spp] 512x512 hash=05d1c51c5540d7eb strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.02 p50=0.22 p95=0.84 | black=5.5% blown=1.7% stdev=0.27 | noise_p95=0.300 (59.0% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#4b463e\nlights(2): low_raking_sun=0% env=0% (shadow_cov=92%)",
+            "png_sha256": "1af452d9fa6f0647c0ff41eaaff3af21de90549ea4e1fbd9c1588068b079a935"
+          }
+        ]
+      },
+      "median": {
+        "cpu": {
+          "wall_ms": 9274.678,
+          "render_ms": 9104.0
+        },
+        "vulkan": {
+          "wall_ms": 781.184,
+          "render_ms": 119.8
+        }
+      },
+      "cpu_over_vulkan": {
+        "wall_ms": 11.872590836473865,
+        "render_ms": 75.99332220367279
+      },
+      "mean_abs_rgb_0_1": 0.0862233729144327,
+      "png_matches_baseline": {
+        "cpu": true,
+        "vulkan": true
+      }
+    },
+    {
+      "scene": "examples/scenes/timber_louvers_gallery.jolt",
+      "settings": "render(engine=\"realtime\", res=(512,512), spp=1, bounces=6, taa=1, rt_scale=1.0, denoise=\"off\", bloom=0, ev=0, tone=\"agx\", strict=false)",
+      "warmup": {
+        "cpu": {
+          "wall_ms": 375.948,
+          "render_ms": 208.0,
+          "backend": "cpu",
+          "summary": "OK [208.0ms cpu:realtime 4.8fps csm=3 fxaa] 512x512 hash=5932222a61d12412 strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.19 p50=0.51 p95=0.88 | black=0.0% blown=1.7% stdev=0.24 | noise_p95=0.000 (100.0% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#757573\nlights(2): low_raking_sun=53% env=47% (shadow_cov=77%)",
+          "png_sha256": "40e05a5b6ec01949a8e33546976ac71e6db7d8a03cbc644c3717878b603714f7"
+        },
+        "vulkan": {
+          "wall_ms": 759.968,
+          "render_ms": 107.3,
+          "backend": "vulkan(Tesla T4)",
+          "summary": "OK [107.3ms vulkan(Tesla T4):realtime 9.3fps csm=3 fxaa] 512x512 hash=1e60f1b7da26fdca strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.12 p50=0.49 p95=0.86 | black=0.0% blown=1.6% stdev=0.26 | noise_p95=0.000 (100.0% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#6c6c6a\nlights(2): low_raking_sun=0% env=0% (shadow_cov=21%)",
+          "png_sha256": "765da8d4f8579719e3ee6121f114079690e6cced74a91ee5f299e9c863cd583d"
+        }
+      },
+      "samples": {
+        "cpu": [
+          {
+            "wall_ms": 390.904,
+            "render_ms": 227.1,
+            "backend": "cpu",
+            "summary": "OK [227.1ms cpu:realtime 4.4fps csm=3 fxaa] 512x512 hash=5932222a61d12412 strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.19 p50=0.51 p95=0.88 | black=0.0% blown=1.7% stdev=0.24 | noise_p95=0.000 (100.0% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#757573\nlights(2): low_raking_sun=53% env=47% (shadow_cov=77%)",
+            "png_sha256": "40e05a5b6ec01949a8e33546976ac71e6db7d8a03cbc644c3717878b603714f7"
+          },
+          {
+            "wall_ms": 380.557,
+            "render_ms": 216.6,
+            "backend": "cpu",
+            "summary": "OK [216.6ms cpu:realtime 4.6fps csm=3 fxaa] 512x512 hash=5932222a61d12412 strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.19 p50=0.51 p95=0.88 | black=0.0% blown=1.7% stdev=0.24 | noise_p95=0.000 (100.0% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#757573\nlights(2): low_raking_sun=53% env=47% (shadow_cov=77%)",
+            "png_sha256": "40e05a5b6ec01949a8e33546976ac71e6db7d8a03cbc644c3717878b603714f7"
+          },
+          {
+            "wall_ms": 385.087,
+            "render_ms": 202.2,
+            "backend": "cpu",
+            "summary": "OK [202.2ms cpu:realtime 4.9fps csm=3 fxaa] 512x512 hash=5932222a61d12412 strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.19 p50=0.51 p95=0.88 | black=0.0% blown=1.7% stdev=0.24 | noise_p95=0.000 (100.0% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#757573\nlights(2): low_raking_sun=53% env=47% (shadow_cov=77%)",
+            "png_sha256": "40e05a5b6ec01949a8e33546976ac71e6db7d8a03cbc644c3717878b603714f7"
+          }
+        ],
+        "vulkan": [
+          {
+            "wall_ms": 663.324,
+            "render_ms": 92.3,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [92.3ms vulkan(Tesla T4):realtime 10.8fps csm=3 fxaa] 512x512 hash=1e60f1b7da26fdca strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.12 p50=0.49 p95=0.86 | black=0.0% blown=1.6% stdev=0.26 | noise_p95=0.000 (100.0% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#6c6c6a\nlights(2): low_raking_sun=0% env=0% (shadow_cov=21%)",
+            "png_sha256": "765da8d4f8579719e3ee6121f114079690e6cced74a91ee5f299e9c863cd583d"
+          },
+          {
+            "wall_ms": 730.826,
+            "render_ms": 95.1,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [95.1ms vulkan(Tesla T4):realtime 10.5fps csm=3 fxaa] 512x512 hash=1e60f1b7da26fdca strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.12 p50=0.49 p95=0.86 | black=0.0% blown=1.6% stdev=0.26 | noise_p95=0.000 (100.0% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#6c6c6a\nlights(2): low_raking_sun=0% env=0% (shadow_cov=21%)",
+            "png_sha256": "765da8d4f8579719e3ee6121f114079690e6cced74a91ee5f299e9c863cd583d"
+          },
+          {
+            "wall_ms": 686.655,
+            "render_ms": 96.7,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [96.7ms vulkan(Tesla T4):realtime 10.3fps csm=3 fxaa] 512x512 hash=1e60f1b7da26fdca strict=PASS\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.12 p50=0.49 p95=0.86 | black=0.0% blown=1.6% stdev=0.26 | noise_p95=0.000 (100.0% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#6c6c6a\nlights(2): low_raking_sun=0% env=0% (shadow_cov=21%)",
+            "png_sha256": "765da8d4f8579719e3ee6121f114079690e6cced74a91ee5f299e9c863cd583d"
+          }
+        ]
+      },
+      "median": {
+        "cpu": {
+          "wall_ms": 385.087,
+          "render_ms": 216.6
+        },
+        "vulkan": {
+          "wall_ms": 686.655,
+          "render_ms": 95.1
+        }
+      },
+      "cpu_over_vulkan": {
+        "wall_ms": 0.5608158391040624,
+        "render_ms": 2.277602523659306
+      },
+      "mean_abs_rgb_0_1": 0.04470539467007506,
+      "png_matches_baseline": {
+        "cpu": true,
+        "vulkan": true
+      }
+    },
+    {
+      "scene": "examples/studio_showcase_pt.jolt",
+      "settings": "render(engine=\"pt\", res=(512,512), spp=32, bounces=6, taa=1, rt_scale=1.0, denoise=\"off\", bloom=0, ev=0, tone=\"agx\", strict=false)",
+      "warmup": {
+        "cpu": {
+          "wall_ms": 15970.236,
+          "render_ms": 15904.0,
+          "backend": "cpu",
+          "summary": "FAIL [15904.0ms cpu:pt 32spp] 512x512 hash=fc09675adad334ac strict=FAIL\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.26 p50=0.42 p95=0.54 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.264 (0.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#62636a\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x21% vis=44% border=0 dom=#80838c\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#7a3638\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#687078\nlights(3): key=48% rim=17% env=35% (shadow_cov=7%)\nstrict_failures:\n  - NOISE_OK: unconverged frame (noise_p95=0.264 > 0.100)",
+          "png_sha256": "3c2fa0652bee75f93126884126501a6582b802f30b8fe133dce189cfbe350027"
+        },
+        "vulkan": {
+          "wall_ms": 715.268,
+          "render_ms": 152.1,
+          "backend": "vulkan(Tesla T4)",
+          "summary": "OK [152.1ms vulkan(Tesla T4):pt 32spp] 512x512 hash=09b3ca7072d16fb1 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.23 p50=0.40 p95=0.54 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.033 (89.4% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#5f5f66\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#787b83\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#9b4546\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#686e76\nlights(3): key=0% rim=0% env=0% (shadow_cov=9%)",
+          "png_sha256": "2f14c43b06ad47f75c55cbabb1aec9942c69b545a10e9925b3fd4f9e88cf28a9"
+        }
+      },
+      "samples": {
+        "cpu": [
+          {
+            "wall_ms": 17313.591,
+            "render_ms": 17212.1,
+            "backend": "cpu",
+            "summary": "FAIL [17212.1ms cpu:pt 32spp] 512x512 hash=fc09675adad334ac strict=FAIL\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.26 p50=0.42 p95=0.54 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.264 (0.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#62636a\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x21% vis=44% border=0 dom=#80838c\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#7a3638\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#687078\nlights(3): key=48% rim=17% env=35% (shadow_cov=7%)\nstrict_failures:\n  - NOISE_OK: unconverged frame (noise_p95=0.264 > 0.100)",
+            "png_sha256": "3c2fa0652bee75f93126884126501a6582b802f30b8fe133dce189cfbe350027"
+          },
+          {
+            "wall_ms": 16307.738,
+            "render_ms": 16239.8,
+            "backend": "cpu",
+            "summary": "FAIL [16239.8ms cpu:pt 32spp] 512x512 hash=fc09675adad334ac strict=FAIL\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.26 p50=0.42 p95=0.54 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.264 (0.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#62636a\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x21% vis=44% border=0 dom=#80838c\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#7a3638\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#687078\nlights(3): key=48% rim=17% env=35% (shadow_cov=7%)\nstrict_failures:\n  - NOISE_OK: unconverged frame (noise_p95=0.264 > 0.100)",
+            "png_sha256": "3c2fa0652bee75f93126884126501a6582b802f30b8fe133dce189cfbe350027"
+          },
+          {
+            "wall_ms": 15970.217,
+            "render_ms": 15904.3,
+            "backend": "cpu",
+            "summary": "FAIL [15904.3ms cpu:pt 32spp] 512x512 hash=fc09675adad334ac strict=FAIL\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.26 p50=0.42 p95=0.54 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.264 (0.0% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#62636a\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x21% vis=44% border=0 dom=#80838c\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#7a3638\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#687078\nlights(3): key=48% rim=17% env=35% (shadow_cov=7%)\nstrict_failures:\n  - NOISE_OK: unconverged frame (noise_p95=0.264 > 0.100)",
+            "png_sha256": "3c2fa0652bee75f93126884126501a6582b802f30b8fe133dce189cfbe350027"
+          }
+        ],
+        "vulkan": [
+          {
+            "wall_ms": 576.123,
+            "render_ms": 124.3,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [124.3ms vulkan(Tesla T4):pt 32spp] 512x512 hash=09b3ca7072d16fb1 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.23 p50=0.40 p95=0.54 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.033 (89.4% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#5f5f66\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#787b83\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#9b4546\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#686e76\nlights(3): key=0% rim=0% env=0% (shadow_cov=9%)",
+            "png_sha256": "2f14c43b06ad47f75c55cbabb1aec9942c69b545a10e9925b3fd4f9e88cf28a9"
+          },
+          {
+            "wall_ms": 692.826,
+            "render_ms": 142.2,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [142.2ms vulkan(Tesla T4):pt 32spp] 512x512 hash=09b3ca7072d16fb1 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.23 p50=0.40 p95=0.54 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.033 (89.4% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#5f5f66\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#787b83\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#9b4546\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#686e76\nlights(3): key=0% rim=0% env=0% (shadow_cov=9%)",
+            "png_sha256": "2f14c43b06ad47f75c55cbabb1aec9942c69b545a10e9925b3fd4f9e88cf28a9"
+          },
+          {
+            "wall_ms": 608.311,
+            "render_ms": 137.8,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "OK [137.8ms vulkan(Tesla T4):pt 32spp] 512x512 hash=09b3ca7072d16fb1 strict=PASS\ncam: pos=(2.60,-6.93,3.11) fov=40 clear=3.11m clip=0 nan=0\nphoto: Y_p05=0.23 p50=0.40 p95=0.54 | black=0.0% blown=0.0% stdev=0.11 | noise_p95=0.033 (89.4% conv)\nobjs(4):\n  stage: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=2044 dom=#5f5f66\n  steel_torus: uv=[0.27..0.52,0.39..0.59] fill=25x20% vis=44% border=0 dom=#787b83\n  paint_orb: uv=[0.50..0.66,0.43..0.59] fill=16x16% vis=78% border=0 dom=#9b4546\n  glass_cyl: uv=[0.69..0.79,0.42..0.60] fill=11x18% vis=100% border=0 dom=#686e76\nlights(3): key=0% rim=0% env=0% (shadow_cov=9%)",
+            "png_sha256": "2f14c43b06ad47f75c55cbabb1aec9942c69b545a10e9925b3fd4f9e88cf28a9"
+          }
+        ]
+      },
+      "median": {
+        "cpu": {
+          "wall_ms": 16307.738,
+          "render_ms": 16239.8
+        },
+        "vulkan": {
+          "wall_ms": 608.311,
+          "render_ms": 137.8
+        }
+      },
+      "cpu_over_vulkan": {
+        "wall_ms": 26.808224740305533,
+        "render_ms": 117.85050798258344
+      },
+      "mean_abs_rgb_0_1": 0.026004975761463437,
+      "png_matches_baseline": {
+        "cpu": true,
+        "vulkan": true
+      }
+    },
+    {
+      "scene": "examples/scenes/timber_louvers_gallery.jolt",
+      "settings": "render(engine=\"pt\", res=(512,512), spp=32, bounces=6, taa=1, rt_scale=1.0, denoise=\"off\", bloom=0, ev=0, tone=\"agx\", strict=false)",
+      "warmup": {
+        "cpu": {
+          "wall_ms": 32630.782,
+          "render_ms": 32463.2,
+          "backend": "cpu",
+          "summary": "FAIL [32463.2ms cpu:pt 32spp] 512x512 hash=1c7ae6a91320032a strict=FAIL\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1892 nan=0\nphoto: Y_p05=0.05 p50=0.25 p95=0.84 | black=0.8% blown=1.8% stdev=0.26 | noise_p95=0.769 (9.6% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1892 dom=#514b43\nlights(2): low_raking_sun=89% env=11% (shadow_cov=66%)\nstrict_failures:\n  - NOISE_OK: unconverged frame (noise_p95=0.769 > 0.100)",
+          "png_sha256": "29411fd37fa6d903358007e84ad110d674d15fe8febe4ef78455d21627b8c373"
+        },
+        "vulkan": {
+          "wall_ms": 875.521,
+          "render_ms": 212.0,
+          "backend": "vulkan(Tesla T4)",
+          "summary": "FAIL [212.0ms vulkan(Tesla T4):pt 32spp] 512x512 hash=a859427a8a7561c1 strict=FAIL\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.06 p50=0.25 p95=0.84 | black=0.7% blown=1.7% stdev=0.26 | noise_p95=0.163 (68.3% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#504a41\nlights(2): low_raking_sun=0% env=0% (shadow_cov=97%)\nstrict_failures:\n  - NOISE_OK: unconverged frame (noise_p95=0.163 > 0.100)",
+          "png_sha256": "f4773a4079ab45080f66dba3785d818076de92afbf7e40faf1e093a88a812f39"
+        }
+      },
+      "samples": {
+        "cpu": [
+          {
+            "wall_ms": 34043.681,
+            "render_ms": 33836.2,
+            "backend": "cpu",
+            "summary": "FAIL [33836.2ms cpu:pt 32spp] 512x512 hash=1c7ae6a91320032a strict=FAIL\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1892 nan=0\nphoto: Y_p05=0.05 p50=0.25 p95=0.84 | black=0.8% blown=1.8% stdev=0.26 | noise_p95=0.769 (9.6% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1892 dom=#514b43\nlights(2): low_raking_sun=89% env=11% (shadow_cov=66%)\nstrict_failures:\n  - NOISE_OK: unconverged frame (noise_p95=0.769 > 0.100)",
+            "png_sha256": "29411fd37fa6d903358007e84ad110d674d15fe8febe4ef78455d21627b8c373"
+          },
+          {
+            "wall_ms": 33052.119,
+            "render_ms": 32886.9,
+            "backend": "cpu",
+            "summary": "FAIL [32886.9ms cpu:pt 32spp] 512x512 hash=1c7ae6a91320032a strict=FAIL\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1892 nan=0\nphoto: Y_p05=0.05 p50=0.25 p95=0.84 | black=0.8% blown=1.8% stdev=0.26 | noise_p95=0.769 (9.6% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1892 dom=#514b43\nlights(2): low_raking_sun=89% env=11% (shadow_cov=66%)\nstrict_failures:\n  - NOISE_OK: unconverged frame (noise_p95=0.769 > 0.100)",
+            "png_sha256": "29411fd37fa6d903358007e84ad110d674d15fe8febe4ef78455d21627b8c373"
+          },
+          {
+            "wall_ms": 34573.047,
+            "render_ms": 34405.3,
+            "backend": "cpu",
+            "summary": "FAIL [34405.3ms cpu:pt 32spp] 512x512 hash=1c7ae6a91320032a strict=FAIL\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1892 nan=0\nphoto: Y_p05=0.05 p50=0.25 p95=0.84 | black=0.8% blown=1.8% stdev=0.26 | noise_p95=0.769 (9.6% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1892 dom=#514b43\nlights(2): low_raking_sun=89% env=11% (shadow_cov=66%)\nstrict_failures:\n  - NOISE_OK: unconverged frame (noise_p95=0.769 > 0.100)",
+            "png_sha256": "29411fd37fa6d903358007e84ad110d674d15fe8febe4ef78455d21627b8c373"
+          }
+        ],
+        "vulkan": [
+          {
+            "wall_ms": 829.741,
+            "render_ms": 221.2,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "FAIL [221.2ms vulkan(Tesla T4):pt 32spp] 512x512 hash=a859427a8a7561c1 strict=FAIL\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.06 p50=0.25 p95=0.84 | black=0.7% blown=1.7% stdev=0.26 | noise_p95=0.163 (68.3% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#504a41\nlights(2): low_raking_sun=0% env=0% (shadow_cov=97%)\nstrict_failures:\n  - NOISE_OK: unconverged frame (noise_p95=0.163 > 0.100)",
+            "png_sha256": "f4773a4079ab45080f66dba3785d818076de92afbf7e40faf1e093a88a812f39"
+          },
+          {
+            "wall_ms": 881.834,
+            "render_ms": 238.4,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "FAIL [238.4ms vulkan(Tesla T4):pt 32spp] 512x512 hash=a859427a8a7561c1 strict=FAIL\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.06 p50=0.25 p95=0.84 | black=0.7% blown=1.7% stdev=0.26 | noise_p95=0.163 (68.3% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#504a41\nlights(2): low_raking_sun=0% env=0% (shadow_cov=97%)\nstrict_failures:\n  - NOISE_OK: unconverged frame (noise_p95=0.163 > 0.100)",
+            "png_sha256": "f4773a4079ab45080f66dba3785d818076de92afbf7e40faf1e093a88a812f39"
+          },
+          {
+            "wall_ms": 721.599,
+            "render_ms": 186.6,
+            "backend": "vulkan(Tesla T4)",
+            "summary": "FAIL [186.6ms vulkan(Tesla T4):pt 32spp] 512x512 hash=a859427a8a7561c1 strict=FAIL\ncam: pos=(-2.80,-4.40,1.32) fov=36 clear=1.32m clip=1893 nan=0\nphoto: Y_p05=0.06 p50=0.25 p95=0.84 | black=0.7% blown=1.7% stdev=0.26 | noise_p95=0.163 (68.3% conv)\nobjs(1):\n  timber_louvers_gallery: uv=[0.00..1.00,0.00..1.00] fill=100x100% vis=100% border=1893 dom=#504a41\nlights(2): low_raking_sun=0% env=0% (shadow_cov=97%)\nstrict_failures:\n  - NOISE_OK: unconverged frame (noise_p95=0.163 > 0.100)",
+            "png_sha256": "f4773a4079ab45080f66dba3785d818076de92afbf7e40faf1e093a88a812f39"
+          }
+        ]
+      },
+      "median": {
+        "cpu": {
+          "wall_ms": 34043.681,
+          "render_ms": 33836.2
+        },
+        "vulkan": {
+          "wall_ms": 829.741,
+          "render_ms": 221.2
+        }
+      },
+      "cpu_over_vulkan": {
+        "wall_ms": 41.02928624715423,
+        "render_ms": 152.96654611211574
+      },
+      "mean_abs_rgb_0_1": 0.04868479709999234,
+      "png_matches_baseline": {
+        "cpu": true,
+        "vulkan": true
+      }
+    }
+  ],
+  "turntable": {
+    "command": [
+      "target/release/jolteon",
+      "render",
+      "examples/scenes/timber_louvers_gallery.glb",
+      "--mode",
+      "realtime",
+      "--res",
+      "512x512",
+      "--rt-scale",
+      "1",
+      "--taa",
+      "1",
+      "--turntable-bench",
+      "24"
+    ],
+    "warmup": {
+      "cpu": {
+        "wall_ms": 2266.3730709999754,
+        "summary": "RT_TURNTABLE 512x512 frames=24 csm=3 taa=true scale=1.00 cas=0.35 | mean=89.95ms (11.1 FPS) p95=97.76ms (10.2 FPS)",
+        "mean_ms": 89.95,
+        "p95_ms": 97.76
+      },
+      "vulkan": {
+        "wall_ms": 786.401977999958,
+        "summary": "GPU_RT_TURNTABLE [vulkan:Tesla T4] 512x512 frames=24 upload=26.0ms scale=1.00 cas=0.35 | mean=5.79ms (172.8 FPS) p95=5.74ms (174.1 FPS)",
+        "mean_ms": 5.79,
+        "p95_ms": 5.74
+      }
+    },
+    "samples": {
+      "cpu": [
+        {
+          "wall_ms": 3620.6751479999753,
+          "summary": "RT_TURNTABLE 512x512 frames=24 csm=3 taa=true scale=1.00 cas=0.35 | mean=145.86ms (6.9 FPS) p95=172.60ms (5.8 FPS)",
+          "mean_ms": 145.86,
+          "p95_ms": 172.6
+        },
+        {
+          "wall_ms": 2444.7993560000327,
+          "summary": "RT_TURNTABLE 512x512 frames=24 csm=3 taa=true scale=1.00 cas=0.35 | mean=93.75ms (10.7 FPS) p95=101.19ms (9.9 FPS)",
+          "mean_ms": 93.75,
+          "p95_ms": 101.19
+        },
+        {
+          "wall_ms": 2290.2740270000095,
+          "summary": "RT_TURNTABLE 512x512 frames=24 csm=3 taa=true scale=1.00 cas=0.35 | mean=90.88ms (11.0 FPS) p95=99.79ms (10.0 FPS)",
+          "mean_ms": 90.88,
+          "p95_ms": 99.79
+        }
+      ],
+      "vulkan": [
+        {
+          "wall_ms": 659.8708910000255,
+          "summary": "GPU_RT_TURNTABLE [vulkan:Tesla T4] 512x512 frames=24 upload=25.4ms scale=1.00 cas=0.35 | mean=5.84ms (171.3 FPS) p95=5.78ms (173.0 FPS)",
+          "mean_ms": 5.84,
+          "p95_ms": 5.78
+        },
+        {
+          "wall_ms": 772.9619460000094,
+          "summary": "GPU_RT_TURNTABLE [vulkan:Tesla T4] 512x512 frames=24 upload=24.9ms scale=1.00 cas=0.35 | mean=5.80ms (172.5 FPS) p95=5.74ms (174.2 FPS)",
+          "mean_ms": 5.8,
+          "p95_ms": 5.74
+        },
+        {
+          "wall_ms": 654.5060429999694,
+          "summary": "GPU_RT_TURNTABLE [vulkan:Tesla T4] 512x512 frames=24 upload=26.2ms scale=1.00 cas=0.35 | mean=5.85ms (170.9 FPS) p95=5.85ms (170.8 FPS)",
+          "mean_ms": 5.85,
+          "p95_ms": 5.85
+        }
+      ]
+    },
+    "median": {
+      "cpu": {
+        "mean_ms": 93.75,
+        "p95_ms": 101.19,
+        "wall_ms": 2444.7993560000327
+      },
+      "vulkan": {
+        "mean_ms": 5.84,
+        "p95_ms": 5.78,
+        "wall_ms": 659.8708910000255
+      }
+    },
+    "final_vulkan_frame_png_sha256": {
+      "before": "678f86dace1c490730a1342abbcfe5b7e73ad1c2feecee2a667da338f6b8b320",
+      "after": "678f86dace1c490730a1342abbcfe5b7e73ad1c2feecee2a667da338f6b8b320"
+    }
+  },
+  "realtime_profiles": {
+    "units": "milliseconds",
+    "method": "Separate instrumented release binaries on the same T4 session. Monotonic host timings around synchronous calls. One warmup then three fresh CLI trials per scene. Final release benchmark excludes instrumentation. The device phase includes loader, device and queue creation. After lazy compilation the first dispatch includes compilation of the realtime kernel.",
+    "flags": {
+      "0x7": "DEVICE_LOCAL, HOST_VISIBLE, HOST_COHERENT",
+      "0xe": "HOST_VISIBLE, HOST_COHERENT, HOST_CACHED"
+    },
+    "before": {
+      "studio": {
+        "warmup": {
+          "wall": 9313.456,
+          "device": 441.56,
+          "realtime_pipeline": 849.088,
+          "path_pipeline": 1661.934,
+          "other_pipelines_weights": 1042.933,
+          "bvh_env_upload": 14.614,
+          "alloc_init_buffers": 25.622,
+          "realtime_dispatch": 6.067,
+          "alloc_cpu_buffers": 3.902,
+          "unpack_pixels": 4892.973,
+          "postprocessing_and_drops": 68.947,
+          "audit": 58.367
+        },
+        "measured": [
+          {
+            "wall": 4067.672,
+            "device": 471.11,
+            "realtime_pipeline": 2.259,
+            "path_pipeline": 2.988,
+            "other_pipelines_weights": 4.167,
+            "bvh_env_upload": 11.535,
+            "alloc_init_buffers": 4.993,
+            "realtime_dispatch": 2.654,
+            "alloc_cpu_buffers": 7.505,
+            "unpack_pixels": 3339.595,
+            "postprocessing_and_drops": 38.848,
+            "audit": 45.653
+          },
+          {
+            "wall": 3830.317,
+            "device": 373.605,
+            "realtime_pipeline": 2.118,
+            "path_pipeline": 2.573,
+            "other_pipelines_weights": 3.627,
+            "bvh_env_upload": 8.914,
+            "alloc_init_buffers": 4.968,
+            "realtime_dispatch": 2.168,
+            "alloc_cpu_buffers": 6.339,
+            "unpack_pixels": 3210.281,
+            "postprocessing_and_drops": 40.719,
+            "audit": 42.383
+          },
+          {
+            "wall": 4206.335,
+            "device": 357.732,
+            "realtime_pipeline": 1.966,
+            "path_pipeline": 2.427,
+            "other_pipelines_weights": 3.676,
+            "bvh_env_upload": 9.297,
+            "alloc_init_buffers": 5.002,
+            "realtime_dispatch": 2.737,
+            "alloc_cpu_buffers": 6.287,
+            "unpack_pixels": 3446.197,
+            "postprocessing_and_drops": 64.402,
+            "audit": 60.004
+          }
+        ],
+        "memory": [
+          "0x7"
+        ],
+        "median_ms": {
+          "wall": 4067.672,
+          "device": 373.605,
+          "realtime_pipeline": 2.118,
+          "path_pipeline": 2.573,
+          "other_pipelines_weights": 3.676,
+          "bvh_env_upload": 9.297,
+          "alloc_init_buffers": 4.993,
+          "realtime_dispatch": 2.654,
+          "alloc_cpu_buffers": 6.339,
+          "unpack_pixels": 3339.595,
+          "postprocessing_and_drops": 40.719,
+          "audit": 45.653
+        }
+      },
+      "gallery": {
+        "warmup": {
+          "wall": 4433.723,
+          "device": 431.768,
+          "realtime_pipeline": 2.325,
+          "path_pipeline": 3.119,
+          "other_pipelines_weights": 4.497,
+          "bvh_env_upload": 40.497,
+          "alloc_init_buffers": 29.378,
+          "realtime_dispatch": 4.848,
+          "alloc_cpu_buffers": 4.169,
+          "unpack_pixels": 3400.896,
+          "postprocessing_and_drops": 41.903,
+          "audit": 37.511
+        },
+        "measured": [
+          {
+            "wall": 4051.919,
+            "device": 364.646,
+            "realtime_pipeline": 2.299,
+            "path_pipeline": 3.038,
+            "other_pipelines_weights": 4.749,
+            "bvh_env_upload": 31.248,
+            "alloc_init_buffers": 4.917,
+            "realtime_dispatch": 2.589,
+            "alloc_cpu_buffers": 3.185,
+            "unpack_pixels": 3218.346,
+            "postprocessing_and_drops": 45.008,
+            "audit": 40.419
+          },
+          {
+            "wall": 4275.758,
+            "device": 383.134,
+            "realtime_pipeline": 1.893,
+            "path_pipeline": 2.806,
+            "other_pipelines_weights": 3.481,
+            "bvh_env_upload": 26.293,
+            "alloc_init_buffers": 4.93,
+            "realtime_dispatch": 2.517,
+            "alloc_cpu_buffers": 3.15,
+            "unpack_pixels": 3340.004,
+            "postprocessing_and_drops": 88.003,
+            "audit": 59.097
+          },
+          {
+            "wall": 4209.491,
+            "device": 466.396,
+            "realtime_pipeline": 2.635,
+            "path_pipeline": 3.129,
+            "other_pipelines_weights": 4.291,
+            "bvh_env_upload": 31.038,
+            "alloc_init_buffers": 5.615,
+            "realtime_dispatch": 2.686,
+            "alloc_cpu_buffers": 3.974,
+            "unpack_pixels": 3249.892,
+            "postprocessing_and_drops": 43.31,
+            "audit": 38.657
+          }
+        ],
+        "memory": [
+          "0x7"
+        ],
+        "median_ms": {
+          "wall": 4209.491,
+          "device": 383.134,
+          "realtime_pipeline": 2.299,
+          "path_pipeline": 3.038,
+          "other_pipelines_weights": 4.291,
+          "bvh_env_upload": 31.038,
+          "alloc_init_buffers": 4.93,
+          "realtime_dispatch": 2.589,
+          "alloc_cpu_buffers": 3.185,
+          "unpack_pixels": 3249.892,
+          "postprocessing_and_drops": 45.008,
+          "audit": 40.419
+        }
+      }
+    },
+    "after": {
+      "studio": {
+        "warmup": {
+          "wall": 625.35,
+          "device": 387.292,
+          "realtime_pipeline": 0.352,
+          "path_pipeline": 0.205,
+          "other_pipelines_weights": 1.595,
+          "bvh_env_upload": 9.391,
+          "alloc_init_buffers": 9.089,
+          "realtime_dispatch": 7.199,
+          "alloc_cpu_buffers": 6.234,
+          "unpack_pixels": 4.469,
+          "postprocessing_and_drops": 39.36,
+          "audit": 39.67
+        },
+        "measured": [
+          {
+            "wall": 537.136,
+            "device": 312.417,
+            "realtime_pipeline": 0.336,
+            "path_pipeline": 0.2,
+            "other_pipelines_weights": 1.499,
+            "bvh_env_upload": 9.236,
+            "alloc_init_buffers": 8.882,
+            "realtime_dispatch": 7.143,
+            "alloc_cpu_buffers": 6.165,
+            "unpack_pixels": 4.592,
+            "postprocessing_and_drops": 39.581,
+            "audit": 41.167
+          },
+          {
+            "wall": 512.066,
+            "device": 284.085,
+            "realtime_pipeline": 0.355,
+            "path_pipeline": 0.182,
+            "other_pipelines_weights": 1.424,
+            "bvh_env_upload": 8.981,
+            "alloc_init_buffers": 8.504,
+            "realtime_dispatch": 7.035,
+            "alloc_cpu_buffers": 6.059,
+            "unpack_pixels": 4.339,
+            "postprocessing_and_drops": 38.812,
+            "audit": 45.452
+          },
+          {
+            "wall": 497.678,
+            "device": 276.799,
+            "realtime_pipeline": 0.304,
+            "path_pipeline": 0.164,
+            "other_pipelines_weights": 1.542,
+            "bvh_env_upload": 8.786,
+            "alloc_init_buffers": 9.276,
+            "realtime_dispatch": 7.06,
+            "alloc_cpu_buffers": 6.102,
+            "unpack_pixels": 4.546,
+            "postprocessing_and_drops": 38.369,
+            "audit": 40.37
+          }
+        ],
+        "memory": [
+          "0xe"
+        ],
+        "median_ms": {
+          "wall": 512.066,
+          "device": 284.085,
+          "realtime_pipeline": 0.336,
+          "path_pipeline": 0.182,
+          "other_pipelines_weights": 1.499,
+          "bvh_env_upload": 8.981,
+          "alloc_init_buffers": 8.882,
+          "realtime_dispatch": 7.06,
+          "alloc_cpu_buffers": 6.102,
+          "unpack_pixels": 4.546,
+          "postprocessing_and_drops": 38.812,
+          "audit": 41.167
+        }
+      },
+      "gallery": {
+        "warmup": {
+          "wall": 726.172,
+          "device": 297.113,
+          "realtime_pipeline": 0.32,
+          "path_pipeline": 0.275,
+          "other_pipelines_weights": 2.432,
+          "bvh_env_upload": 32.376,
+          "alloc_init_buffers": 11.02,
+          "realtime_dispatch": 7.905,
+          "alloc_cpu_buffers": 4.104,
+          "unpack_pixels": 6.279,
+          "postprocessing_and_drops": 69.594,
+          "audit": 58.322
+        },
+        "measured": [
+          {
+            "wall": 816.275,
+            "device": 341.128,
+            "realtime_pipeline": 0.379,
+            "path_pipeline": 0.186,
+            "other_pipelines_weights": 1.921,
+            "bvh_env_upload": 31.063,
+            "alloc_init_buffers": 9.847,
+            "realtime_dispatch": 7.555,
+            "alloc_cpu_buffers": 3.599,
+            "unpack_pixels": 5.417,
+            "postprocessing_and_drops": 80.508,
+            "audit": 60.18
+          },
+          {
+            "wall": 885.78,
+            "device": 328.568,
+            "realtime_pipeline": 0.394,
+            "path_pipeline": 0.186,
+            "other_pipelines_weights": 1.913,
+            "bvh_env_upload": 30.183,
+            "alloc_init_buffers": 9.9,
+            "realtime_dispatch": 7.802,
+            "alloc_cpu_buffers": 3.882,
+            "unpack_pixels": 5.844,
+            "postprocessing_and_drops": 78.689,
+            "audit": 68.189
+          },
+          {
+            "wall": 823.817,
+            "device": 347.279,
+            "realtime_pipeline": 0.381,
+            "path_pipeline": 0.203,
+            "other_pipelines_weights": 2.073,
+            "bvh_env_upload": 32.135,
+            "alloc_init_buffers": 11.475,
+            "realtime_dispatch": 7.999,
+            "alloc_cpu_buffers": 4.419,
+            "unpack_pixels": 6.798,
+            "postprocessing_and_drops": 84.341,
+            "audit": 41.635
+          }
+        ],
+        "memory": [
+          "0xe"
+        ],
+        "median_ms": {
+          "wall": 823.817,
+          "device": 341.128,
+          "realtime_pipeline": 0.381,
+          "path_pipeline": 0.186,
+          "other_pipelines_weights": 1.921,
+          "bvh_env_upload": 31.063,
+          "alloc_init_buffers": 9.9,
+          "realtime_dispatch": 7.802,
+          "alloc_cpu_buffers": 3.882,
+          "unpack_pixels": 5.844,
+          "postprocessing_and_drops": 80.508,
+          "audit": 60.18
+        }
+      }
+    }
+  },
+  "empty_shader_cache": {
+    "method": "Uninstrumented studio realtime eval, one process per trial, alternating order. Each trial points XDG_CACHE_HOME and __GL_SHADER_DISK_CACHE_PATH to a fresh empty directory, with __GL_SHADER_DISK_CACHE=1.",
+    "trials": {
+      "before": [
+        {
+          "wall_ms": 10265.385,
+          "summary": "OK [4947.7ms vulkan(Tesla T4):realtime 0.2fps csm=3 fxaa] 512x512 hash=0c0ac6911be0a606 strict=PASS",
+          "png_sha256": "72a39289e86c16543311305de3c0cd04cd21df87dfd9b617a24ccc39fc52be94",
+          "cache_files": [
+            [
+              "GLCache/e6309fdb26ef7d7c2e3b09ae5e4c0d25/45b2a52c24d78c78/d10c23156d58814c.toc",
+              488
+            ],
+            [
+              "GLCache/e6309fdb26ef7d7c2e3b09ae5e4c0d25/45b2a52c24d78c78/d10c23156d58814c.bin",
+              613749
+            ]
+          ]
+        },
+        {
+          "wall_ms": 10270.223,
+          "summary": "OK [4994.1ms vulkan(Tesla T4):realtime 0.2fps csm=3 fxaa] 512x512 hash=0c0ac6911be0a606 strict=PASS",
+          "png_sha256": "72a39289e86c16543311305de3c0cd04cd21df87dfd9b617a24ccc39fc52be94",
+          "cache_files": [
+            [
+              "GLCache/e6309fdb26ef7d7c2e3b09ae5e4c0d25/45b2a52c24d78c78/d10c23156d58814c.toc",
+              488
+            ],
+            [
+              "GLCache/e6309fdb26ef7d7c2e3b09ae5e4c0d25/45b2a52c24d78c78/d10c23156d58814c.bin",
+              613748
+            ]
+          ]
+        },
+        {
+          "wall_ms": 9373.527,
+          "summary": "OK [5019.9ms vulkan(Tesla T4):realtime 0.2fps csm=3 fxaa] 512x512 hash=0c0ac6911be0a606 strict=PASS",
+          "png_sha256": "72a39289e86c16543311305de3c0cd04cd21df87dfd9b617a24ccc39fc52be94",
+          "cache_files": [
+            [
+              "GLCache/e6309fdb26ef7d7c2e3b09ae5e4c0d25/45b2a52c24d78c78/d10c23156d58814c.toc",
+              488
+            ],
+            [
+              "GLCache/e6309fdb26ef7d7c2e3b09ae5e4c0d25/45b2a52c24d78c78/d10c23156d58814c.bin",
+              613748
+            ]
+          ]
+        }
+      ],
+      "after": [
+        {
+          "wall_ms": 1477.225,
+          "summary": "OK [911.5ms vulkan(Tesla T4):realtime 1.1fps csm=3 fxaa] 512x512 hash=0c0ac6911be0a606 strict=PASS",
+          "png_sha256": "72a39289e86c16543311305de3c0cd04cd21df87dfd9b617a24ccc39fc52be94",
+          "cache_files": [
+            [
+              "GLCache/e6309fdb26ef7d7c2e3b09ae5e4c0d25/45b2a52c24d78c78/fcc7c39a40a6308e.bin",
+              138667
+            ],
+            [
+              "GLCache/e6309fdb26ef7d7c2e3b09ae5e4c0d25/45b2a52c24d78c78/fcc7c39a40a6308e.toc",
+              248
+            ]
+          ]
+        },
+        {
+          "wall_ms": 1418.138,
+          "summary": "OK [913.7ms vulkan(Tesla T4):realtime 1.1fps csm=3 fxaa] 512x512 hash=0c0ac6911be0a606 strict=PASS",
+          "png_sha256": "72a39289e86c16543311305de3c0cd04cd21df87dfd9b617a24ccc39fc52be94",
+          "cache_files": [
+            [
+              "GLCache/e6309fdb26ef7d7c2e3b09ae5e4c0d25/45b2a52c24d78c78/fcc7c39a40a6308e.bin",
+              138667
+            ],
+            [
+              "GLCache/e6309fdb26ef7d7c2e3b09ae5e4c0d25/45b2a52c24d78c78/fcc7c39a40a6308e.toc",
+              248
+            ]
+          ]
+        },
+        {
+          "wall_ms": 1472.124,
+          "summary": "OK [891.2ms vulkan(Tesla T4):realtime 1.1fps csm=3 fxaa] 512x512 hash=0c0ac6911be0a606 strict=PASS",
+          "png_sha256": "72a39289e86c16543311305de3c0cd04cd21df87dfd9b617a24ccc39fc52be94",
+          "cache_files": [
+            [
+              "GLCache/e6309fdb26ef7d7c2e3b09ae5e4c0d25/45b2a52c24d78c78/fcc7c39a40a6308e.bin",
+              138666
+            ],
+            [
+              "GLCache/e6309fdb26ef7d7c2e3b09ae5e4c0d25/45b2a52c24d78c78/fcc7c39a40a6308e.toc",
+              248
+            ]
+          ]
+        }
+      ]
+    },
+    "median_wall_ms": {
+      "before": 10265.385,
+      "after": 1472.124
+    }
+  }
+}

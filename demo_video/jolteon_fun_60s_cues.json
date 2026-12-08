@@ -1,0 +1,140 @@
+{
+  "schema_version": "2.0.0",
+  "episode": "Jolteon — 60-Second Headless 3D Renderer Showcase",
+  "subtitle": "Punchy, uncluttered pure-white cyclorama showcase with live Metal 3 turntables, 7 KB MetalRR denoising, and the animated TexelAtlas cast",
+  "style": "TEXELATLAS_WHITE_CYCLO_JOLTEON_60S",
+  "format": "focused_short",
+  "voice_model": "elevenlabs/eleven-v4",
+  "voice_id": "liam",
+  "tail_pad_sec": 0.8,
+  "scope_summary": "Show cleanly in under a minute why Jolteon replaces heavyweight Blender and headless Chrome setups for AI agents: instant cold start, six-line auto-verified scenes, live Metal real-time previews with lean RAM, a 7-kilobyte embedded denoiser, matched Metal GPU path tracing vs. Cycles CPU, and zero third-party Rust dependency packaging.",
+  "cut_list": [
+    "Granular millisecond/megabyte tables for every individual benchmark scene",
+    "Internal BVH4 SAH construction, OpenPBR v1.1.2 equations, and AgX tone-mapping math",
+    "Colab GPU autoresearch training loop and weight quantization details",
+    "Native .blend SDNA binary parsing and OpenEXR Cryptomatte internals"
+  ],
+  "causal_spine": [
+    "1. Instant Cold Start: Because booting Blender or headless Chrome takes multiple seconds just to render one 3D shot, Jolteon's ~1-megabyte Rust engine finishes on CPU in a third of a second.",
+    "2. Auto-Checked for AI Agents: Because AI agents waste retries debugging bad framing and clipped cameras blindly, six declarative scene lines pair with strict mode checking framing and lighting automatically—returning pass only when nothing is clipped.",
+    "3. Live Metal Previews & Lean RAM: Because Jolteon talks straight to Apple's Metal GPU instead of running inside a browser, live 512-pixel previews fly past 275 frames per second while using nearly three times less RAM than Chrome.",
+    "4. Clean Light in 7 Kilobytes (MetalRR): Because raw path tracing bouncing just two light rays per pixel looks grainy, MetalRR—a 7-kilobyte embedded denoiser—clears that noise while keeping edges sharp.",
+    "5. Metal GPU Path Tracing vs. Cycles CPU: Because Metal path tracing pairs with MetalRR denoising, Studio finishes under a second while matched 32-sample renders run far faster than Blender Cycles on CPU.",
+    "6. Zero Third-Party Dependencies Everywhere: Because it uses zero third-party Rust dependencies, Jolteon ships as a command-line tool, an AI agent MCP server, or browser WebAssembly."
+  ],
+  "review_gate": {
+    "beginner_cold_read_done": true,
+    "practitioner_accuracy_done": true,
+    "human_read_aloud_done": true,
+    "reviewer_notes": "Uncluttered rewrite audited by fresh-context script-critic (all 5 gaps resolved), Forma mention removed per user request, and explicitly approved ('Ok go') on 2026-12-05."
+  },
+  "cues": [
+    {
+      "id": "j60_b01",
+      "act": "Cut 1 — Instant Cold Start (3D Studio Shot)",
+      "scene": "Live Orbiting 3D Studio Render + 1x Cold-Start Race vs. Headless Chrome & Blender",
+      "pre_gap_sec": 0.10,
+      "question_answered": "Why does Jolteon finish a 3D studio shot so much faster than Blender or headless Chrome?",
+      "mechanism": "Blender and Three.js in headless Chrome spend multiple seconds booting heavyweight runtimes before rendering a single frame, whereas Jolteon is a ~1-megabyte Rust engine that finishes the 3D shot on CPU in a third of a second.",
+      "visual_proof": "Live orbiting 3D Studio render beside a clean 1x cold-start race card: Jolteon CPU snaps DONE almost instantly with confetti and Cyan Drop cheering ('Done!'), while Chrome and Blender bars keep spinning beside Peach Pill ('Still booting...') and Amber Triangle ('Still loading...').",
+      "symbols_on_screen": [
+        {
+          "symbol": "~1 MB RUST · DONE IN 0.35 s",
+          "meaning": "Measured Apple M1 cold-start wall time for one 1024x1024 3D studio render on Jolteon CPU (0.35 s, exact 348 ms) from a ~1 MB binary versus seconds in headless Chrome (3.3 s) and Blender (5.3 s)",
+          "narration_must_mention": ["one-megabyte Rust", "CPU", "third of a second"]
+        }
+      ],
+      "narration": "Rendering a 3D shot shouldn't mean waiting seconds for Blender or headless Chrome to boot. Jolteon is a one-megabyte Rust engine—done on CPU in a third of a second."
+    },
+    {
+      "id": "j60_b02",
+      "act": "Cut 2 — Auto-Checked for AI Agents",
+      "scene": "Live Orbiting Studio Render + 6 Scene Lines Snapping Into Green STRICT=PASS",
+      "pre_gap_sec": 0.10,
+      "question_answered": "How do AI agents create and verify a 3D render cleanly without guessing from blind pixels?",
+      "mechanism": "An AI agent writes stage, materials, and camera in six concise lines, and strict mode checks framing and lighting automatically—returning pass only when nothing is clipped.",
+      "visual_proof": "Live orbiting Studio render framed by green viewfinder brackets beside six clean scene lines snapping into a dark STRICT=PASS badge ('clipped walls: 0 · lighting: PASS'), while Mint Clover cheers ('Verified!') and Lavender Cloud smiles ('No clipped walls!').",
+      "symbols_on_screen": [
+        {
+          "symbol": "6 LINES → STRICT=PASS",
+          "meaning": "Six declarative scene lines checked automatically by Jolteon strict mode, returning PASS only when framing and lighting are clean",
+          "narration_must_mention": ["six lines", "strict mode", "pass", "clipped"]
+        }
+      ],
+      "narration": "Built for AI agents: write a scene in six lines, and strict mode checks framing and lighting automatically—returning pass only when nothing is clipped."
+    },
+    {
+      "id": "j60_b03",
+      "act": "Cut 3 — Live Metal Previews & Lean RAM",
+      "scene": "Live Orbiting 3D Car & Gliding Sponza Courtyard + Clean Speed & RAM Comparison",
+      "pre_gap_sec": 0.10,
+      "question_answered": "What happens when Jolteon skips the browser and runs real-time previews straight on Apple's Metal GPU?",
+      "mechanism": "Talking straight to Apple's Metal GPU bypasses headless Chrome's multi-process memory overhead, so live 512-pixel real-time previews fly past 275 frames per second on complex scenes while using nearly three times less RAM than Chrome.",
+      "visual_proof": "Live orbiting 3D Car and gliding Sponza courtyard above two uncluttered comparison cards (Live Metal Previews 512px: >275 FPS; Peak Memory: ~3x less RAM than Chrome), with Periwinkle Orb cheering ('So smooth!') and Peach Pill gasping ('Chrome RAM?!').",
+      "symbols_on_screen": [
+        {
+          "symbol": ">275 FPS · LIVE METAL (512px)",
+          "meaning": "Measured Apple M1 Metal real-time 512x512 preview throughput exceeding 275 FPS on both Sponza (276 FPS) and ToyCar (311 FPS)",
+          "narration_must_mention": ["Metal GPU", "512-pixel", "275 frames per second"]
+        },
+        {
+          "symbol": "~3× LESS RAM THAN CHROME",
+          "meaning": "Measured Sponza peak memory in Jolteon Metal (435 MB) is nearly three times lower than Three.js in headless Chrome (1,255 MB)",
+          "narration_must_mention": ["nearly three times less RAM", "Chrome"]
+        }
+      ],
+      "narration": "Because it talks straight to Apple's Metal GPU instead of a browser, live 512-pixel previews fly past 275 frames per second—with nearly three times less RAM than Chrome."
+    },
+    {
+      "id": "j60_b04",
+      "act": "Cut 4 — Clean Light in 7 Kilobytes (MetalRR)",
+      "scene": "Live Split-Wipe Raw 2-Ray Studio & Sponza vs. Clean 7 KB MetalRR Denoiser",
+      "pre_gap_sec": 0.10,
+      "question_answered": "How does Jolteon turn grainy two-ray path traces into clean images with almost zero weight overhead?",
+      "mechanism": "Raw path tracing bouncing just two light rays per pixel is noisy, so MetalRR—an embedded 7-kilobyte neural denoiser—clears that noise while keeping surface edges sharp.",
+      "visual_proof": "Wide live split-wipe slider sweeping across grainy raw Studio and Sponza renders into smooth MetalRR denoised lighting, with Cyan Drop cheering ('Only 7 KB!') and Lavender Cloud smiling ('Sharp edges!').",
+      "symbols_on_screen": [
+        {
+          "symbol": "METALRR · 7 KB DENOISER",
+          "meaning": "Embedded 7-kilobyte (7,080 B) MetalRR neural denoiser clears path-traced grain while preserving sharp edges",
+          "narration_must_mention": ["MetalRR", "7-kilobyte", "denoiser", "edges sharp"]
+        }
+      ],
+      "narration": "Raw path tracing—bouncing just two light rays per pixel—looks grainy, so MetalRR embeds a 7-kilobyte denoiser that clears noise while keeping edges sharp."
+    },
+    {
+      "id": "j60_b05",
+      "act": "Cut 5 — Metal GPU Path Tracing vs. Cycles CPU",
+      "scene": "Live Studio & Sponza Renders + Matched 32-Sample Metal GPU vs. Cycles CPU Bars + Cast Wave",
+      "pre_gap_sec": 0.10,
+      "question_answered": "How fast do matched 32-sample path-traced renders run on Jolteon Metal GPU compared to Blender Cycles on CPU?",
+      "mechanism": "Combining Metal GPU path tracing with MetalRR denoising finishes Studio under a second (0.73 s vs 5.1 s Cycles CPU), and matched 32-sample Sponza finishes in 4.3 s vs 13.6 s in Blender Cycles on CPU.",
+      "visual_proof": "Live orbiting Studio and gliding Sponza renders above matched 32-sample wall-time bars comparing Jolteon Metal GPU against Blender Cycles CPU while all six TexelAtlas characters bounce in a celebratory wave with confetti.",
+      "symbols_on_screen": [
+        {
+          "symbol": "32-SAMPLE METAL GPU vs CYCLES CPU",
+          "meaning": "Apples-to-apples 32-sample path-trace comparison: Jolteon Metal GPU finishes Studio under a second (0.73 s vs 5.1 s) and Sponza 3.2x faster (4.26 s vs 13.6 s) than Blender Cycles on CPU",
+          "narration_must_mention": ["under a second", "32-sample", "Blender Cycles on CPU"]
+        }
+      ],
+      "narration": "Put Metal path tracing and denoising together, and Studio finishes under a second—while matched 32-sample renders run far faster than Blender Cycles on CPU."
+    },
+    {
+      "id": "j60_b06",
+      "act": "Cut 6 — Zero Third-Party Rust Dependencies (Finale & Cast)",
+      "scene": "Pure-White Cyclo 4-Render Bouncing Gallery + Full Cast + JOLTEON Wordmark",
+      "pre_gap_sec": 0.10,
+      "question_answered": "How can developers and AI pipelines deploy Jolteon?",
+      "mechanism": "With zero third-party Rust dependencies, one engine builds cleanly as a command-line tool, an AI agent MCP server, or browser WebAssembly.",
+      "visual_proof": "Pure-white cyclorama finale: four live Metal renders spring into place above all six TexelAtlas characters celebrating with twin confetti fountains, bold OpenMono JOLTEON wordmark with blinking gold cursor, and clean CTA ribbon reading ZERO RUST DEPS · CLI · MCP · WASM.",
+      "symbols_on_screen": [
+        {
+          "symbol": "ZERO RUST DEPS · CLI · MCP · WASM",
+          "meaning": "Zero third-party Rust dependencies shipping as a command-line tool, AI agent MCP server, or browser WebAssembly",
+          "narration_must_mention": ["Zero third-party Rust dependencies", "command-line tool", "MCP server", "WebAssembly"]
+        }
+      ],
+      "narration": "Zero third-party Rust dependencies: ship it as a command-line tool, an AI agent MCP server, or browser WebAssembly."
+    }
+  ]
+}
