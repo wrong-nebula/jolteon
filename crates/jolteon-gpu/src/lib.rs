@@ -1733,7 +1733,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 176);
         assert_eq!(std::mem::size_of::<upload::GpuTexDesc>(), 16);
         assert_eq!(std::mem::size_of::<upload::GpuLight>(), 112);
-        assert_eq!(std::mem::size_of::<upload::GpuEnvHeader>(), 192);
+        assert_eq!(std::mem::size_of::<upload::GpuEnvHeader>(), 240);
         assert_eq!(std::mem::size_of::<upload::GpuFrameParams>(), 240);
         assert_eq!(std::mem::size_of::<upload::GpuNeuralParams>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuPostParams>(), 32);
@@ -2074,6 +2074,100 @@ mod tests {
         assert!(
             mae_denoised < mae_noisy * 0.75,
             "penumbra-adaptive shadow denoiser should cut floor MAE by >25%: raw={mae_noisy:.4} denoised={mae_denoised:.4}"
+        );
+    }
+
+    #[test]
+    fn gpu_volumetric_fog_creates_god_rays_and_distance_haze() {
+        let Some(ctx) = test_gpu_context() else { return };
+        let mut scene = Scene::default();
+        scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+
+        // Dark matte occluder blocking the left half of a strong directional beam so the right half
+        // produces a crisp volumetric shaft (god ray) in empty air across both RT and PT engines.
+        let mut p_wall = OpenPbrParams::default();
+        p_wall.base_color = [0.04, 0.04, 0.05];
+        p_wall.specular_roughness = 0.9;
+        let mat_wall = scene.add_material(Material::from_pbr("wall", p_wall));
+        let m_wall = scene.add_mesh(jolteon_cpu::fixtures::make_box("blocker", 3.0, 0.25, 4.0));
+        let mut wall = SceneObject::new(1, "blocker", m_wall);
+        wall.material_override = Some(mat_wall);
+        // Blocker sits between light (at +Y) and camera ray on the left half (x in [-3.0, 0.0])
+        wall.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(-1.5, 1.8, 0.0)));
+        scene.objects.push(wall);
+
+        // Strong directional sun in +Y/+Z shining down toward the camera (-Y/-Z)
+        let sun = jolteon_ir::Light::sun("sun", Vec3::new(0.0, 0.95, 0.3).normalize(), Vec3::new(1.0, 0.92, 0.8), 16.0, 1.0);
+        scene.lights.push(sun);
+
+        scene.camera.pos = Vec3::new(0.0, -5.0, 0.0);
+        scene.camera.target = Vec3::new(0.0, 0.0, 0.0);
+        scene.camera.fov_y_deg = 45.0;
+
+        let rt_cfg = RenderConfig {
+            width: 64,
+            height: 64,
+            engine: RenderEngineKind::Realtime,
+            denoise: jolteon_ir::DenoiseMode::Off,
+            strict: false,
+            ..RenderConfig::default()
+        };
+        let pt_cfg = RenderConfig {
+            width: 64,
+            height: 64,
+            engine: RenderEngineKind::Path,
+            spp: 16,
+            denoise: jolteon_ir::DenoiseMode::Off,
+            strict: false,
+            ..RenderConfig::default()
+        };
+
+        // 1. With density == 0.0, right-side sky rays have zero radiance
+        let clear_rt = render_scene_gpu(&ctx, &scene, &rt_cfg).expect("clear RT");
+        let mid_y = 32usize;
+        let clear_right = clear_rt.buffers.beauty[mid_y * 64 + 50].luminance();
+        assert!(clear_right < 1e-4, "expected zero sky without fog, got {clear_right}");
+
+        // 2. Enable volumetric fog with forward-scattering Henyey-Greenstein anisotropy
+        scene.volume = jolteon_ir::WorldVolume {
+            density: 0.08,
+            color: Vec3::new(0.9, 0.92, 0.96),
+            anisotropy: 0.72,
+            height_falloff: 0.0,
+            height_base: 0.0,
+            max_distance: 14.0,
+            emission: Vec3::ZERO,
+        };
+
+        let fog_rt = render_scene_gpu(&ctx, &scene, &rt_cfg).expect("fog RT");
+        let fog_pt = render_scene_gpu(&ctx, &scene, &pt_cfg).expect("fog PT");
+
+        let avg_band = |buf: &[Vec3], x0: usize, x1: usize| -> f32 {
+            let mut sum = 0.0f32;
+            let mut n = 0usize;
+            for y in 24..40 {
+                for x in x0..x1 {
+                    sum += buf[y * 64 + x].luminance();
+                    n += 1;
+                }
+            }
+            sum / n.max(1) as f32
+        };
+
+        let rt_shadowed = avg_band(&fog_rt.buffers.beauty, 8, 22);
+        let rt_shaft = avg_band(&fog_rt.buffers.beauty, 42, 56);
+        let pt_shadowed = avg_band(&fog_pt.buffers.beauty, 8, 22);
+        let pt_shaft = avg_band(&fog_pt.buffers.beauty, 42, 56);
+        eprintln!(
+            "Volumetric god-ray contrast: RT shaft={rt_shaft:.3} shadowed={rt_shadowed:.3} | PT shaft={pt_shaft:.3} shadowed={pt_shadowed:.3}"
+        );
+        assert!(
+            rt_shaft > 0.15 && rt_shaft > rt_shadowed * 2.0,
+            "RT volumetric shaft ({rt_shaft:.3}) should shine clearly above shadowed fog ({rt_shadowed:.3})"
+        );
+        assert!(
+            pt_shaft > 0.15 && pt_shaft > pt_shadowed * 2.0,
+            "PT volumetric shaft ({pt_shaft:.3}) should shine clearly above shadowed fog ({pt_shadowed:.3})"
         );
     }
 }

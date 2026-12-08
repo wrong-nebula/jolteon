@@ -398,6 +398,11 @@ pub fn render_realtime_frame_into(
         apply_fast_gtao_quarter(buf, &history.scratch_pos, &history.scratch_z, scene.camera.pos, w, h, frame_idx);
     }
 
+    // Pass 2B: Single-scattering shadowed volumetric fog & god rays (zero overhead when density == 0)
+    if scene.volume.is_active() {
+        apply_world_volume_raymarch(scene, bvh, env, buf, w, h, frame_idx, false);
+    }
+
     // Pass 3: Snow-grade Real-Time TAA (4-tap depth-validated + negative-lobe Catmull-Rom + YCoCg + still avg)
     if use_taa {
         let is_still = history
@@ -422,6 +427,179 @@ pub fn render_realtime_frame_into(
         history.prev_depth.resize(n_px, f32::INFINITY);
         history.prev_depth.copy_from_slice(&history.scratch_z);
     }
+}
+
+/// Shared CPU single-scattering shadowed volumetric raymarch & distance haze for Real-Time and Fast engines.
+pub(crate) fn apply_world_volume_raymarch(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    env: &BakedEnv,
+    buf: &mut RenderBuffers,
+    w: usize,
+    h: usize,
+    frame_idx: u32,
+    depth_is_view_z: bool,
+) {
+    let vol = scene.volume;
+    if !vol.is_active() || w == 0 || h == 0 {
+        return;
+    }
+    let aspect = w as f32 / h.max(1) as f32;
+    let (cam_r, cam_u, cam_f) = scene.camera.basis();
+    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
+    let half_w = half_h * aspect;
+    let max_d = vol.effective_max_distance();
+    let g = vol.clamped_anisotropy();
+    let albedo = vol.clamped_color();
+    let d0 = vol.density;
+    let emit_base = vol.emission;
+    let has_alpha_mask = scene
+        .materials
+        .iter()
+        .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0)
+        || scene.objects.iter().any(|o| !o.casts_shadow);
+
+    let lights_pre: Vec<RtLightPre> = scene.lights.iter().take(8).map(RtLightPre::from_light).collect();
+    let frame_f = (frame_idx & 31) as f32;
+    let beauty_ptr = buf.beauty.as_mut_ptr() as usize;
+    let depth_slice = &buf.depth;
+
+    parallel_for_chunks(h, |y| {
+        // SAFETY: Each row `y` exclusively accesses `[y * w .. (y + 1) * w)`.
+        let beauty_row = unsafe { std::slice::from_raw_parts_mut((beauty_ptr as *mut Vec3).add(y * w), w) };
+        let depth_row = &depth_slice[y * w..(y + 1) * w];
+        for x in 0..w {
+            let sx = (x as f32 + 0.5) / w as f32;
+            let sy = (y as f32 + 0.5) / h as f32;
+            let ndc_x = 2.0 * sx - 1.0 + 2.0 * scene.camera.shift_x;
+            let ndc_y = 1.0 - 2.0 * sy + 2.0 * scene.camera.shift_y;
+            let (ray_o, ray_d) = match scene.camera.projection {
+                CameraProjection::Orthographic { ortho_scale } => {
+                    let hw = ortho_scale * 0.5;
+                    let hh = hw / aspect.max(0.01);
+                    (scene.camera.pos + cam_r * (ndc_x * hw) + cam_u * (ndc_y * hh), cam_f)
+                }
+                CameraProjection::Perspective => {
+                    let d = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
+                    (scene.camera.pos, d)
+                }
+            };
+
+            let raw_d = depth_row[x];
+            let t_hit = if raw_d.is_finite() && raw_d < 1e10 {
+                if depth_is_view_z { raw_d / ray_d.dot(cam_f).max(0.05) } else { raw_d }
+            } else {
+                max_d
+            };
+            let t_end = t_hit.min(max_d);
+            if t_end <= 1e-4 { continue; }
+
+            let ign = (52.982_92 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract()
+                + frame_f * 0.618_033_99)
+                .fract();
+            let env_amb = env.eval_irradiance_sh(ray_d) * (0.25 * INV_PI);
+            const N_STEPS: usize = 12;
+            let inv_n = 1.0 / N_STEPS as f32;
+            let mut tr = 1.0f32;
+            let mut inscatter = Vec3::ZERO;
+            let mut prev_t = 0.0f32;
+
+            for s in 0..N_STEPS {
+                let u1 = (s + 1) as f32 * inv_n;
+                let next_t = t_end * (u1 * u1.sqrt());
+                let dt = next_t - prev_t;
+                let t_mid = prev_t + dt * ign;
+                prev_t = next_t;
+                if dt <= 1e-5 { continue; }
+
+                let p = ray_o + ray_d * t_mid;
+                let rho = vol.density_at(p.z);
+                if rho <= 1e-7 { continue; }
+
+                let step_tau = rho * dt;
+                let tr_mid = tr * (-0.5 * step_tau).exp();
+                let mut l_sum = env_amb;
+
+                for lp in &lights_pre {
+                    let (wi, ldist, lrad) = match lp.kind {
+                        LightKind::Sun { .. } => (lp.neg_dir, 1e6f32, lp.radiance),
+                        LightKind::Point { .. } => {
+                            let to_l = lp.pos - p;
+                            let d2 = to_l.len_sq().max(1e-4);
+                            let d = d2.sqrt();
+                            (to_l * (1.0 / d), d, lp.radiance / d2)
+                        }
+                        LightKind::Spot { .. } => {
+                            let to_l = lp.pos - p;
+                            let d2 = to_l.len_sq().max(1e-4);
+                            let d = d2.sqrt();
+                            let wi = to_l * (1.0 / d);
+                            let cos_t = wi.dot(lp.neg_dir);
+                            let att = ((cos_t - lp.cos_outer) * lp.inv_cos_range).clamp(0.0, 1.0);
+                            if att <= 0.0 { continue; }
+                            (wi, d, (lp.radiance / d2) * (att * att))
+                        }
+                        LightKind::AreaRect { size_x, size_y, .. } => {
+                            let to_l = lp.pos - p;
+                            let d2 = to_l.len_sq().max(1e-4);
+                            let d = d2.sqrt();
+                            let wi = to_l * (1.0 / d);
+                            let cos_l = (-wi).dot(lp.ln);
+                            if cos_l <= 1e-4 { continue; }
+                            let area = (size_x * size_y).max(1e-5);
+                            (wi, d, lp.radiance * ((area * cos_l) / d2))
+                        }
+                        LightKind::AreaDisk { radius, .. } => {
+                            let to_l = lp.pos - p;
+                            let d2 = to_l.len_sq().max(1e-4);
+                            let d = d2.sqrt();
+                            let wi = to_l * (1.0 / d);
+                            let cos_l = (-wi).dot(lp.ln);
+                            if cos_l <= 1e-4 { continue; }
+                            let area = (PI * radius * radius).max(1e-5);
+                            (wi, d, lp.radiance * ((area * cos_l) / d2))
+                        }
+                    };
+                    let phase = jolteon_ir::WorldVolume::eval_hg(ray_d.dot(wi), g);
+                    let unocc = lrad * phase;
+                    if unocc.max_elem() > 1e-4 {
+                        let sh_ray = Ray::new(p, wi, 1e-3, (ldist - 1e-3).max(1e-3));
+                        let occ = if has_alpha_mask {
+                            let mut cur = sh_ray;
+                            let mut hit_solid = false;
+                            for _ in 0..4 {
+                                let Some(h) = bvh.intersect_closest(&cur) else { break };
+                                if !scene.objects[bvh.tris[h.tri_idx as usize].obj_idx as usize].casts_shadow {
+                                    cur.t_min = h.t + 1e-4;
+                                    continue;
+                                }
+                                if crate::bsdf::passes_alpha_mask(scene, &bvh.tris[h.tri_idx as usize], h.u, h.v) {
+                                    hit_solid = true;
+                                    break;
+                                }
+                                cur.t_min = h.t + 1e-4;
+                            }
+                            hit_solid
+                        } else {
+                            bvh.intersect_occluded(&sh_ray)
+                        };
+                        if !occ {
+                            let l_tr = (-vol.optical_depth(p, wi, ldist.min(max_d))).exp();
+                            l_sum += unocc * l_tr;
+                        }
+                    }
+                }
+
+                let emit_local = emit_base * (rho / d0.max(1e-6));
+                inscatter += (albedo * (l_sum * rho) + emit_local) * (tr_mid * dt);
+                tr *= (-step_tau).exp();
+                if tr < 1e-3 { break; }
+            }
+
+            let tr_surf = (-vol.optical_depth(ray_o, ray_d, t_end)).exp();
+            beauty_row[x] = beauty_row[x] * tr_surf + inscatter;
+        }
+    });
 }
 
 /// Precomputed per-frame light basis & radiance so per-pixel shading skips `area_frame()` / `cos()` / `normalize()`.

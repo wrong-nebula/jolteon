@@ -567,6 +567,11 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
         apply_selective_ssr(&mut buf, &direct_hdr, &world_pos, &view_z, &scene.camera, w, h, aspect);
     }
 
+    // Pass 8: Single-scattering shadowed volumetric fog & god rays (zero overhead when density == 0)
+    if scene.volume.is_active() {
+        crate::realtime::apply_world_volume_raymarch(scene, bvh, env, &mut buf, w, h, cfg.seed, true);
+    }
+
     buf
 }
 

@@ -170,6 +170,12 @@ Render options:
   --env-ev FLOAT           Environment HDRI exposure EV offset (default: 0.0)
   --env-bg-blur FLOAT      Camera-visible sky blur 0.0..1.0 without altering lighting (default: 0.0)
   --env-bg-ev FLOAT        Camera-visible sky EV offset without altering lighting (default: 0.0)
+  --fog FLOAT              World volumetric fog / god-ray extinction density in m^-1 (default: 0.0)
+  --fog-color R,G,B        World fog single-scattering RGB albedo (default: 0.85,0.88,0.92)
+  --fog-aniso FLOAT        Henyey-Greenstein phase anisotropy -0.95..0.95 (default: 0.65)
+  --fog-height FLOAT       Exponential height falloff m^-1 above --fog-base (default: 0.0)
+  --fog-base FLOAT         Height fog base elevation Z in meters (default: 0.0)
+  --fog-dist FLOAT         Max volumetric scattering distance in meters (default: auto 60m)
   --ev FLOAT               Exposure EV offset (default: 0.0)
   --lens MM                Perspective lens focal length (36 mm sensor)
   --fstop N                Path-traced aperture (0 = pinhole)
@@ -207,6 +213,12 @@ fn cmd_render(args: &[String]) -> ExitCode {
     let mut env_ev: Option<f32> = None;
     let mut env_bg_blur: Option<f32> = None;
     let mut env_bg_ev: Option<f32> = None;
+    let mut fog_density: Option<f32> = None;
+    let mut fog_color: Option<[f32; 3]> = None;
+    let mut fog_aniso: Option<f32> = None;
+    let mut fog_height: Option<f32> = None;
+    let mut fog_base: Option<f32> = None;
+    let mut fog_dist: Option<f32> = None;
     let mut az = 32.0f32;
     let mut el = 22.0f32;
     let mut fill = 0.72f32;
@@ -268,6 +280,16 @@ fn cmd_render(args: &[String]) -> ExitCode {
             "--env-ev" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_ev = Some(v); } }
             "--env-bg-blur" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<f32>() { env_bg_blur = Some(v.clamp(0.0, 1.0)); } }
             "--env-bg-ev" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_bg_ev = Some(v); } }
+            "--fog" | "--vol-density" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<f32>() { fog_density = Some(v.max(0.0)); } }
+            "--fog-color" if i + 1 < args.len() => {
+                i += 1;
+                let parts: Vec<f32> = args[i].split(',').filter_map(|p| p.trim().parse().ok()).collect();
+                if parts.len() == 3 { fog_color = Some([parts[0].clamp(0.0, 1.0), parts[1].clamp(0.0, 1.0), parts[2].clamp(0.0, 1.0)]); }
+            }
+            "--fog-aniso" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<f32>() { fog_aniso = Some(v.clamp(-0.95, 0.95)); } }
+            "--fog-height" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<f32>() { fog_height = Some(v.max(0.0)); } }
+            "--fog-base" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { fog_base = Some(v); } }
+            "--fog-dist" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<f32>() { fog_dist = Some(v.max(0.0)); } }
             "--ev" if i + 1 < args.len() => { i += 1; exposure_override = args[i].parse().ok(); }
             "--az" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { az = v; user_framed = true; } }
             "--el" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { el = v; user_framed = true; } }
@@ -382,6 +404,12 @@ fn cmd_render(args: &[String]) -> ExitCode {
         if let Some(v) = env_ev { session.scene.env.exposure_ev = v; }
         if let Some(v) = env_bg_blur { session.scene.env.bg_blur = v; }
         if let Some(v) = env_bg_ev { session.scene.env.bg_exposure_ev = v; }
+        if let Some(v) = fog_density { session.scene.volume.density = v; }
+        if let Some(c) = fog_color { session.scene.volume.color = Vec3::from_array(c); }
+        if let Some(v) = fog_aniso { session.scene.volume.anisotropy = v; }
+        if let Some(v) = fog_height { session.scene.volume.height_falloff = v; }
+        if let Some(v) = fog_base { session.scene.volume.height_base = v; }
+        if let Some(v) = fog_dist { session.scene.volume.max_distance = v; }
 
         let b = session.scene.hero_bounds(cfg.include_collision_hulls, cfg.lod_level);
         let aspect = cfg.width as f32 / cfg.height.max(1) as f32;

@@ -1076,6 +1076,21 @@ fn load_gltf_core<'a>(
                 scene.env.bg_exposure_ev = 0.0;
             }
         }
+        if let Some(world_vol) = extras.get("jolteon_world_volume") {
+            let density = world_vol.get("density").and_then(JVal::as_f32).unwrap_or(0.0).max(0.0);
+            if density > 1e-6 {
+                scene.volume.density = density;
+                if let Some(c) = world_vol.get("color").and_then(JVal::as_vec3) {
+                    scene.volume.color = Vec3::from_array(c).clamp(0.0, 1.0);
+                }
+                if let Some(g) = world_vol.get("anisotropy").and_then(JVal::as_f32) {
+                    scene.volume.anisotropy = g.clamp(-0.95, 0.95);
+                }
+                if let Some(e) = world_vol.get("emission").and_then(JVal::as_vec3) {
+                    scene.volume.emission = Vec3::from_array(e).max(Vec3::ZERO);
+                }
+            }
+        }
         for area in extras.get("jolteon_area_lights").and_then(JVal::as_arr).unwrap_or_default() {
             let vector = |key| area.get(key).and_then(JVal::as_vec3).map(Vec3::from_array);
             let (Some(pos), Some(dir), Some(up), Some(color)) =
