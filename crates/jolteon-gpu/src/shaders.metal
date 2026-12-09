@@ -641,11 +641,26 @@ inline float env_pdf_dir(float3 dir, device const GpuEnvHeader& eh, device const
     float u = phi * (1.0f / TAU);
     u -= floor(u);
     float theta = acos(clamp(dir.z, -1.0f, 1.0f));
-    float sin_t = max(sin(theta), 1e-4f);
     uint x = min(uint(u * float(w)), w - 1u);
     uint y = min(uint((theta * INV_PI) * float(h)), h - 1u);
+    // The CDF weights each texel by luminance times its exact solid angle (`BakedEnv::build`),
+    // so the solid-angle density is the texel luminance over the total weight, times `wh / 2π²`.
     float lum = max(luma(env_pix[y * w + x].xyz), 1e-5f);
-    return (lum * float(w * h)) / (tw * 2.0f * PI * PI * sin_t);
+    return (lum * float(w * h)) / (tw * 2.0f * PI * PI);
+}
+
+// Bin of the normalized CDF `cdf[off .. off + n)` holding `u`, with `u`'s position inside the
+// bin in `frac`. Takes an offset rather than a pointer so the Vulkan translation can index buffers.
+inline uint env_pick_bin(device const float* cdf, uint off, uint n, float u, thread float& frac) {
+    uint lo = 0u, hi = n - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (cdf[off + mid] < u) lo = mid + 1u; else hi = mid;
+    }
+    float c0 = lo > 0u ? cdf[off + lo - 1u] : 0.0f;
+    float width = cdf[off + lo] - c0;
+    frac = clamp(width > 0.0f ? (u - c0) / width : 0.5f, 0.0f, 0.999999f);
+    return lo;
 }
 
 inline void sample_env(
@@ -659,32 +674,23 @@ inline void sample_env(
     thread float& out_pdf
 ) {
     uint w = eh.dims.x, h = eh.dims.y;
-    // Binary search row CDF
-    uint lo = 0u, hi = h - 1u;
-    while (lo < hi) {
-        uint mid = (lo + hi) >> 1u;
-        if (row_cdf[mid] < u_rand.y) lo = mid + 1u; else hi = mid;
-    }
-    uint y = lo;
-    // Binary search conditional CDF
+    float fy, fx;
+    uint y = env_pick_bin(row_cdf, 0u, h, u_rand.y, fy);
     uint row_off = y * w;
-    lo = 0u; hi = w - 1u;
-    while (lo < hi) {
-        uint mid = (lo + hi) >> 1u;
-        if (cond_cdf[row_off + mid] < u_rand.x) lo = mid + 1u; else hi = mid;
-    }
-    uint x = lo;
+    uint x = env_pick_bin(cond_cdf, row_off, w, u_rand.x, fx);
+    // A uniform point in the texel's solid angle: uniform in `phi` and in `cos(theta)`.
     float rot = as_type<float>(eh.dims.w);
-    float u = (float(x) + 0.5f) / float(w);
-    float v = (float(y) + 0.5f) / float(h);
-    float theta = v * PI;
-    float phi = u * TAU - rot;
-    float sin_t = max(sin(theta), 1e-4f);
-    out_dir = float3(sin_t * cos(phi), sin_t * sin(phi), cos(theta));
-    out_rad = env_pix[row_off + x].xyz;
+    float phi = (float(x) + fx) / float(w) * TAU - rot;
+    float cos0 = cos(float(y) * PI / float(h));
+    float cos1 = cos(float(y + 1u) * PI / float(h));
+    float cos_t = clamp(mix(cos0, cos1, fy), -1.0f, 1.0f);
+    float sin_t = sqrt(max(1.0f - cos_t * cos_t, 0.0f));
+    out_dir = float3(sin_t * cos(phi), sin_t * sin(phi), cos_t);
+    // Radiance as BSDF-sampled rays see it, so both MIS strategies estimate the same integral.
+    out_rad = eval_env_dir(out_dir, eh, env_pix);
     float tw = max(as_type<float>(eh.dims.z), 1e-6f);
-    float lum = max(luma(out_rad), 1e-5f);
-    out_pdf = max((lum * float(w * h)) / (tw * 2.0f * PI * PI * sin_t), 1e-5f);
+    float lum = max(luma(env_pix[row_off + x].xyz), 1e-5f);
+    out_pdf = max((lum * float(w * h)) / (tw * 2.0f * PI * PI), 1e-5f);
 }
 
 // ── OpenPBR Surface Resolution & BSDF ────────────────────────────────────────

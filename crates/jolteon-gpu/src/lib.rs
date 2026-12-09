@@ -1756,6 +1756,53 @@ mod tests {
         }
     }
 
+    /// A matte floor under a studio HDRI, path traced on the GPU, must match the CPU path tracer
+    /// using BSDF sampling only, which evaluates the environment along traced rays and never uses
+    /// its importance-sampling pdf. A wrong pdf in `sample_env`/`env_pdf_dir` once made this 18%
+    /// too dark.
+    #[test]
+    fn gpu_environment_sampling_matches_cpu_bsdf_sampling() {
+        use jolteon_cpu::fixtures::make_plane;
+        use jolteon_cpu::path_cycles::{render_path_cycles_with_mode, MisMode};
+        use jolteon_ir::{DenoiseMode, EnvPreset};
+        let Some(ctx) = test_gpu_context() else { return };
+        let mut scene = Scene::default();
+        scene.env.preset = EnvPreset::StudioSoft;
+        let m = scene.add_mesh(make_plane("floor", 6.0));
+        let mut p = OpenPbrParams::default();
+        p.base_color = [0.6; 3];
+        p.specular_weight = 0.0;
+        p.base_diffuse_roughness = 0.0;
+        p.recompute_flags();
+        let mat = scene.add_material(Material::from_pbr("floor", p));
+        let mut obj = SceneObject::new(0, "floor", m);
+        obj.material_override = Some(mat);
+        scene.add_object(obj);
+        scene.camera.pos = Vec3::new(0.0, -0.4, 1.6);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.fov_y_deg = 25.0;
+
+        let mut cfg = RenderConfig::default();
+        cfg.width = 16;
+        cfg.height = 16;
+        cfg.engine = RenderEngineKind::Path;
+        cfg.spp = 1024;
+        cfg.max_bounces = 1;
+        cfg.adaptive_threshold = 0.0;
+        cfg.denoise = DenoiseMode::Off;
+        cfg.indirect_clamp = 0.0;
+        cfg.filter_glossy = false;
+        cfg.seed = 5;
+        let bvh = SceneBvh::build(&scene, false, 0);
+        let env = BakedEnv::build(&scene.env);
+        let cpu = render_path_cycles_with_mode(&scene, &bvh, &env, &cfg, MisMode::BsdfOnly);
+        let gpu = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU path trace");
+        let mean = |b: &[Vec3]| b.iter().map(|c| ((c.x + c.y + c.z) / 3.0) as f64).sum::<f64>() / b.len() as f64;
+        let (m_cpu, m_gpu) = (mean(&cpu.beauty), mean(&gpu.buffers.beauty));
+        let rel = m_gpu / m_cpu - 1.0;
+        assert!(rel.abs() < 0.01, "GPU environment lighting {m_gpu:.5} vs CPU BSDF-only {m_cpu:.5} ({:+.2}%)", rel * 100.0);
+    }
+
     #[test]
     fn gpu_surface_program_and_path_optics_affect_rendered_hits() {
         use jolteon_ir::{shader::op, DenoiseMode, SvmOp};

@@ -1,13 +1,14 @@
 //! Stage 0 Radiometric, Sampling, Colorimetric & Adversarial Oracle Verification Suite.
 //! Zero external crates: includes pure-Rust chi-square p-value computation, Helmholtz reciprocity,
 //! full-domain white-furnace + glass energy tests, Veach 4-light glossy-bar MIS consistency,
-//! 10-light Local RIS unbiasedness, ZSobol stratification, Khronos PBR Neutral parity, and
+//! 10-light Local RIS unbiasedness, ZSobol stratification, Khronos PBR Neutral parity,
+//! per-sample BSDF weight consistency, closed-form furnace-box and area-light path-tracer checks, and
 //! adversarial `--strict` negative tests.
 
 use jolteon_bvh::SceneBvh;
 use jolteon_cpu::bsdf::{eval_bsdf, eval_bsdf_pdf, sample_bsdf, SurfacePoint};
 use jolteon_cpu::env::BakedEnv;
-use jolteon_cpu::fixtures::{make_box, make_sphere, make_studio_cyclorama};
+use jolteon_cpu::fixtures::{make_box, make_plane, make_sphere, make_studio_cyclorama};
 use jolteon_cpu::oracle::audit_render;
 use jolteon_cpu::path_cycles::{render_path_cycles_with_mode, MisMode};
 use jolteon_cpu::postfx::{resolve_to_rgba8, tonemap_pbr_neutral, RenderBuffers};
@@ -743,4 +744,515 @@ fn test_adversarial_strict_oracle_rejects_every_failure_class() {
         let out = render_scene(&sc, &cfg);
         assert!(!out.audit.strict_pass && out.audit.failures.iter().any(|f| f.contains("BLEND_UNAPPLIED")));
     }
+}
+
+// ============================================================================
+// 7. Per-Sample BSDF Weight / PDF Consistency (`weight == f * cos / pdf`)
+// ============================================================================
+
+/// Deterministic PCG32 stream in `[0, 1)`, independent of the renderer's ZSobol sampler.
+fn pcg32_stream(seed: u64) -> impl FnMut() -> f32 {
+    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(0x853c_49e6_748f_ea9b);
+    move || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let xorshifted = (((state >> 18) ^ state) >> 27) as u32;
+        let rot = (state >> 59) as u32;
+        ((xorshifted.rotate_right(rot) >> 8) as f32) * (1.0 / 16_777_216.0)
+    }
+}
+
+fn close_rel(a: f32, b: f32, rel: f32, abs: f32) -> bool {
+    (a - b).abs() <= abs + rel * a.abs().max(b.abs())
+}
+
+/// Every non-delta sample feeds MIS with `bs.pdf` and the throughput with `bs.weight`, while NEE uses
+/// `eval_bsdf` and `eval_bsdf_pdf` for the same direction. If the two disagree, MIS weights no longer
+/// sum to one and the path tracer is biased even though each estimator looks plausible on its own.
+/// `wo_local` is in the shading frame, which `SurfacePoint::resolve` flips for back faces. Returns
+/// how many samples were checked, or a description of the first mismatch.
+fn check_sample_weights(sp: &SurfacePoint, wo_local: Vec3, seed: u64, want_transmission: bool) -> Result<usize, String> {
+    let wo = sp.onb.to_world(wo_local);
+    let mut rng = pcg32_stream(seed);
+    let mut checked = 0;
+    for i in 0..4096 {
+        let u_lobe = rng();
+        let u = Vec2::new(rng(), rng());
+        let Some(bs) = sample_bsdf(sp, wo, u_lobe, u, sp.front_face) else { continue };
+        if bs.is_delta || bs.is_transmission != want_transmission {
+            continue;
+        }
+        let f = eval_bsdf(sp, wo, bs.wi);
+        let pdf = eval_bsdf_pdf(sp, wo, bs.wi);
+        let cos = sp.onb.to_local(bs.wi).z.abs();
+        if !close_rel(bs.pdf, pdf, 2e-3, 1e-6) {
+            return Err(format!("sample {i}: sampled pdf {:.6} != eval_bsdf_pdf {:.6} (wi={:?})", bs.pdf, pdf, bs.wi));
+        }
+        if pdf <= 1e-7 {
+            continue;
+        }
+        let expect = f * (cos / pdf);
+        for (got, want) in [(bs.weight.x, expect.x), (bs.weight.y, expect.y), (bs.weight.z, expect.z)] {
+            if !close_rel(got, want, 2e-3, 1e-5) {
+                return Err(format!(
+                    "sample {i}: weight {:?} != f*cos/pdf {:?} (wi={:?}, pdf={pdf:.6})",
+                    bs.weight, expect, bs.wi
+                ));
+            }
+        }
+        checked += 1;
+    }
+    Ok(checked)
+}
+
+fn weight_test_wos() -> [Vec3; 4] {
+    [
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.6, 0.25, (1.0f32 - 0.36 - 0.0625).sqrt()).normalize(),
+        Vec3::new(-0.85, 0.1, 0.5).normalize(),
+        Vec3::new(0.2, -0.97, 0.12).normalize(),
+    ]
+}
+
+#[test]
+fn test_bsdf_sample_weight_matches_eval_over_pdf() {
+    let mut cases: Vec<(&str, OpenPbrParams)> = Vec::new();
+    let mut p = OpenPbrParams::default();
+    p.base_color = [0.8, 0.6, 0.4];
+    p.specular_weight = 0.0;
+    cases.push(("lambert", p));
+    let mut p = OpenPbrParams::default();
+    p.base_color = [0.7, 0.5, 0.3];
+    p.specular_weight = 0.0;
+    p.base_diffuse_roughness = 0.9;
+    cases.push(("eon_rough_diffuse", p));
+    let mut p = OpenPbrParams::default();
+    p.base_color = [0.6, 0.6, 0.7];
+    p.specular_roughness = 0.3;
+    cases.push(("glossy_dielectric", p));
+    let mut p = OpenPbrParams::default();
+    p.base_color = [0.95, 0.7, 0.4];
+    p.base_metalness = 1.0;
+    p.specular_roughness = 0.55;
+    cases.push(("rough_conductor", p));
+    let mut p = OpenPbrParams::default();
+    p.base_color = [0.9, 0.9, 0.9];
+    p.base_metalness = 1.0;
+    p.specular_roughness = 0.35;
+    p.specular_anisotropy = 0.7;
+    cases.push(("aniso_conductor", p));
+    let mut p = OpenPbrParams::default();
+    p.base_color = [0.2, 0.4, 0.8];
+    p.specular_roughness = 0.5;
+    p.coat_weight = 1.0;
+    p.coat_roughness = 0.15;
+    cases.push(("clearcoat", p));
+    let mut p = OpenPbrParams::default();
+    p.base_color = [0.5, 0.1, 0.1];
+    p.fuzz_weight = 1.0;
+    p.fuzz_roughness = 0.4;
+    p.fuzz_color = [0.9, 0.8, 0.8];
+    cases.push(("fuzz", p));
+    let mut p = OpenPbrParams::default();
+    p.base_color = [0.9, 0.9, 0.9];
+    p.base_metalness = 1.0;
+    p.specular_roughness = 0.25;
+    p.thin_film_weight = 1.0;
+    p.thin_film_thickness_nm = 450.0;
+    cases.push(("thin_film_conductor", p));
+    let mut p = OpenPbrParams::default();
+    p.specular_roughness = 0.3;
+    p.transmission_weight = 1.0;
+    cases.push(("rough_glass_reflection", p));
+
+    let mut failures = Vec::new();
+    for (ci, (name, pbr)) in cases.iter().enumerate() {
+        let sp = make_sp(*pbr);
+        for (wi_idx, wo) in weight_test_wos().into_iter().enumerate() {
+            match check_sample_weights(&sp, wo, (ci * 16 + wi_idx) as u64, false) {
+                // Glass reflects only a few percent of samples, so the floor is low.
+                Ok(n) if n < 64 => failures.push(format!("{name} wo#{wi_idx}: only {n} samples checked")),
+                Ok(_) => {}
+                Err(msg) => failures.push(format!("{name} wo#{wi_idx}: {msg}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "BSDF sample/eval inconsistencies:\n{}", failures.join("\n"));
+}
+
+/// Rough transmission is sampled as a non-delta lobe, so MIS weights it against light sampling.
+/// NEE can only use it if `eval_bsdf`/`eval_bsdf_pdf` return the matching value below the surface,
+/// for rays arriving from outside and from inside the glass.
+#[test]
+fn test_rough_transmission_sample_weight_matches_eval_over_pdf() {
+    let mut failures = Vec::new();
+    let cases = [
+        ("rough_glass_outside", false, true, 0.3f32),
+        ("rough_glass_inside", false, false, 0.3),
+        ("barely_rough_glass", false, true, 0.05),
+        ("rough_thin_walled", true, true, 0.3),
+        ("rough_thin_walled_back", true, false, 0.3),
+    ];
+    for (ci, &(name, thin_walled, front, roughness)) in cases.iter().enumerate() {
+        let mut p = OpenPbrParams::default();
+        p.specular_roughness = roughness;
+        p.transmission_weight = 1.0;
+        p.transmission_color = [0.9, 0.95, 1.0];
+        p.recompute_flags();
+        if thin_walled {
+            p.flags |= jolteon_ir::LOBE_THIN_WALLED;
+        }
+        let mat = Material::from_pbr("glass", p);
+        let sp = SurfacePoint::resolve(&mat, &[], Vec3::ZERO, Vec3::Z, Vec3::Z, [1.0, 0.0, 0.0, 1.0], Vec2::ZERO, front);
+        assert_eq!(sp.thin_walled, thin_walled, "{name}: thin-walled flag lost");
+        for want_transmission in [true, false] {
+            for (wi_idx, wo) in weight_test_wos().into_iter().enumerate() {
+                let seed = 900 + (ci * 16 + wi_idx * 2 + want_transmission as usize) as u64;
+                match check_sample_weights(&sp, wo, seed, want_transmission) {
+                    // Inside solid glass, grazing `wo` mostly reflects (TIR), so few samples refract out.
+                    Ok(n) if want_transmission && n < 64 && (front || thin_walled || wo.z >= 0.6) => {
+                        failures.push(format!("{name} wo#{wi_idx}: only {n} transmission samples checked"))
+                    }
+                    Ok(_) => {}
+                    Err(msg) => failures.push(format!(
+                        "{name} wo#{wi_idx} {}: {msg}",
+                        if want_transmission { "transmission" } else { "reflection" }
+                    )),
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "Rough transmission sample/eval inconsistencies:\n{}", failures.join("\n"));
+}
+
+// ============================================================================
+// 8. End-to-End Path Tracer vs. Closed-Form Radiometry (one-sample tests)
+// ============================================================================
+
+/// Relative difference the closed-form tests accept as deliberate rather than bias. The renderer
+/// starts secondary rays `2e-4` off the surface, which alone moves the irradiance under a light
+/// 1.5 units away by about +0.023%; f32 accumulation adds a little more.
+const CLOSED_FORM_MARGIN: f64 = 1e-3;
+
+/// Two-sided one-sample test of `|mean(samples) - reference| <= margin · reference`.
+///
+/// Samples are per-pixel means, so with hundreds of pixels the Student's t statistic is normal to
+/// well under 1%, and its two-sided p-value is the upper tail of chi-square with one degree of
+/// freedom at `t²`. Only the part of the difference beyond `CLOSED_FORM_MARGIN` counts against
+/// the test. The test also requires the standard error to be below `max_rel_se` of the
+/// reference: a very noisy estimator would otherwise pass any reference.
+fn assert_mean_matches(name: &str, samples: &[f64], reference: f64, alpha: f64, max_rel_se: f64) {
+    let n = samples.len() as f64;
+    assert!(n >= 100.0, "{name}: need at least 100 samples, got {n}");
+    let mean = samples.iter().sum::<f64>() / n;
+    let var = samples.iter().map(|s| (s - mean) * (s - mean)).sum::<f64>() / (n - 1.0);
+    let se = (var / n).sqrt().max(1e-12);
+    let excess = ((mean - reference).abs() - CLOSED_FORM_MARGIN * reference.abs()).max(0.0);
+    let t = excess / se;
+    let p = chi2_p_value(t * t, 1);
+    let rel = (mean - reference) / reference;
+    eprintln!("{name}: mean={mean:.6} ref={reference:.6} rel={:+.3}% se={se:.2e} t_excess={t:.2} p={p:.4}", rel * 100.0);
+    assert!(
+        se / reference.abs() < max_rel_se,
+        "{name}: standard error {se:.3e} is above {:.2}% of the reference, too noisy to detect bias",
+        max_rel_se * 100.0
+    );
+    assert!(
+        p > alpha,
+        "{name}: mean {mean:.6} differs from the closed-form {reference:.6} ({:+.3}%, beyond the {:.1}% margin: t={t:.2}, p={p:.2e} < {alpha:.1e})",
+        rel * 100.0,
+        CLOSED_FORM_MARGIN * 100.0
+    );
+}
+
+fn unbiased_path_cfg(width: u32, height: u32, spp: u32, max_bounces: u32, seed: u32) -> RenderConfig {
+    let mut cfg = RenderConfig::default();
+    cfg.width = width;
+    cfg.height = height;
+    cfg.engine = RenderEngineKind::Path;
+    cfg.spp = spp;
+    cfg.max_bounces = max_bounces;
+    cfg.adaptive_threshold = 0.0;
+    cfg.denoise = DenoiseMode::Off;
+    cfg.indirect_clamp = 0.0;
+    cfg.filter_glossy = false;
+    cfg.seed = seed;
+    cfg
+}
+
+fn grey_mean(buf: &RenderBuffers) -> Vec<f64> {
+    buf.beauty.iter().map(|c| ((c.x + c.y + c.z) / 3.0) as f64).collect()
+}
+
+fn lambert(albedo: f32) -> OpenPbrParams {
+    let mut p = OpenPbrParams::default();
+    p.base_color = [albedo; 3];
+    p.base_metalness = 0.0;
+    p.base_diffuse_roughness = 0.0;
+    p.specular_weight = 0.0;
+    p
+}
+
+/// Closed box whose six inward-facing walls all emit radiance `Le` and reflect with Lambert albedo
+/// `a`. Radiance is the same everywhere and in every direction, so `L = Le + a L`, i.e.
+/// `L = Le / (1 - a)`. This exercises emission, the diffuse throughput, path termination and
+/// Russian roulette together, with no light sampling involved.
+#[test]
+fn test_path_tracer_emissive_furnace_box_matches_closed_form() {
+    let cases = [(0.5f32, 1.0f32), (0.8, 0.5)];
+    let alpha = 0.01 / cases.len() as f64;
+    for (ci, &(albedo, le)) in cases.iter().enumerate() {
+        let mut scene = Scene::default();
+        scene.env.preset = EnvPreset::Solid(Vec3::ZERO);
+        let mut mesh = make_box("furnace", 2.0, 2.0, 2.0);
+        for tri in &mut mesh.indices {
+            tri.swap(1, 2);
+        }
+        for n in &mut mesh.normals {
+            *n = -*n;
+        }
+        mesh.tangents.clear();
+        mesh.ensure_tangents();
+        let m = scene.add_mesh(mesh);
+        let mut pbr = lambert(albedo);
+        pbr.emission_color = [1.0, 1.0, 1.0];
+        pbr.emission_luminance = le;
+        let mat = scene.add_material(Material::from_pbr("furnace_wall", pbr));
+        let mut obj = SceneObject::new(0, "furnace", m);
+        obj.material_override = Some(mat);
+        scene.add_object(obj);
+        scene.camera.pos = Vec3::new(0.1, -0.3, 0.05);
+        scene.camera.target = Vec3::new(0.4, 1.0, 0.2);
+        scene.camera.fov_y_deg = 80.0;
+
+        let bvh = SceneBvh::build(&scene, false, 0);
+        let env = BakedEnv::build(&scene.env);
+        let cfg = unbiased_path_cfg(24, 24, 64, 96, 7 + ci as u32);
+        let buf = render_path_cycles_with_mode(&scene, &bvh, &env, &cfg, MisMode::FullMis);
+        let reference = (le / (1.0 - albedo)) as f64;
+        assert_mean_matches(&format!("furnace_box[albedo={albedo}, Le={le}]"), &grey_mean(&buf), reference, alpha, 0.01);
+    }
+}
+
+/// Lambert's formula for the cosine-weighted solid angle `∫ cos θ dω` that a planar polygon
+/// subtends at `p` with normal `n`. Irradiance from a uniform emitter of radiance `L` is `L` times this.
+fn polygon_projected_solid_angle(p: Vec3, n: Vec3, verts: &[Vec3]) -> f64 {
+    let mut sum = 0.0f64;
+    for i in 0..verts.len() {
+        let a = (verts[i] - p).normalize();
+        let b = (verts[(i + 1) % verts.len()] - p).normalize();
+        let gamma = (a.dot(b).clamp(-1.0, 1.0) as f64).acos();
+        let c = a.cross(b);
+        let len = c.len_sq().sqrt();
+        if len > 1e-9 {
+            sum += gamma * (c.dot(n) / len) as f64;
+        }
+    }
+    0.5 * sum.abs()
+}
+
+/// A Lambertian floor lit by a single area light, viewed through a narrow camera aimed at the
+/// origin. The outgoing radiance there is `albedo / π · L_light · ∫ cos θ dω`, computed from
+/// Lambert's polygon formula (rectangles) or the on-axis disk formula `π R² / (R² + h²)`.
+/// Light-only, BSDF-only and full MIS must each match it, which also catches errors that all
+/// three estimators share, such as the light's radiance normalization or a missing cosine.
+#[test]
+fn test_area_light_direct_illumination_matches_closed_form() {
+    let albedo = 0.5f32;
+    let lights = [
+        ("rect_on_axis", Light::area_rect("l", Vec3::new(0.0, 0.0, 1.5), Vec3::ZERO, 1.0, 1.0, Vec3::ONE, 100.0)),
+        (
+            "rect_tilted_offset",
+            Light::area_rect("l", Vec3::new(1.2, 0.4, 1.0), Vec3::new(0.6, -0.2, 0.0), 2.0, 0.6, Vec3::ONE, 150.0),
+        ),
+        ("disk_on_axis", Light::area_disk("l", Vec3::new(0.0, 0.0, 1.2), Vec3::ZERO, 0.5, Vec3::ONE, 80.0)),
+    ];
+    let modes = [MisMode::FullMis, MisMode::NeeOnly, MisMode::BsdfOnly];
+    let alpha = 0.01 / (lights.len() * modes.len()) as f64;
+
+    for (li, (name, light)) in lights.iter().enumerate() {
+        let radiance = light.radiance().x as f64;
+        let proj_sa = match light.kind {
+            jolteon_ir::LightKind::AreaRect { size_x, size_y, .. } => {
+                let (lr, lu, _) = light.area_frame();
+                let (hx, hy) = (lr * (0.5 * size_x), lu * (0.5 * size_y));
+                let c = light.pos;
+                let verts = [c - hx - hy, c + hx - hy, c + hx + hy, c - hx + hy];
+                assert!(verts.iter().all(|v| v.z > 0.0), "{name}: light must stay above the floor");
+                polygon_projected_solid_angle(Vec3::ZERO, Vec3::Z, &verts)
+            }
+            jolteon_ir::LightKind::AreaDisk { radius, .. } => {
+                let (r2, h) = ((radius * radius) as f64, light.pos.z as f64);
+                std::f64::consts::PI * r2 / (r2 + h * h)
+            }
+            _ => unreachable!(),
+        };
+        let reference = albedo as f64 / std::f64::consts::PI * radiance * proj_sa;
+
+        let mut scene = Scene::default();
+        scene.env.preset = EnvPreset::Solid(Vec3::ZERO);
+        let m = scene.add_mesh(make_box("floor", 40.0, 40.0, 0.1));
+        let mat = scene.add_material(Material::from_pbr("floor", lambert(albedo)));
+        let mut obj = SceneObject::new(0, "floor", m);
+        obj.material_override = Some(mat);
+        obj.set_transform(Mat4::from_translation(Vec3::new(0.0, 0.0, -0.05)));
+        scene.add_object(obj);
+        scene.lights.push(light.clone());
+        // Analytic lights are invisible to camera rays, so the camera may sit under the light.
+        scene.camera.pos = Vec3::new(0.0, -0.6, 0.8);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.fov_y_deg = 1.0;
+
+        let bvh = SceneBvh::build(&scene, false, 0);
+        let env = BakedEnv::build(&scene.env);
+        for (mi, &mode) in modes.iter().enumerate() {
+            let cfg = unbiased_path_cfg(16, 16, 256, 4, 31 + (li * 3 + mi) as u32);
+            let buf = render_path_cycles_with_mode(&scene, &bvh, &env, &cfg, mode);
+            assert_mean_matches(&format!("{name}[{mode:?}]"), &grey_mean(&buf), reference, alpha, 0.01);
+        }
+    }
+}
+
+// ============================================================================
+// 9. Light Through Rough Glass: Light-Only, BSDF-Only and Full MIS Must Agree
+// ============================================================================
+
+fn mean_and_se(samples: &[f64]) -> (f64, f64) {
+    let n = samples.len() as f64;
+    let mean = samples.iter().sum::<f64>() / n;
+    let var = samples.iter().map(|s| (s - mean) * (s - mean)).sum::<f64>() / (n - 1.0);
+    (mean, (var / n).sqrt())
+}
+
+/// Two-sided paired test of `|mean(a) - mean(b)| <= CLOSED_FORM_MARGIN · mean(b)` for two
+/// independent renders (different seeds) of the same image, using the normal approximation as
+/// `assert_mean_matches`. Pairing pixels removes the image's own brightness variation from the
+/// standard error, leaving only render noise.
+fn assert_means_agree(name: &str, a: &[f64], b: &[f64], alpha: f64, max_rel_se: f64) {
+    assert_eq!(a.len(), b.len(), "{name}: renders differ in size");
+    let (ma, _) = mean_and_se(a);
+    let (mb, _) = mean_and_se(b);
+    let diffs: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
+    let (_, se) = mean_and_se(&diffs);
+    let se = se.max(1e-12);
+    let excess = ((ma - mb).abs() - CLOSED_FORM_MARGIN * mb.abs()).max(0.0);
+    let t = excess / se;
+    let p = chi2_p_value(t * t, 1);
+    let rel = (ma - mb) / mb;
+    eprintln!("{name}: {ma:.6} vs {mb:.6} rel={:+.3}% se={se:.2e} t_excess={t:.2} p={p:.4}", rel * 100.0);
+    assert!(se / mb.abs() < max_rel_se, "{name}: standard error {se:.3e} too large to detect bias");
+    assert!(
+        p > alpha,
+        "{name}: {ma:.6} vs {mb:.6} ({:+.3}%, beyond the {:.1}% margin: t={t:.2}, p={p:.2e} < {alpha:.1e})",
+        rel * 100.0,
+        CLOSED_FORM_MARGIN * 100.0
+    );
+}
+
+/// The camera sees an area light only through rough glass: a thin-walled sheet or a solid slab. Light reaching the camera this way is found by light sampling at the refracting
+/// vertex and by BSDF sampling that hits the light, so `NeeOnly`, `BsdfOnly` and `FullMis` must all
+/// converge to the same image. Before rough transmission had `eval_bsdf` and `eval_bsdf_pdf` values,
+/// `NeeOnly` lost this light entirely and `FullMis` lost part of it.
+#[test]
+fn test_light_through_rough_glass_agrees_across_mis_modes() {
+    struct Case {
+        name: &'static str,
+        thin_walled: bool,
+    }
+    let cases = [
+        Case { name: "thin_sheet_area_light", thin_walled: true },
+        Case { name: "solid_slab_area_light", thin_walled: false },
+    ];
+    let alpha = 0.01 / (cases.len() * 2) as f64;
+    for (ci, case) in cases.iter().enumerate() {
+        let mut scene = Scene::default();
+        scene.env.preset = EnvPreset::Solid(Vec3::ZERO);
+        let mut pbr = OpenPbrParams::default();
+        pbr.base_color = [1.0, 1.0, 1.0];
+        // Light-only sampling of sharper lobes inside dense glass is too noisy for a tight test.
+        pbr.specular_roughness = 0.5;
+        pbr.specular_ior = 1.5;
+        pbr.transmission_weight = 1.0;
+        pbr.transmission_color = [1.0, 1.0, 1.0];
+        if case.thin_walled {
+            pbr.flags |= jolteon_ir::LOBE_THIN_WALLED;
+        }
+        pbr.recompute_flags();
+        let mesh = if case.thin_walled { make_plane("glass", 6.0) } else { make_box("glass", 6.0, 6.0, 0.3) };
+        let m = scene.add_mesh(mesh);
+        let mat = scene.add_material(Material::from_pbr("rough_glass", pbr));
+        let mut obj = SceneObject::new(0, "glass", m);
+        obj.material_override = Some(mat);
+        scene.add_object(obj);
+        scene.lights.push(Light::area_rect("under", Vec3::new(0.0, 0.0, -1.0), Vec3::ZERO, 1.5, 1.5, Vec3::ONE, 60.0));
+        scene.camera.pos = Vec3::new(0.0, -0.4, 1.6);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.fov_y_deg = 25.0;
+
+        let bvh = SceneBvh::build(&scene, false, 0);
+        let env = BakedEnv::build(&scene.env);
+        let render = |mode: MisMode, seed: u32| {
+            let cfg = unbiased_path_cfg(24, 24, 512, 8, seed);
+            grey_mean(&render_path_cycles_with_mode(&scene, &bvh, &env, &cfg, mode))
+        };
+        let mis = render(MisMode::FullMis, 501 + ci as u32 * 3);
+        let nee = render(MisMode::NeeOnly, 502 + ci as u32 * 3);
+        let bsdf = render(MisMode::BsdfOnly, 503 + ci as u32 * 3);
+        let (m_mis, _) = mean_and_se(&mis);
+        assert!(m_mis > 0.05, "{}: expected light through the glass, got mean {m_mis:.4}", case.name);
+        assert_means_agree(&format!("{}[NeeOnly vs FullMis]", case.name), &nee, &mis, alpha, 0.02);
+        assert_means_agree(&format!("{}[BsdfOnly vs FullMis]", case.name), &bsdf, &mis, alpha, 0.02);
+    }
+}
+
+fn env_floor_scene(preset: EnvPreset, albedo: f32) -> Scene {
+    let mut scene = Scene::default();
+    scene.env.preset = preset;
+    let m = scene.add_mesh(make_plane("floor", 6.0));
+    let mat = scene.add_material(Material::from_pbr("floor", lambert(albedo)));
+    let mut obj = SceneObject::new(0, "floor", m);
+    obj.material_override = Some(mat);
+    scene.add_object(obj);
+    scene.camera.pos = Vec3::new(0.0, -0.4, 1.6);
+    scene.camera.target = Vec3::ZERO;
+    scene.camera.fov_y_deg = 25.0;
+    scene
+}
+
+/// A Lambertian floor of albedo `ρ` under a uniform environment of radiance `Le` (and nothing else)
+/// reflects exactly `ρ · Le`, whichever way the light is sampled. The environment is a coarse
+/// 16 × 8 texel map, so sampling only texel centres, or weighting rows by `sin θ` at their centre,
+/// shows up as a bias of several percent.
+#[test]
+fn test_uniform_environment_matches_closed_form() {
+    let (albedo, le) = (0.5f32, 0.5f32);
+    let scene = env_floor_scene(EnvPreset::Solid(Vec3::splat(le)), albedo);
+    let bvh = SceneBvh::build(&scene, false, 0);
+    let env = BakedEnv::build(&scene.env);
+    let modes = [MisMode::FullMis, MisMode::NeeOnly, MisMode::BsdfOnly];
+    let alpha = 0.01 / modes.len() as f64;
+    for (mi, &mode) in modes.iter().enumerate() {
+        let cfg = unbiased_path_cfg(16, 16, 256, 1, 61 + mi as u32);
+        let buf = render_path_cycles_with_mode(&scene, &bvh, &env, &cfg, mode);
+        assert_mean_matches(&format!("uniform_env[{mode:?}]"), &grey_mean(&buf), (albedo * le) as f64, alpha, 0.01);
+    }
+}
+
+/// Under a bright, non-uniform studio HDRI the importance-sampled environment must agree with plain
+/// BSDF sampling, which only evaluates the environment along the rays it traces.
+#[test]
+fn test_studio_environment_agrees_across_mis_modes() {
+    let scene = env_floor_scene(EnvPreset::StudioSoft, 0.6);
+    let bvh = SceneBvh::build(&scene, false, 0);
+    let env = BakedEnv::build(&scene.env);
+    assert!(env.total_weight > 0.0, "studio environment must be importance sampled");
+    let render = |mode: MisMode, seed: u32| {
+        let cfg = unbiased_path_cfg(16, 16, 1024, 1, seed);
+        grey_mean(&render_path_cycles_with_mode(&scene, &bvh, &env, &cfg, mode))
+    };
+    let mis = render(MisMode::FullMis, 71);
+    let nee = render(MisMode::NeeOnly, 72);
+    let bsdf = render(MisMode::BsdfOnly, 73);
+    let alpha = 0.01 / 2.0;
+    assert_means_agree("studio_env[NeeOnly vs BsdfOnly]", &nee, &bsdf, alpha, 0.02);
+    assert_means_agree("studio_env[FullMis vs BsdfOnly]", &mis, &bsdf, alpha, 0.02);
 }

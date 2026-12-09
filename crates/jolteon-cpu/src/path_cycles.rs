@@ -1001,6 +1001,20 @@ fn trace_path_band(
         if bounce == max_bounces && scene.cycles_sampling.is_none() { break; }
 
         let shadow_origin = pos + sp.geom_n * 2e-4;
+        // Rough transmission has an `eval_bsdf` value below the surface, so NEE also samples lights
+        // behind it. Those shadow rays start on the far side and treat glass as opaque: a ray that
+        // crosses another glass surface is a path the BSDF sampler would also refract there.
+        let nee_transmits = (sp.flags & LOBE_TRANSMISSION) != 0
+            && sp.transmission_weight > 1e-4
+            && sp.roughness >= crate::bsdf::ROUGH_TRANSMISSION_MIN;
+        let nee_ok = |ndl: f32| ndl > 1e-5 || (nee_transmits && ndl < -1e-5);
+        let nee_shadow = |wi: Vec3| -> (Vec3, bool) {
+            if sp.geom_n.dot(wi) < 0.0 {
+                (pos - sp.geom_n * 2e-4, false)
+            } else {
+                (shadow_origin, has_transmissive)
+            }
+        };
 
         // Next Event Estimation (NEE): Direct Analytical Lights (with Local RIS M=4 for many lights)
         if mis_mode != MisMode::BsdfOnly && !scene.lights.is_empty() && light_sampler.total_power > 0.0 {
@@ -1013,9 +1027,9 @@ fn trace_path_band(
                 let u_l = sampler.next_2d();
                 if let Some(ls) = sample_single_light(&scene.lights[li], &scene.textures, shadow_origin, u_l) {
                     let ndl = sp.shading_n.dot(ls.wi);
-                    if ndl > 1e-5 {
+                    if nee_ok(ndl) {
                         let f = eval_bsdf(&sp, wo, ls.wi);
-                        let p_hat = (f * ls.radiance * ndl).luminance();
+                        let p_hat = (f * ls.radiance * ndl.abs()).luminance();
                         let p_src = ls.pdf * l_prob;
                         let w_ris = if p_src > 1e-8 { p_hat / p_src } else { 0.0 };
                         w_sum += w_ris;
@@ -1028,7 +1042,7 @@ fn trace_path_band(
             }
 
             if let Some((li, ls, f, p_src)) = chosen {
-                let ndl = sp.shading_n.dot(ls.wi).max(0.0);
+                let ndl = sp.shading_n.dot(ls.wi).abs();
                 let inv_eff_pdf = if m_cand == 1 {
                     1.0 / p_src
                 } else if chosen_p_hat > 1e-8 {
@@ -1039,10 +1053,11 @@ fn trace_path_band(
                 let unocc = throughput * f * ls.radiance * (ndl * inv_eff_pdf);
                 if unocc.max_elem() > 1e-6 {
                     *sh_tests += 1;
-                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, shadow_origin, ls.wi, ls.dist);
+                    let (sh_origin, sh_glass) = nee_shadow(ls.wi);
+                    let tr = trace_shadow_transmittance(scene, bvh, sh_glass, has_alpha_mask, sh_origin, ls.wi, ls.dist);
                     if tr.max_elem() > 1e-4 {
                         let v_tr = if vol_active {
-                            (-scene.volume.optical_depth(shadow_origin, ls.wi, ls.dist.min(vol_max_d))).exp()
+                            (-scene.volume.optical_depth(sh_origin, ls.wi, ls.dist.min(vol_max_d))).exp()
                         } else {
                             1.0
                         };
@@ -1068,14 +1083,15 @@ fn trace_path_band(
         if mis_mode != MisMode::BsdfOnly && env.total_weight > 0.0 {
             let (wi_e, env_rad, env_pdf) = env.sample(sampler.next_2d());
             let ndl = sp.shading_n.dot(wi_e);
-            if ndl > 1e-5 {
+            if nee_ok(ndl) {
                 let f = eval_bsdf(&sp, wo, wi_e);
-                let unocc = throughput * f * env_rad * (ndl / env_pdf);
+                let unocc = throughput * f * env_rad * (ndl.abs() / env_pdf);
                 if unocc.max_elem() > 1e-6 {
-                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, shadow_origin, wi_e, 1e6);
+                    let (sh_origin, sh_glass) = nee_shadow(wi_e);
+                    let tr = trace_shadow_transmittance(scene, bvh, sh_glass, has_alpha_mask, sh_origin, wi_e, 1e6);
                     if tr.max_elem() > 1e-4 {
                         let v_tr = if vol_active {
-                            (-scene.volume.optical_depth(shadow_origin, wi_e, vol_max_d)).exp()
+                            (-scene.volume.optical_depth(sh_origin, wi_e, vol_max_d)).exp()
                         } else {
                             1.0
                         };
