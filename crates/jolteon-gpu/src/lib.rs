@@ -1803,6 +1803,144 @@ mod tests {
         assert!(rel.abs() < 0.01, "GPU environment lighting {m_gpu:.5} vs CPU BSDF-only {m_cpu:.5} ({:+.2}%)", rel * 100.0);
     }
 
+    /// Near-mirror reflection (`roughness < 0.04`) uses the same continuous GGX lobe as
+    /// `roughness >= 0.04` (`a = max(r*r, 0.004)`), so `roughness = 0.039` and `0.041` must produce
+    /// identical radiance. Flagging `< 0.04` as delta double-counts small reflected area lights.
+    #[test]
+    fn gpu_near_mirror_reflection_has_no_mis_double_counting() {
+        use jolteon_cpu::fixtures::make_plane;
+        use jolteon_ir::{DenoiseMode, EnvPreset, Light};
+        let Some(ctx) = test_gpu_context() else { return };
+        let render_at = |roughness: f32| {
+            let mut scene = Scene::default();
+            scene.env.preset = EnvPreset::Solid(Vec3::ZERO);
+            let m = scene.add_mesh(make_plane("mirror", 6.0));
+            let mut p = OpenPbrParams::default();
+            p.base_color = [0.9; 3];
+            p.base_metalness = 1.0;
+            p.specular_roughness = roughness;
+            p.recompute_flags();
+            let mat = scene.add_material(Material::from_pbr("mirror", p));
+            let mut obj = SceneObject::new(0, "mirror", m);
+            obj.material_override = Some(mat);
+            scene.add_object(obj);
+            scene.lights.push(Light::area_rect(
+                "small_lamp",
+                Vec3::new(0.0, 5.0, 5.0),
+                Vec3::ZERO,
+                0.06,
+                0.06,
+                Vec3::ONE,
+                2000.0,
+            ));
+            scene.camera.pos = Vec3::new(0.0, -1.5, 1.5);
+            scene.camera.target = Vec3::ZERO;
+            scene.camera.fov_y_deg = 0.25;
+            let mut cfg = RenderConfig::default();
+            cfg.width = 16;
+            cfg.height = 16;
+            cfg.engine = RenderEngineKind::Path;
+            cfg.spp = 512;
+            cfg.max_bounces = 2;
+            cfg.adaptive_threshold = 0.0;
+            cfg.denoise = DenoiseMode::Off;
+            cfg.bloom_strength = 0.0;
+            cfg.indirect_clamp = 0.0;
+            cfg.filter_glossy = false;
+            cfg.seed = 9;
+            let out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU path trace");
+            out.buffers.beauty.iter().map(|c| ((c.x + c.y + c.z) / 3.0) as f64).sum::<f64>()
+                / out.buffers.beauty.len() as f64
+        };
+        let m_below = render_at(0.039);
+        let m_above = render_at(0.041);
+        assert!(m_above > 1.0, "expected visible reflection of area light, got {m_above:.4}");
+        let rel = (m_below - m_above) / m_above;
+        println!("GPU near-mirror (r=0.039 vs 0.041): {m_below:.3} vs {m_above:.3} ({:+.2}%)", rel * 100.0);
+        assert!(
+            rel.abs() < 0.01,
+            "GPU near-mirror double-counting across 0.04 boundary: r=0.039 ({m_below:.3}) vs r=0.041 ({m_above:.3}) ({:+.2}%)",
+            rel * 100.0
+        );
+    }
+
+    /// Light behind rough glass (both thin-walled sheet and solid slab) must match the CPU MIS
+    /// path tracer and benefit from GPU rough-transmission NEE/MIS.
+    #[test]
+    fn gpu_rough_glass_transmission_matches_cpu() {
+        use jolteon_cpu::fixtures::{make_box, make_plane};
+        use jolteon_cpu::path_cycles::{render_path_cycles_with_mode, MisMode};
+        use jolteon_ir::{DenoiseMode, EnvPreset, Light};
+        let Some(ctx) = test_gpu_context() else { return };
+        for &(name, thin_walled) in &[("thin_sheet", true), ("solid_slab", false)] {
+            let mut scene = Scene::default();
+            scene.env.preset = EnvPreset::Solid(Vec3::ZERO);
+            let mut p = OpenPbrParams::default();
+            p.base_color = [1.0; 3];
+            p.specular_roughness = 0.5;
+            p.specular_ior = 1.5;
+            p.transmission_weight = 1.0;
+            p.transmission_color = [1.0; 3];
+            if thin_walled {
+                p.flags |= jolteon_ir::LOBE_THIN_WALLED;
+            }
+            p.recompute_flags();
+            let mesh = if thin_walled { make_plane("glass", 6.0) } else { make_box("glass", 6.0, 6.0, 0.3) };
+            let m = scene.add_mesh(mesh);
+            let mat = scene.add_material(Material::from_pbr("rough_glass", p));
+            let mut obj = SceneObject::new(0, "glass", m);
+            obj.material_override = Some(mat);
+            scene.add_object(obj);
+            scene.lights.push(Light::area_rect(
+                "under",
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec3::ZERO,
+                1.5,
+                1.5,
+                Vec3::ONE,
+                60.0,
+            ));
+            scene.camera.pos = Vec3::new(0.0, -0.4, 1.6);
+            scene.camera.target = Vec3::ZERO;
+            scene.camera.fov_y_deg = 25.0;
+
+            let mut cfg = RenderConfig::default();
+            cfg.width = 16;
+            cfg.height = 16;
+            cfg.engine = RenderEngineKind::Path;
+            cfg.spp = 512;
+            cfg.max_bounces = 8;
+            cfg.adaptive_threshold = 0.0;
+            cfg.denoise = DenoiseMode::Off;
+            cfg.bloom_strength = 0.0;
+            cfg.indirect_clamp = 0.0;
+            cfg.filter_glossy = false;
+            cfg.seed = 17;
+            let bvh = SceneBvh::build(&scene, false, 0);
+            let env = BakedEnv::build(&scene.env);
+            let cpu = render_path_cycles_with_mode(&scene, &bvh, &env, &cfg, MisMode::FullMis);
+            let gpu = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU path trace");
+            let stats = |b: &[Vec3]| {
+                let vals: Vec<f64> = b.iter().map(|c| ((c.x + c.y + c.z) / 3.0) as f64).collect();
+                let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+                let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (vals.len() - 1) as f64;
+                (mean, var.sqrt())
+            };
+            let (m_cpu, s_cpu) = stats(&cpu.beauty);
+            let (m_gpu, s_gpu) = stats(&gpu.buffers.beauty);
+            let rel = (m_gpu - m_cpu) / m_cpu;
+            println!(
+                "GPU rough glass [{name}]: gpu={m_gpu:.4} (sd={s_gpu:.4}) vs cpu={m_cpu:.4} (sd={s_cpu:.4}) ({:+.2}%)",
+                rel * 100.0
+            );
+            assert!(
+                rel.abs() < 0.015,
+                "GPU rough glass [{name}] {m_gpu:.4} disagrees with CPU {m_cpu:.4} ({:+.2}%)",
+                rel * 100.0
+            );
+        }
+    }
+
     #[test]
     fn gpu_surface_program_and_path_optics_affect_rendered_hits() {
         use jolteon_ir::{shader::op, DenoiseMode, SvmOp};
