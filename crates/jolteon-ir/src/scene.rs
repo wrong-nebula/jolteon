@@ -277,6 +277,11 @@ impl Camera {
     }
 }
 
+/// Luminous efficacy linking render watts to lumens (`K_m`, as in Blender and Mitsuba).
+/// A light tinted `color` emits `683 · Y(color)` lumens per watt, with `Y` the Rec.709 luminance,
+/// so `lumens=`, `cd=` and `lux=` are exact for any tint and `incident()` reads `683 · Y(E)` lux.
+pub const LUMENS_PER_WATT: f32 = 683.0;
+
 #[derive(Clone, Copy, Debug)]
 pub enum LightKind {
     AreaRect { size_x: f32, size_y: f32, spread_rad: f32 },
@@ -427,6 +432,70 @@ impl Light {
         let half_texel = 0.5 / image.height as f32;
         let v = (1.0 - cosine * cosine).clamp(half_texel, 1.0 - half_texel);
         image.sample_bilinear(azimuth / std::f32::consts::TAU, v).xyz() * scale
+    }
+
+    /// Watts that emit one luminous lumen-equivalent of this light's tint: `1 / (683 · Y(color))`.
+    fn watts_per_lumen(&self) -> f32 {
+        1.0 / (LUMENS_PER_WATT * self.color.luminance().max(1e-6))
+    }
+
+    /// Fraction of a point light's isotropic flux a spot cone emits (Cycles smoothstep² falloff).
+    fn spot_flux_fraction(outer_angle_rad: f32, blend: f32) -> f32 {
+        let cos_o = (outer_angle_rad * 0.5).cos();
+        let cos_i = (outer_angle_rad * 0.5 * (1.0 - blend.clamp(0.0, 0.99))).cos();
+        // ∫ falloff(cosθ)² dω / 4π, with dω = 2π d(cosθ).
+        const N: usize = 512;
+        let mut acc = 0.0f64;
+        for i in 0..N {
+            let c = cos_o + (1.0 - cos_o) * (i as f32 + 0.5) / N as f32;
+            let f = ((c - cos_o) / (cos_i - cos_o).max(1e-4)).clamp(0.0, 1.0);
+            acc += (f * f) as f64;
+        }
+        (acc / N as f64 * (1.0 - cos_o as f64) * 0.5) as f32
+    }
+
+    /// Luminous flux in lumens leaving the light (`None` for Sun, which is specified as illuminance).
+    pub fn lumens(&self) -> Option<f32> {
+        let per_watt = 1.0 / self.watts_per_lumen();
+        match self.kind {
+            LightKind::Sun { .. } => None,
+            LightKind::Spot { outer_angle_rad, blend, .. } => Some(self.power * per_watt * Self::spot_flux_fraction(outer_angle_rad, blend)),
+            _ => Some(self.power * per_watt),
+        }
+    }
+
+    /// Peak luminous intensity in candela (on-axis for Spot/Area, any direction for Point).
+    pub fn candela(&self) -> Option<f32> {
+        let per_watt = 1.0 / self.watts_per_lumen();
+        match self.kind {
+            LightKind::Sun { .. } => None,
+            LightKind::Point { .. } | LightKind::Spot { .. } => Some(self.power * per_watt / (4.0 * PI)),
+            LightKind::AreaRect { .. } | LightKind::AreaDisk { .. } => Some(self.power * per_watt / PI),
+        }
+    }
+
+    /// Set `power` so the light emits `lm` lumens (Sun: lux on a surface facing it).
+    pub fn set_lumens(&mut self, lm: f32) {
+        let w = lm.max(0.0) * self.watts_per_lumen();
+        self.power = match self.kind {
+            LightKind::Spot { outer_angle_rad, blend, .. } => w / Self::spot_flux_fraction(outer_angle_rad, blend).max(1e-6),
+            _ => w,
+        };
+    }
+
+    /// Set `power` so the peak luminous intensity is `cd` candela (Sun: lux on a surface facing it).
+    pub fn set_candela(&mut self, cd: f32) {
+        let w = cd.max(0.0) * self.watts_per_lumen();
+        self.power = match self.kind {
+            LightKind::Sun { .. } => w,
+            LightKind::Point { .. } | LightKind::Spot { .. } => w * 4.0 * PI,
+            LightKind::AreaRect { .. } | LightKind::AreaDisk { .. } => w * PI,
+        };
+    }
+
+    /// Set a Sun's `power` (W/m² irradiance) from illuminance in lux on a surface facing it.
+    pub fn set_lux(&mut self, lux: f32) {
+        self.power = lux.max(0.0) * self.watts_per_lumen();
     }
 
     /// Physical surface radiance (W/sr/m²) for Area lights or flux proxy for importance weighting.

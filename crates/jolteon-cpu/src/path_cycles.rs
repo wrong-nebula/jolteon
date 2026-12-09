@@ -151,7 +151,7 @@ impl LightSampler {
 
 /// Exact analytical ray intersection against AreaRect and AreaDisk lights (front-emitting side only).
 /// Returns `(light_idx, t, radiance, solid_angle_pdf)` for the closest hit strictly before `max_t`.
-fn intersect_area_lights(scene: &Scene, ray: &Ray, max_t: f32, primary: bool) -> Option<(usize, f32, Vec3, f32)> {
+pub(crate) fn intersect_area_lights(scene: &Scene, ray: &Ray, max_t: f32, primary: bool) -> Option<(usize, f32, Vec3, f32)> {
     let mut best: Option<(usize, f32, Vec3, f32)> = None;
     let mut best_t = max_t;
     for (li, light) in scene.lights.iter().enumerate() {
@@ -198,15 +198,15 @@ fn intersect_area_lights(scene: &Scene, ray: &Ray, max_t: f32, primary: bool) ->
     best
 }
 
-struct LightSample {
-    wi: Vec3,
-    dist: f32,
-    radiance: Vec3,
-    pdf: f32,
+pub(crate) struct LightSample {
+    pub(crate) wi: Vec3,
+    pub(crate) dist: f32,
+    pub(crate) radiance: Vec3,
+    pub(crate) pdf: f32,
     is_delta: bool,
 }
 
-fn sample_single_light(light: &Light, textures: &[jolteon_ir::Texture2D], pos: Vec3, u: Vec2) -> Option<LightSample> {
+pub(crate) fn sample_single_light(light: &Light, textures: &[jolteon_ir::Texture2D], pos: Vec3, u: Vec2) -> Option<LightSample> {
     match light.kind {
         LightKind::Sun { angular_diameter_rad } => {
             let dir = (-light.dir).normalize();
@@ -305,7 +305,7 @@ fn sample_single_light(light: &Light, textures: &[jolteon_ir::Texture2D], pos: V
 /// Fast shadow transmittance: uses instant early-exit `intersect_occluded` when scene has no glass/alpha-mask;
 /// steps cleanly through `LOBE_ALPHA_MASK` cutouts (100% transmittance) and transmissive glass attenuation.
 #[inline]
-fn trace_shadow_transmittance(
+pub(crate) fn trace_shadow_transmittance(
     scene: &Scene,
     bvh: &SceneBvh,
     has_transmissive: bool,
@@ -407,6 +407,45 @@ fn generate_camera_ray(
 /// Render using Cycles-Lite Path Tracing Mode (`BVH4`+WiVe+Woop + `ZSobol` + Light Tree + MIS + Adaptive).
 pub fn render_path_cycles(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &RenderConfig) -> RenderBuffers {
     render_path_cycles_with_mode(scene, bvh, env, cfg, MisMode::FullMis)
+}
+
+/// Path-traced radiance along arbitrary rays, sharing the renderer's light sampling and BSDFs.
+/// Used by the `incident()` meter to gather bounce light at a receptor.
+pub struct RadianceProbe<'a> {
+    scene: &'a Scene,
+    bvh: &'a SceneBvh,
+    env: &'a BakedEnv,
+    cfg: &'a RenderConfig,
+    light_sampler: LightSampler,
+    has_transmissive: bool,
+    has_alpha_mask: bool,
+}
+
+impl<'a> RadianceProbe<'a> {
+    pub fn new(scene: &'a Scene, bvh: &'a SceneBvh, env: &'a BakedEnv, cfg: &'a RenderConfig) -> Self {
+        let has_transmissive = scene
+            .materials
+            .iter()
+            .any(|m| (m.pbr.flags & LOBE_TRANSMISSION) != 0 && m.pbr.transmission_weight > 0.3);
+        let has_alpha_mask = scene.materials.iter().any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0)
+            || scene.objects.iter().any(|o| !o.casts_shadow);
+        Self { scene, bvh, env, cfg, light_sampler: LightSampler::build(&scene.lights), has_transmissive, has_alpha_mask }
+    }
+
+    pub fn has_transmissive(&self) -> bool { self.has_transmissive }
+    pub fn has_alpha_mask(&self) -> bool { self.has_alpha_mask }
+
+    /// Radiance arriving back along `ray` (sample `index` of a `2^log2_n` sequence).
+    pub fn radiance(&self, ray: Ray, index: u32, log2_n: u32) -> Vec3 {
+        let mut sampler = ZSobolSampler::new(0, 0, index, log2_n.min(12), self.cfg.seed);
+        let mut l_energy = vec![0.0f64; self.scene.lights.len()];
+        let (mut e_energy, mut sh_hits, mut sh_tests) = (0.0f64, 0u64, 0u64);
+        let (rad, _, _) = trace_path(
+            self.scene, self.bvh, self.env, &self.light_sampler, self.has_transmissive, self.has_alpha_mask,
+            ray, &mut sampler, self.cfg, MisMode::FullMis, &mut l_energy, &mut e_energy, &mut sh_hits, &mut sh_tests,
+        );
+        if rad.is_finite() { rad.max(Vec3::ZERO) } else { Vec3::ZERO }
+    }
 }
 
 /// Render Cycles-Lite Path Tracing with explicit MIS strategy (used by Veach MIS verification suite).
@@ -744,164 +783,176 @@ fn trace_path_band(
     let vol_max_d = scene.volume.effective_max_distance();
     let vol_g = scene.volume.clamped_anisotropy();
     let vol_albedo = scene.volume.clamped_color();
-    for bounce in 0..=max_bounces {
-        let mesh_hit = intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask);
-        let max_t = mesh_hit.as_ref().map(|h| h.t).unwrap_or(ray.t_max);
+    'bounces: for bounce in 0..=max_bounces {
+        // Trace one segment; a ray that crosses an analytic area light restarts past it.
+        let mesh_hit = 'segment: loop {
+            let mesh_hit = intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask);
+            let max_t = mesh_hit.as_ref().map(|h| h.t).unwrap_or(ray.t_max);
 
-        // Intersect analytical AreaRect/AreaDisk lights on secondary BSDF rays so MIS is exact & lossless.
-        let area_hit = if !scene.lights.is_empty() {
-            intersect_area_lights(scene, &ray, max_t, bounce == 0)
-        } else {
-            None
-        };
-        let best_t = area_hit.map(|(_, lt, _, _)| lt).unwrap_or(max_t);
+            // Intersect analytical AreaRect/AreaDisk lights on secondary BSDF rays so MIS is exact & lossless.
+            let area_hit = if !scene.lights.is_empty() {
+                intersect_area_lights(scene, &ray, max_t, bounce == 0)
+            } else {
+                None
+            };
+            let best_t = area_hit.map(|(_, lt, _, _)| lt).unwrap_or(max_t);
 
-        // Physically based world participating media:
-        // - Bounce 0: variance-reduced transmittance split (deterministic T on surface + truncated single-scatter NEE)
-        // - Bounce >= 1: full free-flight volumetric multi-scattering with Henyey-Greenstein phase sampling
-        if vol_active {
-            let t_seg = best_t.min(vol_max_d);
-            if bounce == 0 {
-                let tau_tot = scene.volume.optical_depth(ray.origin, ray.dir, t_seg);
-                let tr_seg = (-tau_tot).exp();
-                let scatter_w = 1.0 - tr_seg;
-                if scatter_w > 1e-6 {
-                    let u_eff = sampler.next_1d() * scatter_w;
-                    if let Some(t_vol) = scene.volume.sample_free_flight(ray.origin, ray.dir, t_seg, u_eff) {
-                        let p_vol = ray.at(t_vol);
-                        let mut v_thru = throughput * scatter_w;
-                        if scene.volume.emission.max_elem() > 0.0 {
-                            let em = v_thru * (scene.volume.emission / scene.volume.density.max(1e-6));
-                            radiance += clamp_indirect(em, 0);
-                        }
-                        v_thru *= vol_albedo;
+            // Physically based world participating media:
+            // - Bounce 0: variance-reduced transmittance split (deterministic T on surface + truncated single-scatter NEE)
+            // - Bounce >= 1: full free-flight volumetric multi-scattering with Henyey-Greenstein phase sampling
+            if vol_active {
+                let t_seg = best_t.min(vol_max_d);
+                if bounce == 0 {
+                    let tau_tot = scene.volume.optical_depth(ray.origin, ray.dir, t_seg);
+                    let tr_seg = (-tau_tot).exp();
+                    let scatter_w = 1.0 - tr_seg;
+                    if scatter_w > 1e-6 {
+                        let u_eff = sampler.next_1d() * scatter_w;
+                        if let Some(t_vol) = scene.volume.sample_free_flight(ray.origin, ray.dir, t_seg, u_eff) {
+                            let p_vol = ray.at(t_vol);
+                            let mut v_thru = throughput * scatter_w;
+                            if scene.volume.emission.max_elem() > 0.0 {
+                                let em = v_thru * (scene.volume.emission / scene.volume.density.max(1e-6));
+                                radiance += clamp_indirect(em, 0);
+                            }
+                            v_thru *= vol_albedo;
 
-                        if mis_mode != MisMode::BsdfOnly && !scene.lights.is_empty() && light_sampler.total_power > 0.0 {
-                            let (li, l_prob) = light_sampler.pick(sampler.next_1d());
-                            let u_l = sampler.next_2d();
-                            if let Some(ls) = sample_single_light(&scene.lights[li], &scene.textures, p_vol, u_l) {
-                                let phase = jolteon_ir::WorldVolume::eval_hg(ray.dir.dot(ls.wi), vol_g);
-                                let p_src = (ls.pdf * l_prob).max(1e-8);
-                                let unocc = v_thru * ls.radiance * (phase / p_src);
+                            if mis_mode != MisMode::BsdfOnly && !scene.lights.is_empty() && light_sampler.total_power > 0.0 {
+                                let (li, l_prob) = light_sampler.pick(sampler.next_1d());
+                                let u_l = sampler.next_2d();
+                                if let Some(ls) = sample_single_light(&scene.lights[li], &scene.textures, p_vol, u_l) {
+                                    let phase = jolteon_ir::WorldVolume::eval_hg(ray.dir.dot(ls.wi), vol_g);
+                                    let p_src = (ls.pdf * l_prob).max(1e-8);
+                                    let unocc = v_thru * ls.radiance * (phase / p_src);
+                                    if unocc.max_elem() > 1e-6 {
+                                        let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, p_vol, ls.wi, ls.dist);
+                                        if tr.max_elem() > 1e-4 {
+                                            let v_tr = (-scene.volume.optical_depth(p_vol, ls.wi, ls.dist.min(vol_max_d))).exp();
+                                            let c = clamp_indirect(unocc * tr * v_tr, 0);
+                                            radiance += c;
+                                            if band == 0 { l_energy[li] += c.luminance() as f64; }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if mis_mode != MisMode::BsdfOnly && env.total_weight > 0.0 {
+                                let (wi_e, env_rad, env_pdf) = env.sample(sampler.next_2d());
+                                let phase = jolteon_ir::WorldVolume::eval_hg(ray.dir.dot(wi_e), vol_g);
+                                let unocc = v_thru * env_rad * (phase / env_pdf.max(1e-8));
                                 if unocc.max_elem() > 1e-6 {
-                                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, p_vol, ls.wi, ls.dist);
+                                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, p_vol, wi_e, 1e6);
                                     if tr.max_elem() > 1e-4 {
-                                        let v_tr = (-scene.volume.optical_depth(p_vol, ls.wi, ls.dist.min(vol_max_d))).exp();
+                                        let v_tr = (-scene.volume.optical_depth(p_vol, wi_e, vol_max_d)).exp();
                                         let c = clamp_indirect(unocc * tr * v_tr, 0);
                                         radiance += c;
-                                        if band == 0 { l_energy[li] += c.luminance() as f64; }
+                                        if band == 0 { *e_energy += c.luminance() as f64; }
                                     }
                                 }
                             }
                         }
+                    }
+                    throughput *= tr_seg;
+                } else if let Some(t_vol) = scene.volume.sample_free_flight(ray.origin, ray.dir, t_seg, sampler.next_1d()) {
+                    let p_vol = ray.at(t_vol);
+                    if scene.volume.emission.max_elem() > 0.0 {
+                        let em = throughput * (scene.volume.emission / scene.volume.density.max(1e-6));
+                        radiance += clamp_indirect(em, bounce);
+                    }
+                    throughput *= vol_albedo;
 
-                        if mis_mode != MisMode::BsdfOnly && env.total_weight > 0.0 {
-                            let (wi_e, env_rad, env_pdf) = env.sample(sampler.next_2d());
-                            let phase = jolteon_ir::WorldVolume::eval_hg(ray.dir.dot(wi_e), vol_g);
-                            let unocc = v_thru * env_rad * (phase / env_pdf.max(1e-8));
+                    // Volumetric NEE: analytical lights
+                    if mis_mode != MisMode::BsdfOnly && !scene.lights.is_empty() && light_sampler.total_power > 0.0 {
+                        let (li, l_prob) = light_sampler.pick(sampler.next_1d());
+                        let u_l = sampler.next_2d();
+                        if let Some(ls) = sample_single_light(&scene.lights[li], &scene.textures, p_vol, u_l) {
+                            let phase = jolteon_ir::WorldVolume::eval_hg(ray.dir.dot(ls.wi), vol_g);
+                            let p_src = (ls.pdf * l_prob).max(1e-8);
+                            let unocc = throughput * ls.radiance * (phase / p_src);
                             if unocc.max_elem() > 1e-6 {
-                                let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, p_vol, wi_e, 1e6);
+                                let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, p_vol, ls.wi, ls.dist);
                                 if tr.max_elem() > 1e-4 {
-                                    let v_tr = (-scene.volume.optical_depth(p_vol, wi_e, vol_max_d)).exp();
-                                    let c = clamp_indirect(unocc * tr * v_tr, 0);
+                                    let v_tr = (-scene.volume.optical_depth(p_vol, ls.wi, ls.dist.min(vol_max_d))).exp();
+                                    let w_mis = if ls.is_delta || mis_mode == MisMode::NeeOnly {
+                                        1.0
+                                    } else {
+                                        power_heuristic(p_src, phase)
+                                    };
+                                    let c = clamp_indirect(unocc * tr * (v_tr * w_mis), bounce);
                                     radiance += c;
-                                    if band == 0 { *e_energy += c.luminance() as f64; }
+                                    if band == 0 { l_energy[li] += c.luminance() as f64; }
                                 }
                             }
                         }
                     }
-                }
-                throughput *= tr_seg;
-            } else if let Some(t_vol) = scene.volume.sample_free_flight(ray.origin, ray.dir, t_seg, sampler.next_1d()) {
-                let p_vol = ray.at(t_vol);
-                if scene.volume.emission.max_elem() > 0.0 {
-                    let em = throughput * (scene.volume.emission / scene.volume.density.max(1e-6));
-                    radiance += clamp_indirect(em, bounce);
-                }
-                throughput *= vol_albedo;
 
-                // Volumetric NEE: analytical lights
-                if mis_mode != MisMode::BsdfOnly && !scene.lights.is_empty() && light_sampler.total_power > 0.0 {
-                    let (li, l_prob) = light_sampler.pick(sampler.next_1d());
-                    let u_l = sampler.next_2d();
-                    if let Some(ls) = sample_single_light(&scene.lights[li], &scene.textures, p_vol, u_l) {
-                        let phase = jolteon_ir::WorldVolume::eval_hg(ray.dir.dot(ls.wi), vol_g);
-                        let p_src = (ls.pdf * l_prob).max(1e-8);
-                        let unocc = throughput * ls.radiance * (phase / p_src);
+                    // Volumetric NEE: environment 2D CDF
+                    if mis_mode != MisMode::BsdfOnly && env.total_weight > 0.0 {
+                        let (wi_e, env_rad, env_pdf) = env.sample(sampler.next_2d());
+                        let phase = jolteon_ir::WorldVolume::eval_hg(ray.dir.dot(wi_e), vol_g);
+                        let unocc = throughput * env_rad * (phase / env_pdf.max(1e-8));
                         if unocc.max_elem() > 1e-6 {
-                            let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, p_vol, ls.wi, ls.dist);
+                            let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, p_vol, wi_e, 1e6);
                             if tr.max_elem() > 1e-4 {
-                                let v_tr = (-scene.volume.optical_depth(p_vol, ls.wi, ls.dist.min(vol_max_d))).exp();
-                                let w_mis = if ls.is_delta || mis_mode == MisMode::NeeOnly {
+                                let v_tr = (-scene.volume.optical_depth(p_vol, wi_e, vol_max_d)).exp();
+                                let w_mis = if mis_mode == MisMode::NeeOnly {
                                     1.0
                                 } else {
-                                    power_heuristic(p_src, phase)
+                                    power_heuristic(env_pdf, phase)
                                 };
                                 let c = clamp_indirect(unocc * tr * (v_tr * w_mis), bounce);
                                 radiance += c;
-                                if band == 0 { l_energy[li] += c.luminance() as f64; }
+                                if band == 0 { *e_energy += c.luminance() as f64; }
                             }
                         }
                     }
-                }
 
-                // Volumetric NEE: environment 2D CDF
-                if mis_mode != MisMode::BsdfOnly && env.total_weight > 0.0 {
-                    let (wi_e, env_rad, env_pdf) = env.sample(sampler.next_2d());
-                    let phase = jolteon_ir::WorldVolume::eval_hg(ray.dir.dot(wi_e), vol_g);
-                    let unocc = throughput * env_rad * (phase / env_pdf.max(1e-8));
-                    if unocc.max_elem() > 1e-6 {
-                        let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, p_vol, wi_e, 1e6);
-                        if tr.max_elem() > 1e-4 {
-                            let v_tr = (-scene.volume.optical_depth(p_vol, wi_e, vol_max_d)).exp();
-                            let w_mis = if mis_mode == MisMode::NeeOnly {
-                                1.0
-                            } else {
-                                power_heuristic(env_pdf, phase)
-                            };
-                            let c = clamp_indirect(unocc * tr * (v_tr * w_mis), bounce);
-                            radiance += c;
-                            if band == 0 { *e_energy += c.luminance() as f64; }
+                    if bounce == max_bounces { break 'bounces; }
+                    let old_d = ray.dir;
+                    let wi_v = jolteon_ir::WorldVolume::sample_hg(old_d, vol_g, sampler.next_2d());
+                    last_bsdf_pdf = jolteon_ir::WorldVolume::eval_hg(old_d.dot(wi_v), vol_g).max(1e-5);
+                    last_was_delta = false;
+                    if bounce >= 2 {
+                        let p_survive = throughput.max_elem().clamp(0.05, 0.95);
+                        if sampler.next_1d() > p_survive { break 'bounces; }
+                        throughput *= 1.0 / p_survive;
+                    }
+                    ray = Ray::new(p_vol, wi_v, 1e-4, 1e6);
+                    continue 'bounces;
+                }
+            }
+
+            if let Some((li, lt, l_rad, l_pdf_sa)) = area_hit {
+                let w_mis = match mis_mode {
+                    MisMode::NeeOnly => if last_was_delta { 1.0 } else { 0.0 },
+                    MisMode::BsdfOnly => 1.0,
+                    MisMode::FullMis => {
+                        if last_was_delta {
+                            1.0
+                        } else {
+                            let p_light = l_pdf_sa * light_sampler.prob(li) * (m_cand as f32);
+                            power_heuristic(last_bsdf_pdf, p_light)
                         }
                     }
+                };
+                if w_mis > 0.0 {
+                    let contrib = throughput * l_rad * w_mis;
+                    let clamped = clamp_indirect(contrib, bounce);
+                    radiance += clamped;
+                    if band == 0 { l_energy[li] += clamped.luminance() as f64; }
                 }
-
-                if bounce == max_bounces { break; }
-                let old_d = ray.dir;
-                let wi_v = jolteon_ir::WorldVolume::sample_hg(old_d, vol_g, sampler.next_2d());
-                last_bsdf_pdf = jolteon_ir::WorldVolume::eval_hg(old_d.dot(wi_v), vol_g).max(1e-5);
-                last_was_delta = false;
-                if bounce >= 2 {
-                    let p_survive = throughput.max_elem().clamp(0.05, 0.95);
-                    if sampler.next_1d() > p_survive { break; }
-                    throughput *= 1.0 / p_survive;
+                // Analytic lights are transparent, as for shadow rays and in Cycles X: the path goes
+                // on past the light within the same bounce. A mesh-backed light ends the path, since
+                // its mesh is the surface the ray would hit next.
+                if scene.lights[li].mesh_emitter {
+                    return (radiance, 1.0, primary_info);
                 }
-                ray = Ray::new(p_vol, wi_v, 1e-4, 1e6);
-                continue;
+                ray = Ray::new(ray.at(lt), ray.dir, 1e-4, (ray.t_max - lt).max(2e-4));
+                continue 'segment;
             }
-        }
+            break mesh_hit;
+        };
 
-        if let Some((li, _lt, l_rad, l_pdf_sa)) = area_hit {
-            let w_mis = match mis_mode {
-                MisMode::NeeOnly => if last_was_delta { 1.0 } else { 0.0 },
-                MisMode::BsdfOnly => 1.0,
-                MisMode::FullMis => {
-                    if last_was_delta {
-                        1.0
-                    } else {
-                        let p_light = l_pdf_sa * light_sampler.prob(li) * (m_cand as f32);
-                        power_heuristic(last_bsdf_pdf, p_light)
-                    }
-                }
-            };
-            if w_mis > 0.0 {
-                let contrib = throughput * l_rad * w_mis;
-                let clamped = clamp_indirect(contrib, bounce);
-                radiance += clamped;
-                if band == 0 { l_energy[li] += clamped.luminance() as f64; }
-            }
-            return (radiance, 1.0, primary_info);
-        }
 
         let Some(hit) = mesh_hit else {
             let env_rad = if bounce == 0 { env.eval_background(ray.dir) } else { env.eval_dir(ray.dir) };

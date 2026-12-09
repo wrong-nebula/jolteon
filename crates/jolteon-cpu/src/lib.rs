@@ -20,6 +20,7 @@ pub mod jpeg;
 pub mod loaders;
 pub mod oracle;
 pub mod path_cycles;
+pub mod photometry;
 pub mod postfx;
 pub mod realtime;
 pub mod sampler;
