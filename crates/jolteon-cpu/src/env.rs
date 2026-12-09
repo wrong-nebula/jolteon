@@ -15,7 +15,9 @@ pub struct BakedEnv {
     pub sh_l2: [Vec3; 9],
     /// 5-mip prefiltered specular equirectangular pyramid (`roughness` levels 0.0..1.0).
     pub spec_mips: Vec<(usize, usize, Vec<Vec3>)>,
-    /// 2D Piecewise-Constant CDF for importance sampling (`L * sin(theta)`).
+    /// 2D piecewise-constant CDF for importance sampling, weighted by `L · sin_band(y)` where
+    /// `sin_band(y)` is the mean of `sin θ` over row `y`. Each texel's weight is then exactly
+    /// proportional to its luminance times its solid angle.
     pub row_cdf: Vec<f32>,
     pub cond_cdf: Vec<f32>,
     pub total_weight: f32,
@@ -119,15 +121,14 @@ impl BakedEnv {
         let (sh_w, sh_h, ref sh_pix) = spec_mips[0];
         let sh_l2 = bake_sh_l2(sh_w, sh_h, sh_pix, rotation_rad);
 
-        // 3. Build 2D Piecewise-Constant CDF weighted by L * sin(theta)
+        // 3. Build 2D Piecewise-Constant CDF weighted by L * (mean sin(theta) over the row)
         let mut row_cdf = vec![0.0f32; height];
         let mut cond_cdf = vec![0.0f32; width * height];
         let mut row_sums = vec![0.0f32; height];
         let cond_ptr = cond_cdf.as_mut_ptr() as usize;
         let sums_ptr = row_sums.as_mut_ptr() as usize;
         crate::sampler::parallel_for_chunks(height, |y| {
-            let theta = ((y as f32 + 0.5) / height as f32) * PI;
-            let sin_t = theta.sin().max(1e-5);
+            let sin_t = row_mean_sin(y, height);
             // SAFETY: Each row `y` writes disjoint `[y*width .. (y+1)*width)` and `row_sums[y]`.
             let row_out = unsafe {
                 std::slice::from_raw_parts_mut((cond_ptr as *mut f32).add(y * width), width)
@@ -265,19 +266,20 @@ impl BakedEnv {
             let d = crate::sampler::sample_uniform_sphere(u);
             return (d, Vec3::ZERO, 1.0 / (4.0 * PI));
         }
-        let y = self.row_cdf.partition_point(|&v| v < u.y).min(self.height - 1);
+        let (y, fy) = pick_bin(&self.row_cdf, u.y);
         let row = &self.cond_cdf[y * self.width..(y + 1) * self.width];
-        let x = row.partition_point(|&v| v < u.x).min(self.width - 1);
+        let (x, fx) = pick_bin(row, u.x);
 
-        let u_coord = (x as f32 + 0.5) / self.width as f32;
-        let v_coord = (y as f32 + 0.5) / self.height as f32;
-        let phi = u_coord * TAU - self.rotation_rad;
-        let theta = v_coord * PI;
-        let sin_t = theta.sin().max(1e-5);
-        let dir = Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), theta.cos()).normalize();
-        let rad = self.pixels[y * self.width + x];
-        let pdf = (rad.luminance().max(1e-5) / self.total_weight)
-            * ((self.width * self.height) as f32 / (2.0 * PI * PI));
+        // A uniform point in the texel's solid angle: uniform in `phi` and in `cos(theta)`.
+        let phi = (x as f32 + fx) / self.width as f32 * TAU - self.rotation_rad;
+        let (cos0, cos1) = row_cos_bounds(y, self.height);
+        let cos_t = (cos0 + (cos1 - cos0) * fy).clamp(-1.0, 1.0);
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let dir = Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t);
+        // Radiance as BSDF-sampled rays see it, so both MIS strategies estimate the same integral.
+        let rad = self.eval_dir(dir);
+        let lum = self.pixels[y * self.width + x].luminance().max(1e-5);
+        let pdf = (lum / self.total_weight) * ((self.width * self.height) as f32 / (2.0 * PI * PI));
         (dir, rad, pdf.max(1e-6))
     }
 
@@ -291,6 +293,32 @@ impl BakedEnv {
         let lum = self.pixels[y * self.width + x].luminance().max(1e-5);
         ((lum / self.total_weight) * ((self.width * self.height) as f32 / (2.0 * PI * PI))).max(1e-6)
     }
+}
+
+/// `cos(theta)` at the top and bottom edges of equirectangular row `y`.
+#[inline]
+fn row_cos_bounds(y: usize, height: usize) -> (f32, f32) {
+    let step = PI / height as f32;
+    ((y as f32 * step).cos(), ((y + 1) as f32 * step).cos())
+}
+
+/// Mean of `sin(theta)` over row `y`, so `(2π / w) · (π / h) · row_mean_sin` is a texel's exact
+/// solid angle.
+#[inline]
+fn row_mean_sin(y: usize, height: usize) -> f32 {
+    let (cos0, cos1) = row_cos_bounds(y, height);
+    ((cos0 - cos1) / (PI / height as f32)).max(1e-7)
+}
+
+/// Pick the bin of a normalized CDF holding `u`, and return `u`'s position within it in `[0, 1)`
+/// so the same random number also places the sample inside the bin.
+#[inline]
+fn pick_bin(cdf: &[f32], u: f32) -> (usize, f32) {
+    let i = cdf.partition_point(|&v| v < u).min(cdf.len() - 1);
+    let lo = if i == 0 { 0.0 } else { cdf[i - 1] };
+    let width = cdf[i] - lo;
+    let f = if width > 0.0 { (u - lo) / width } else { 0.5 };
+    (i, f.clamp(0.0, 0.999_999))
 }
 
 #[inline]

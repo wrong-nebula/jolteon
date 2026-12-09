@@ -98,6 +98,9 @@ pub struct SurfacePoint {
     pub baked_ao: f32,
     pub opacity: f32,
     pub flags: u32,
+    /// `true` when the ray arrived on the side the geometric normal faces. Sets the refraction
+    /// direction (`1 → ior` or `ior → 1`) and the lobe selection weights.
+    pub front_face: bool,
 }
 
 impl SurfacePoint {
@@ -309,6 +312,7 @@ impl SurfacePoint {
             baked_ao: baked_ao.clamp(0.05, 1.0),
             opacity: opacity.clamp(0.0, 1.0),
             flags,
+            front_face,
         }
     }
 
@@ -587,9 +591,15 @@ pub fn sample_ggx_vndf(wo: Vec3, ax: f32, ay: f32, u: Vec2) -> Vec3 {
 }
 
 /// Evaluate complete OpenPBR v1.1.2 BRDF `f(wo, wi)` in world space (returns `f`, NOT multiplied by cos_theta).
+///
+/// For `wi` on the far side of the surface it returns the rough transmission BTDF (zero for
+/// smooth glass, which `sample_bsdf` reports as a delta lobe).
 pub fn eval_bsdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> Vec3 {
     let wo = sp.onb.to_local(wo_w);
     let wi = sp.onb.to_local(wi_w);
+    if wo.z > 1e-5 && wi.z < -1e-5 {
+        return eval_rough_transmission(sp, wo, wi).map_or(Vec3::ZERO, |t| t.f);
+    }
     if wo.z <= 1e-5 || wi.z <= 1e-5 {
         return Vec3::ZERO;
     }
@@ -760,9 +770,12 @@ pub struct BsdfSample {
 pub fn eval_bsdf_pdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> f32 {
     let wo = sp.onb.to_local(wo_w);
     let wi = sp.onb.to_local(wi_w);
+    if wo.z > 1e-5 && wi.z < -1e-5 {
+        return eval_rough_transmission(sp, wo, wi).map_or(0.0, |t| t.pdf);
+    }
     if wo.z <= 1e-5 || wi.z <= 1e-5 { return 0.0; }
 
-    let (w_coat, w_spec, w_diff, _w_trans) = lobe_weights(sp, wo.z, true);
+    let (w_coat, w_spec, w_diff, _w_trans) = lobe_weights(sp, wo.z, sp.front_face);
     let h = (wo + wi).normalize();
 
     let pdf_spec = ggx_d(h, sp.alpha_x, sp.alpha_y) * ggx_g1(wo, sp.alpha_x, sp.alpha_y) / (4.0 * wo.z).max(1e-6);
@@ -776,6 +789,85 @@ pub fn eval_bsdf_pdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> f32 {
     pdf.max(1e-8)
 }
 
+/// Below this roughness, transmission is sampled as a delta lobe and has no `eval_bsdf` value.
+pub(crate) const ROUGH_TRANSMISSION_MIN: f32 = 0.04;
+
+/// Rough transmission value for one direction pair: the BTDF `f` and the full mixture pdf
+/// (lobe-selection probability × solid-angle density), so `f · |cos θi| / pdf` equals the weight
+/// `sample_bsdf` returns for the same sample.
+struct TransmissionEval {
+    f: Vec3,
+    pdf: f32,
+}
+
+/// `(1 - coat) · (1 - metal) · transmission_weight · tint`: the factor every transmitted sample
+/// carries, shared by `sample_bsdf` and `eval_rough_transmission`.
+#[inline]
+fn transmission_scale(sp: &SurfacePoint, w_coat: f32) -> Vec3 {
+    let tint = if sp.transmission_depth > 0.0 { Vec3::ONE } else { sp.transmission_color };
+    tint * ((1.0 - w_coat) * (1.0 - sp.metalness) * sp.transmission_weight)
+}
+
+/// Relative IOR pair for refraction from the side `wo` is on. A thin-walled sheet has air on both
+/// sides, so it always enters from air and never totally internally reflects.
+#[inline]
+fn refraction_etas(sp: &SurfacePoint) -> (f32, f32) {
+    if sp.front_face || sp.thin_walled { (1.0, sp.ior) } else { (sp.ior, 1.0) }
+}
+
+/// Rough transmission in the local frame, `wo.z > 0 > wi.z`.
+///
+/// Solid glass uses the Walter et al. (2007) microfacet BTDF with visible-normal sampling, so the
+/// sample weight is `(1 - F) · G2 / G1`. Like the sampler, it omits the `1/η²` radiance scaling.
+/// Thin-walled glass transmits the microfacet reflection mirrored through the surface plane, so a
+/// sheet blurs like a reflection of the same roughness and returns `-wo` when smooth.
+fn eval_rough_transmission(sp: &SurfacePoint, wo: Vec3, wi: Vec3) -> Option<TransmissionEval> {
+    if (sp.flags & LOBE_TRANSMISSION) == 0 || sp.roughness < ROUGH_TRANSMISSION_MIN {
+        return None;
+    }
+    let (w_coat, _, _, w_trans) = lobe_weights(sp, wo.z, sp.front_face);
+    if w_trans <= 1e-4 {
+        return None;
+    }
+    let scale = transmission_scale(sp, w_coat);
+    let (ax, ay) = (sp.alpha_x, sp.alpha_y);
+    let wi_up = Vec3::new(wi.x, wi.y, -wi.z);
+    if sp.thin_walled {
+        let h = (wo + wi_up).normalize();
+        let cos_oh = wo.dot(h);
+        if h.z <= 0.0 || cos_oh <= 1e-6 {
+            return None;
+        }
+        let d = ggx_d(h, ax, ay);
+        let fresnel = fresnel_dielectric(cos_oh, 1.0, sp.ior);
+        let f = scale * ((1.0 - fresnel) * d * ggx_g2(wo, wi_up, ax, ay) / (4.0 * wo.z * wi_up.z).max(1e-7));
+        let pdf = w_trans * ggx_g1(wo, ax, ay) * d / (4.0 * wo.z).max(1e-7);
+        return Some(TransmissionEval { f, pdf });
+    }
+    let (eta_i, eta_t) = refraction_etas(sp);
+    let eta = eta_i / eta_t;
+    // Generalized half vector, oriented to the `wo` side.
+    let mut h = (wo * eta_i + wi * eta_t).normalize() * -1.0;
+    if h.z < 0.0 {
+        h = -h;
+    }
+    let cos_oh = wo.dot(h);
+    let cos_ih = wi.dot(h);
+    if cos_oh <= 1e-6 || cos_ih >= -1e-6 {
+        return None;
+    }
+    let denom = eta * cos_oh + cos_ih;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let d = ggx_d(h, ax, ay);
+    let jacobian = -cos_ih / (denom * denom);
+    let fresnel = fresnel_dielectric(cos_oh, eta_i, eta_t);
+    let f = scale * ((1.0 - fresnel) * d * ggx_g2(wo, wi_up, ax, ay) * cos_oh * jacobian / (wo.z * wi_up.z).max(1e-7));
+    let pdf = w_trans * ggx_g1(wo, ax, ay) * d * cos_oh * jacobian / wo.z;
+    Some(TransmissionEval { f, pdf })
+}
+
 #[inline]
 fn lobe_weights(sp: &SurfacePoint, nov: f32, front_face: bool) -> (f32, f32, f32, f32) {
     let f_coat = if (sp.flags & LOBE_COAT) != 0 {
@@ -784,7 +876,7 @@ fn lobe_weights(sp: &SurfacePoint, nov: f32, front_face: bool) -> (f32, f32, f32
         0.0
     };
     let rem = 1.0 - f_coat;
-    let (eta_i, eta_t) = if front_face { (1.0, sp.ior) } else { (sp.ior, 1.0) };
+    let (eta_i, eta_t) = if front_face || sp.thin_walled { (1.0, sp.ior) } else { (sp.ior, 1.0) };
     let f_diel = fresnel_dielectric(nov, eta_i, eta_t) * sp.specular_weight;
     let w_metal = sp.metalness;
     let w_diel = 1.0 - w_metal;
@@ -814,26 +906,22 @@ pub fn sample_bsdf(sp: &SurfacePoint, wo_w: Vec3, u_lobe: f32, u: Vec2, front_fa
 
     // 1. Transmission (refraction / thin-walled glass)
     if u_lobe >= w_coat + w_spec + w_diff && w_trans > 1e-4 {
-        let (eta_i, eta_t) = if front_face { (1.0, sp.ior) } else { (sp.ior, 1.0) };
+        let (eta_i, eta_t) = refraction_etas(sp);
         let eta = eta_i / eta_t;
-        let h = if sp.roughness < 0.04 {
-            Vec3::Z
-        } else {
-            sample_ggx_vndf(wo, sp.alpha_x, sp.alpha_y, u)
-        };
+        let rough = sp.roughness >= ROUGH_TRANSMISSION_MIN;
+        let h = if rough { sample_ggx_vndf(wo, sp.alpha_x, sp.alpha_y, u) } else { Vec3::Z };
         let cos_i = wo.dot(h).clamp(0.0, 1.0);
-        let f_micro = fresnel_dielectric(cos_i, eta_i, eta_t);
-        let rem = 1.0 - w_coat;
-        let w_diel = 1.0 - sp.metalness;
-        let (wi_local, g2_g1) = if sp.thin_walled {
-            let pert = if sp.roughness > 0.04 { (h - Vec3::Z) * sp.roughness } else { Vec3::ZERO };
-            ((-wo + pert).normalize(), 1.0f32)
+        let wi_local = if sp.thin_walled {
+            // Microfacet reflection mirrored through the sheet (`-wo` when smooth).
+            let r = (-wo).reflect(h).normalize();
+            if r.z <= 1e-5 { return None; }
+            Vec3::new(r.x, r.y, -r.z)
         } else {
             let sin2_t = eta * eta * (1.0 - cos_i * cos_i).max(0.0);
             if sin2_t >= 1.0 {
                 // Total internal reflection
                 let r_local = (-wo).reflect(h).normalize();
-                let tir_w = (rem * w_diel * sp.transmission_weight / w_trans.max(1e-5)).min(4.0);
+                let tir_w = ((1.0 - w_coat) * (1.0 - sp.metalness) * sp.transmission_weight / w_trans.max(1e-5)).min(4.0);
                 return Some(BsdfSample {
                     wi: sp.onb.to_world(r_local),
                     weight: Vec3::splat(tir_w),
@@ -843,21 +931,37 @@ pub fn sample_bsdf(sp: &SurfacePoint, wo_w: Vec3, u_lobe: f32, u: Vec2, front_fa
                 });
             }
             let cos_t = (1.0 - sin2_t).sqrt();
-            let refr = (h * (eta * cos_i - cos_t) - wo * eta).normalize();
-            let g = if sp.roughness < 0.04 { 1.0 } else { ggx_g2_over_g1(wo, -refr, sp.alpha_x, sp.alpha_y) };
-            (refr, g)
+            (h * (eta * cos_i - cos_t) - wo * eta).normalize()
         };
-        let trans_num = rem * w_diel * sp.transmission_weight * (1.0 - f_micro) * g2_g1;
+        if wi_local.z >= -1e-5 { return None; }
+
+        if rough {
+            // Weight and pdf come from the same evaluation NEE uses, so MIS stays consistent.
+            let t = eval_rough_transmission(sp, wo, wi_local)?;
+            if t.pdf <= 1e-7 { return None; }
+            let weight = t.f * (-wi_local.z / t.pdf);
+            if !weight.is_finite() { return None; }
+            return Some(BsdfSample {
+                wi: sp.onb.to_world(wi_local),
+                weight: weight.max(Vec3::ZERO),
+                pdf: t.pdf,
+                is_delta: false,
+                is_transmission: true,
+            });
+        }
+
+        let f_micro = fresnel_dielectric(cos_i, eta_i, eta_t);
+        let tint = if sp.transmission_depth > 0.0 { Vec3::ONE } else { sp.transmission_color };
+        let trans_num = (1.0 - w_coat) * (1.0 - sp.metalness) * sp.transmission_weight * (1.0 - f_micro);
         return Some(BsdfSample {
             wi: sp.onb.to_world(wi_local),
-            weight: (if sp.transmission_depth > 0.0 { Vec3::ONE } else { sp.transmission_color }) * (trans_num / w_trans.max(1e-5)).min(4.0),
+            weight: tint * (trans_num / w_trans.max(1e-5)).min(4.0),
             pdf: w_trans,
-            is_delta: sp.roughness < 0.06,
+            is_delta: true,
             is_transmission: true,
         });
     }
 
-    // 2. Reflection lobes (Clearcoat / Specular GGX / EON Diffuse)
     let (wi_local, is_delta) = if u_lobe < w_coat {
         let ca = sp.coat_roughness * sp.coat_roughness;
         let h = sample_ggx_vndf(wo, ca, ca, u);
