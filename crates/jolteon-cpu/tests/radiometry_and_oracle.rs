@@ -863,6 +863,17 @@ fn test_bsdf_sample_weight_matches_eval_over_pdf() {
     p.specular_roughness = 0.3;
     p.transmission_weight = 1.0;
     cases.push(("rough_glass_reflection", p));
+    let mut p = OpenPbrParams::default();
+    p.base_color = [0.9, 0.9, 0.9];
+    p.base_metalness = 1.0;
+    p.specular_roughness = 0.02;
+    cases.push(("near_mirror_conductor", p));
+    let mut p = OpenPbrParams::default();
+    p.base_color = [0.3, 0.4, 0.5];
+    p.specular_roughness = 0.5;
+    p.coat_weight = 1.0;
+    p.coat_roughness = 0.02;
+    cases.push(("near_mirror_clearcoat", p));
 
     let mut failures = Vec::new();
     for (ci, (name, pbr)) in cases.iter().enumerate() {
@@ -1255,4 +1266,69 @@ fn test_studio_environment_agrees_across_mis_modes() {
     let alpha = 0.01 / 2.0;
     assert_means_agree("studio_env[NeeOnly vs BsdfOnly]", &nee, &bsdf, alpha, 0.02);
     assert_means_agree("studio_env[FullMis vs BsdfOnly]", &mis, &bsdf, alpha, 0.02);
+}
+
+/// A small area light reflected in a near-mirror surface (`roughness < 0.04` or
+/// `coat_roughness < 0.04`). Because GGX reflection is always continuous (roughness clamped to
+/// `>= 0.015`) and evaluated by `eval_bsdf` during NEE, flagging the sampled reflection as delta
+/// makes `FullMis` add the BSDF hit at weight 1 on top of NEE, double-counting the light.
+#[test]
+fn test_near_mirror_reflection_agrees_across_mis_modes() {
+    let mut conductor = OpenPbrParams::default();
+    conductor.base_color = [0.9, 0.9, 0.9];
+    conductor.base_metalness = 1.0;
+    conductor.specular_roughness = 0.03;
+    conductor.recompute_flags();
+
+    let mut clearcoat = OpenPbrParams::default();
+    clearcoat.base_color = [0.4, 0.4, 0.4];
+    clearcoat.base_metalness = 0.0;
+    clearcoat.specular_weight = 0.0;
+    clearcoat.specular_roughness = 0.5;
+    clearcoat.coat_weight = 1.0;
+    clearcoat.coat_roughness = 0.03;
+    clearcoat.recompute_flags();
+
+    // Small area light on the mirror direction (0, 5, 5) from the origin: its solid-angle PDF is
+    // comparable to the roughness=0.03 GGX peak so NEE and BSDF both carry significant MIS weight.
+    let cases = [
+        ("near_mirror_conductor", conductor, 0.02f32, 2000.0f32),
+        ("near_mirror_clearcoat", clearcoat, 0.06f32, 5000.0f32),
+    ];
+    let alpha = 0.01 / (cases.len() * 2) as f64;
+    for (ci, (name, pbr, light_size, power)) in cases.iter().enumerate() {
+        let mut scene = Scene::default();
+        scene.env.preset = EnvPreset::Solid(Vec3::ZERO);
+        let m = scene.add_mesh(make_plane("mirror", 6.0));
+        let mat = scene.add_material(Material::from_pbr(*name, *pbr));
+        let mut obj = SceneObject::new(0, "mirror", m);
+        obj.material_override = Some(mat);
+        scene.add_object(obj);
+        scene.lights.push(Light::area_rect(
+            "small_lamp",
+            Vec3::new(0.0, 5.0, 5.0),
+            Vec3::ZERO,
+            *light_size,
+            *light_size,
+            Vec3::ONE,
+            *power,
+        ));
+        scene.camera.pos = Vec3::new(0.0, -1.5, 1.5);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.fov_y_deg = 0.12;
+
+        let bvh = SceneBvh::build(&scene, false, 0);
+        let env = BakedEnv::build(&scene.env);
+        let render = |mode: MisMode, seed: u32| {
+            let cfg = unbiased_path_cfg(16, 16, 512, 2, seed);
+            grey_mean(&render_path_cycles_with_mode(&scene, &bvh, &env, &cfg, mode))
+        };
+        let mis = render(MisMode::FullMis, 601 + ci as u32 * 3);
+        let nee = render(MisMode::NeeOnly, 602 + ci as u32 * 3);
+        let bsdf = render(MisMode::BsdfOnly, 603 + ci as u32 * 3);
+        let (m_mis, _) = mean_and_se(&mis);
+        assert!(m_mis > 0.05, "{name}: expected visible reflection of area light, got mean {m_mis:.4}");
+        assert_means_agree(&format!("{name}[NeeOnly vs FullMis]"), &nee, &mis, alpha, 0.02);
+        assert_means_agree(&format!("{name}[BsdfOnly vs FullMis]"), &bsdf, &mis, alpha, 0.02);
+    }
 }

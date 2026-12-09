@@ -99,9 +99,14 @@ pub enum MisMode {
 
 #[inline(always)]
 fn power_heuristic(pdf_a: f32, pdf_b: f32) -> f32 {
-    let a2 = pdf_a * pdf_a;
-    let b2 = pdf_b * pdf_b;
-    a2 / (a2 + b2).max(1e-12)
+    let m = pdf_a.max(pdf_b);
+    if m <= 0.0 {
+        return 0.0;
+    }
+    let ra = pdf_a / m;
+    let rb = pdf_b / m;
+    let a2 = ra * ra;
+    a2 / (a2 + rb * rb)
 }
 
 /// Light table for fast direct light sampling (CDF + Local RIS M=4 for many lights).

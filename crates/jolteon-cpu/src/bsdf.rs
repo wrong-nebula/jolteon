@@ -962,15 +962,18 @@ pub fn sample_bsdf(sp: &SurfacePoint, wo_w: Vec3, u_lobe: f32, u: Vec2, front_fa
         });
     }
 
-    let (wi_local, is_delta) = if u_lobe < w_coat {
+    // Reflection always uses continuous GGX VNDF (`roughness >= 0.015`, `alpha >= 0.0004`) with a
+    // matching `eval_bsdf` / `eval_bsdf_pdf`, so it is never a delta lobe; flagging it delta would
+    // make MIS double-count lights already evaluated by NEE.
+    let wi_local = if u_lobe < w_coat {
         let ca = sp.coat_roughness * sp.coat_roughness;
         let h = sample_ggx_vndf(wo, ca, ca, u);
-        ((-wo).reflect(h).normalize(), sp.coat_roughness < 0.04)
+        (-wo).reflect(h).normalize()
     } else if u_lobe < w_coat + w_spec {
         let h = sample_ggx_vndf(wo, sp.alpha_x, sp.alpha_y, u);
-        ((-wo).reflect(h).normalize(), sp.roughness < 0.04)
+        (-wo).reflect(h).normalize()
     } else {
-        (crate::sampler::sample_cosine_hemisphere(u), false)
+        crate::sampler::sample_cosine_hemisphere(u)
     };
 
     if wi_local.z <= 1e-5 { return None; }
@@ -986,7 +989,7 @@ pub fn sample_bsdf(sp: &SurfacePoint, wo_w: Vec3, u_lobe: f32, u: Vec2, front_fa
         wi: wi_w,
         weight: w_raw.max(Vec3::ZERO),
         pdf,
-        is_delta,
+        is_delta: false,
         is_transmission: false,
     })
 }

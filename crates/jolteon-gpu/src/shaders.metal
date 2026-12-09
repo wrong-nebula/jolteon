@@ -158,6 +158,12 @@ inline float rng_f32(thread uint& state) {
     return float(pcg_next(state) >> 8u) * (1.0f / 16777216.0f);
 }
 
+inline float2 rng_f32_2(thread uint& state) {
+    float x = rng_f32(state);
+    float y = rng_f32(state);
+    return float2(x, y);
+}
+
 inline uint hash_u32(uint x) {
     x ^= x >> 16u;
     x *= 0x7feb352du;
@@ -962,8 +968,114 @@ inline float fresnel_schlick_s(float cos_t, float f0) {
     return f0 + (1.0f - f0) * (om2 * om2 * om);
 }
 
+inline float fresnel_dielectric_gpu(float cos_i, float eta_i, float eta_t) {
+    float ci = clamp(cos_i, -1.0f, 1.0f);
+    float ei = (ci < 0.0f) ? eta_t : eta_i;
+    float et = (ci < 0.0f) ? eta_i : eta_t;
+    ci = abs(ci);
+    float sin_i2 = max(1.0f - ci * ci, 0.0f);
+    float e = ei / et;
+    float sin_t2 = e * e * sin_i2;
+    if (sin_t2 >= 1.0f) return 1.0f;
+    float ct = sqrt(max(1.0f - sin_t2, 0.0f));
+    float r_parl = (et * ci - ei * ct) / max(et * ci + ei * ct, 1e-6f);
+    float r_perp = (ei * ci - et * ct) / max(ei * ci + et * ct, 1e-6f);
+    return 0.5f * (r_parl * r_parl + r_perp * r_perp);
+}
+
+inline float ggx_d_iso(float3 n, float3 h, float a) {
+    float ndh = max(dot(n, h), 0.0f);
+    float3 c = cross(n, h);
+    float sin2 = dot(c, c);
+    float a2 = a * a;
+    float d = sin2 + ndh * ndh * a2;
+    return a2 / max(PI * d * d, 1e-18f);
+}
+
+inline float ggx_lambda_iso(float cos_t, float a) {
+    float c = max(abs(cos_t), 1e-6f);
+    float tan2 = max(1.0f - c * c, 0.0f) / (c * c);
+    return 0.5f * (sqrt(1.0f + a * a * tan2) - 1.0f);
+}
+
+inline float ggx_g1_iso(float cos_t, float a) {
+    return 1.0f / (1.0f + ggx_lambda_iso(cos_t, a));
+}
+
+inline float ggx_g2_iso(float cos_o, float cos_i, float a) {
+    return 1.0f / (1.0f + ggx_lambda_iso(cos_o, a) + ggx_lambda_iso(cos_i, a));
+}
+
+inline float gpu_trans_pick_prob(Surface sp, float ndv) {
+    if (sp.trans_w <= 1e-4f || sp.metalness >= 0.9999f) return 0.0f;
+    bool thin_walled = (sp.material_flags & 4u) != 0u;
+    float eta_i = (sp.front || thin_walled) ? 1.0f : max(sp.ior, 1.01f);
+    float eta_t = (sp.front || thin_walled) ? max(sp.ior, 1.01f) : 1.0f;
+    float fr = fresnel_dielectric_gpu(ndv, eta_i, eta_t);
+    return clamp((1.0f - sp.metalness) * (1.0f - fr) * sp.trans_w, 0.0f, 0.98f);
+}
+
+inline bool eval_rough_transmission_gpu(Surface sp, float3 wo, float3 wi,
+                                        thread float3& out_f, thread float& out_pdf) {
+    out_f = float3(0.0f);
+    out_pdf = 0.0f;
+    if (sp.trans_w <= 1e-4f || sp.metalness >= 0.9999f || sp.roughness < 0.04f) return false;
+    float ndv = dot(sp.n, wo);
+    float ndl = dot(sp.n, wi);
+    if (ndv <= 1e-5f || ndl >= -1e-5f) return false;
+    float p_trans = gpu_trans_pick_prob(sp, ndv);
+    if (p_trans <= 1e-4f) return false;
+    float coat_atten = (sp.coat_w > 1e-3f) ? (1.0f - sp.coat_w * fresnel_dielectric_gpu(ndv, 1.0f, 1.5f)) : 1.0f;
+    float3 tint = (sp.transmission_depth > 0.0f) ? float3(1.0f) : sp.trans_col;
+    float3 scale = tint * (coat_atten * (1.0f - sp.metalness) * sp.trans_w);
+    float a = sp.roughness * sp.roughness;
+    float abs_ndl = -ndl;
+    bool thin_walled = (sp.material_flags & 4u) != 0u;
+    if (thin_walled) {
+        float3 wi_up = wi - sp.n * (2.0f * ndl);
+        float3 h_raw = wo + wi_up;
+        float h_len = length(h_raw);
+        if (h_len <= 1e-7f) return false;
+        float3 h = h_raw / h_len;
+        float ndh = dot(sp.n, h);
+        float cos_oh = dot(wo, h);
+        if (ndh <= 0.0f || cos_oh <= 1e-6f) return false;
+        float D = ggx_d_iso(sp.n, h, a);
+        float fr = fresnel_dielectric_gpu(cos_oh, 1.0f, max(sp.ior, 1.01f));
+        out_f = scale * ((1.0f - fr) * D * ggx_g2_iso(ndv, abs_ndl, a) / max(4.0f * ndv * abs_ndl, 1e-7f));
+        out_pdf = p_trans * ggx_g1_iso(ndv, a) * D / max(4.0f * ndv, 1e-7f);
+        return true;
+    }
+    float eta_i = sp.front ? 1.0f : max(sp.ior, 1.01f);
+    float eta_t = sp.front ? max(sp.ior, 1.01f) : 1.0f;
+    float eta = eta_i / eta_t;
+    float3 h_raw = -(wo * eta_i + wi * eta_t);
+    float h_len = length(h_raw);
+    if (h_len <= 1e-7f) return false;
+    float3 h = h_raw / h_len;
+    if (dot(sp.n, h) < 0.0f) h = -h;
+    float cos_oh = dot(wo, h);
+    float cos_ih = dot(wi, h);
+    if (cos_oh <= 1e-6f || cos_ih >= -1e-6f) return false;
+    float denom = eta * cos_oh + cos_ih;
+    if (abs(denom) < 1e-6f) return false;
+    float D = ggx_d_iso(sp.n, h, a);
+    float jacobian = -cos_ih / (denom * denom);
+    float fr = fresnel_dielectric_gpu(cos_oh, eta_i, eta_t);
+    out_f = scale * ((1.0f - fr) * D * ggx_g2_iso(ndv, abs_ndl, a) * cos_oh * jacobian / max(ndv * abs_ndl, 1e-7f));
+    out_pdf = p_trans * ggx_g1_iso(ndv, a) * D * cos_oh * jacobian / max(ndv, 1e-7f);
+    return true;
+}
+
 inline void eval_bsdf_pbr_split(Surface sp, float3 wo, float3 wi, thread float3& out_diff, thread float3& out_spec) {
     float ndl = dot(sp.n, wi);
+    if (ndl < -1e-5f) {
+        out_diff = float3(0.0f);
+        out_spec = float3(0.0f);
+        float tpdf = 0.0f;
+        eval_rough_transmission_gpu(sp, wo, wi, out_spec, tpdf);
+        return;
+    }
     float ndv = max(dot(sp.n, wo), 0.01f);
     if (ndl <= 0.0f) { out_diff = float3(0.0f); out_spec = float3(0.0f); return; }
     float3 h = normalize(wo + wi);
@@ -971,15 +1083,22 @@ inline void eval_bsdf_pbr_split(Surface sp, float3 wo, float3 wi, thread float3&
     float voh = clamp(dot(wo, h), 0.0f, 1.0f);
 
     float a = max(sp.roughness * sp.roughness, 0.004f);
-    float a2 = a * a;
-    float d_den = ndh * ndh * (a2 - 1.0f) + 1.0f;
-    float D = a2 / max(PI * d_den * d_den, 1e-7f);
+    float D = ggx_d_iso(sp.n, h, a);
     float vis = 0.5f / max(ndl * (ndv * (1.0f - a) + a) + ndv * (ndl * (1.0f - a) + a), 1e-5f);
     float f0_d = pow((sp.ior - 1.0f) / (sp.ior + 1.0f), 2.0f);
     float om = 1.0f - voh;
     float om5 = om * om * om * om * om;
+    float f_diel;
+    if (sp.trans_w > 1e-4f) {
+        bool thin_walled = (sp.material_flags & 4u) != 0u;
+        float eta_i = (sp.front || thin_walled) ? 1.0f : max(sp.ior, 1.01f);
+        float eta_t = (sp.front || thin_walled) ? max(sp.ior, 1.01f) : 1.0f;
+        f_diel = fresnel_dielectric_gpu(voh, eta_i, eta_t);
+    } else {
+        f_diel = mix(f0_d, 1.0f, om5);
+    }
     float3 metal_f = (sp.material_flags & (1u << 13)) ? sp.base_color : mix(sp.base_color, float3(1.0f), om5);
-    float3 F = mix(float3(sp.spec_w * mix(f0_d, 1.0f, om5)), metal_f, sp.metalness);
+    float3 F = mix(float3(sp.spec_w * f_diel), metal_f, sp.metalness);
     if (sp.material_flags & (1u << 15)) {
         out_diff = sp.base_color * ((1.0f - sp.metalness) * INV_PI);
         out_spec = sp.specular_color * (sp.metalness * D * vis);
@@ -991,9 +1110,7 @@ inline void eval_bsdf_pbr_split(Surface sp, float3 wo, float3 wi, thread float3&
     float coat_atten = 1.0f;
     if (sp.coat_w > 1e-3f) {
         float ca = max(sp.coat_r * sp.coat_r, 0.004f);
-        float ca2 = ca * ca;
-        float cd = ndh * ndh * (ca2 - 1.0f) + 1.0f;
-        float Dc = ca2 / max(PI * cd * cd, 1e-7f);
+        float Dc = ggx_d_iso(sp.n, h, ca);
         float Fc = 0.04f + 0.96f * om5;
         coat = float3(sp.coat_w * Fc * Dc * vis);
         coat_atten = 1.0f - sp.coat_w * Fc;
@@ -1026,21 +1143,26 @@ inline float3 eval_bsdf_pbr(Surface sp, float3 wo, float3 wi) {
 inline float specular_pick_probability(Surface sp) {
     if (sp.coat_w == 0.0f && sp.spec_w == 0.0f && sp.metalness == 0.0f) return 0.0f;
     if (sp.material_flags & (1u << 15)) return sp.metalness;
+    if (sp.trans_w >= 0.999f) return 1.0f;
     return clamp(mix(0.25f, 0.92f, sp.metalness + (1.0f - sp.roughness) * 0.35f), 0.1f, 0.95f);
 }
 
 inline float eval_bsdf_pdf_pbr(Surface sp, float3 wo, float3 wi) {
     float ndl = dot(sp.n, wi);
+    if (ndl < -1e-5f) {
+        float3 tf = float3(0.0f);
+        float tpdf = 0.0f;
+        eval_rough_transmission_gpu(sp, wo, wi, tf, tpdf);
+        return tpdf;
+    }
     if (ndl <= 0.0f) return 0.0f;
     float3 h = normalize(wo + wi);
     float ndh = max(dot(sp.n, h), 0.0f);
     float voh = max(dot(wo, h), 1e-4f);
     float a = max(sp.roughness * sp.roughness, 0.004f);
-    float a2 = a * a;
-    float d_den = ndh * ndh * (a2 - 1.0f) + 1.0f;
-    float D = a2 / max(PI * d_den * d_den, 1e-7f);
-    float p_trans = sp.trans_w * (1.0f - sp.metalness);
-    float p_refl = max(1.0f - p_trans, 1e-4f);
+    float D = ggx_d_iso(sp.n, h, a);
+    float p_trans = gpu_trans_pick_prob(sp, max(dot(sp.n, wo), 1e-5f));
+    float p_refl = 1.0f - p_trans;
     float p_spec = specular_pick_probability(sp);
     float pdf_diff = ndl * INV_PI;
     float pdf_spec = (D * ndh) / max(4.0f * voh, 1e-5f);
@@ -1048,8 +1170,12 @@ inline float eval_bsdf_pdf_pbr(Surface sp, float3 wo, float3 wi) {
 }
 
 inline float power_heuristic(float a, float b) {
-    float a2 = a * a;
-    return a2 / max(a2 + b * b, 1e-8f);
+    float m = max(a, b);
+    if (m <= 0.0f) return 0.0f;
+    float ra = a / m;
+    float rb = b / m;
+    float a2 = ra * ra;
+    return a2 / (a2 + rb * rb);
 }
 
 inline float3 generate_primary_dir(uint2 gid, thread const GpuFrameParams& fp, float2 u_pix, thread float3& out_o) {
@@ -2039,7 +2165,7 @@ kernel void kernel_pathtrace(
                                 float3 wi_v, lrad_v;
                                 float ldist_v, lpdf_v;
                                 bool is_d_v;
-                                if (sample_gpu_light(lights[li], p_vol, float2(rng_f32(rng), rng_f32(rng)), wi_v, ldist_v, lrad_v, lpdf_v, is_d_v, tex_descs, tex_pixels)) {
+                                if (sample_gpu_light(lights[li], p_vol, rng_f32_2(rng), wi_v, ldist_v, lrad_v, lpdf_v, is_d_v, tex_descs, tex_pixels)) {
                                     float phase = vol_eval_hg(dot(ray_d, wi_v), vol_g);
                                     float p_src = max(lpdf_v * l_pick_pdf, 1e-6f);
                                     float3 unocc = v_thru * lrad_v * (phase / p_src);
@@ -2058,7 +2184,7 @@ kernel void kernel_pathtrace(
                             if (as_type<float>(env_hdr->dims.z) > 1e-6f) {
                                 float3 wi_e, erad_e;
                                 float epdf_e;
-                                sample_env(float2(rng_f32(rng), rng_f32(rng)), *env_hdr, env_pix, env_row_cdf, env_cond_cdf, wi_e, erad_e, epdf_e);
+                                sample_env(rng_f32_2(rng), *env_hdr, env_pix, env_row_cdf, env_cond_cdf, wi_e, erad_e, epdf_e);
                                 float phase = vol_eval_hg(dot(ray_d, wi_e), vol_g);
                                 float3 unocc = v_thru * erad_e * (phase / max(epdf_e, 1e-6f));
                                 if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
@@ -2092,7 +2218,7 @@ kernel void kernel_pathtrace(
                                 float3 wi_v, lrad_v;
                                 float ldist_v, lpdf_v;
                                 bool is_d_v;
-                                if (sample_gpu_light(lights[li], p_vol, float2(rng_f32(rng), rng_f32(rng)), wi_v, ldist_v, lrad_v, lpdf_v, is_d_v, tex_descs, tex_pixels)) {
+                                if (sample_gpu_light(lights[li], p_vol, rng_f32_2(rng), wi_v, ldist_v, lrad_v, lpdf_v, is_d_v, tex_descs, tex_pixels)) {
                                     float phase = vol_eval_hg(dot(ray_d, wi_v), vol_g);
                                     float p_src = max(lpdf_v * l_pick_pdf, 1e-6f);
                                     float3 unocc = thru * lrad_v * (phase / p_src);
@@ -2112,7 +2238,7 @@ kernel void kernel_pathtrace(
                             if (as_type<float>(env_hdr->dims.z) > 1e-6f) {
                                 float3 wi_e, erad_e;
                                 float epdf_e;
-                                sample_env(float2(rng_f32(rng), rng_f32(rng)), *env_hdr, env_pix, env_row_cdf, env_cond_cdf, wi_e, erad_e, epdf_e);
+                                sample_env(rng_f32_2(rng), *env_hdr, env_pix, env_row_cdf, env_cond_cdf, wi_e, erad_e, epdf_e);
                                 float phase = vol_eval_hg(dot(ray_d, wi_e), vol_g);
                                 float3 unocc = thru * erad_e * (phase / max(epdf_e, 1e-6f));
                                 if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
@@ -2129,7 +2255,7 @@ kernel void kernel_pathtrace(
 
                             if (bounce == max_b) break;
                             float3 old_d = ray_d;
-                            ray_d = vol_sample_hg(old_d, vol_g, float2(rng_f32(rng), rng_f32(rng)));
+                            ray_d = vol_sample_hg(old_d, vol_g, rng_f32_2(rng));
                             ray_o = p_vol;
                             t_min = 1e-4f;
                             last_delta = false;
@@ -2228,6 +2354,7 @@ kernel void kernel_pathtrace(
 
                 float3 sh_o = sp.pos + sp.geom_n * 2e-4f;
                 uint shadow_flags = (bounce >= 2u) ? (fp.opts.x & ~1u) : fp.opts.x;
+                bool nee_transmits = (sp.trans_w > 1e-4f) && (sp.metalness < 0.9999f) && (sp.roughness >= 0.04f);
 
                 // Direct Analytical Light NEE: Zero-register 4-candidate light-index RIS at bounce 0 (>2 lights), Power-CDF otherwise
                 if (n_lights > 0u) {
@@ -2254,21 +2381,25 @@ kernel void kernel_pathtrace(
                     float3 wi, lrad;
                     float ldist, lpdf;
                     bool is_d;
-                    if (sample_gpu_light(lights[li], sh_o, float2(rng_f32(rng), rng_f32(rng)), wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) {
+                    if (sample_gpu_light(lights[li], sh_o, rng_f32_2(rng), wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) {
                         float ndl = dot(sp.n, wi);
-                        if (ndl > 1e-5f) {
+                        if (ndl > 1e-5f || (nee_transmits && ndl < -1e-5f)) {
                             float3 fd, fs;
                             eval_bsdf_pbr_split(sp, wo, wi, fd, fs);
                             float3 f = fd + fs;
                             float p_src = max(lpdf * l_pick_pdf, 1e-6f);
-                            float3 scale_l = thru * lrad * ((ndl * ris_mul) / p_src);
+                            float3 scale_l = thru * lrad * ((abs(ndl) * ris_mul) / p_src);
                             float3 unocc = f * scale_l;
                             if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
                                 sh_tests_f += 1.0f;
-                                float3 tr = shadow_transmittance(accel, shadow_flags, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, ldist - 1e-4f);
+                                bool below = dot(sp.geom_n, wi) < 0.0f;
+                                float3 sh_o_use = below ? (sp.pos - sp.geom_n * 2e-4f) : sh_o;
+                                uint sh_flags_use = below ? (shadow_flags & ~1u) : shadow_flags;
+                                float sh_max_t = max(ldist - (below ? 5e-4f : 1e-4f), 1e-4f);
+                                float3 tr = shadow_transmittance(accel, sh_flags_use, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, wi, sh_max_t);
                                 if (any(tr > 0.0f)) {
                                     if (env_hdr->vol_sigma.w > 1e-6f) {
-                                        tr *= exp(-vol_optical_depth(sh_o, wi, min(ldist, env_hdr->vol_params.y), *env_hdr));
+                                        tr *= exp(-vol_optical_depth(sh_o_use, wi, min(ldist, env_hdr->vol_params.y), *env_hdr));
                                     }
                                     scale_l *= tr;
                                     float w_mis = is_d ? 1.0f : power_heuristic(p_src, eval_bsdf_pdf_pbr(sp, wo, wi));
@@ -2295,19 +2426,22 @@ kernel void kernel_pathtrace(
                 if (as_type<float>(env_hdr->dims.z) > 1e-6f) {
                     float3 wi_e, erad;
                     float epdf;
-                    sample_env(float2(rng_f32(rng), rng_f32(rng)), *env_hdr, env_pix, env_row_cdf, env_cond_cdf, wi_e, erad, epdf);
+                    sample_env(rng_f32_2(rng), *env_hdr, env_pix, env_row_cdf, env_cond_cdf, wi_e, erad, epdf);
                     float ndl = dot(sp.n, wi_e);
-                    if (ndl > 1e-5f) {
+                    if (ndl > 1e-5f || (nee_transmits && ndl < -1e-5f)) {
                         float3 fd, fs;
                         eval_bsdf_pbr_split(sp, wo, wi_e, fd, fs);
                         float3 f = fd + fs;
-                        float3 scale_e = thru * erad * (ndl / epdf);
+                        float3 scale_e = thru * erad * (abs(ndl) / epdf);
                         float3 unocc = f * scale_e;
                         if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
-                            float3 tr = shadow_transmittance(accel, shadow_flags, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi_e, 1e6f);
+                            bool below = dot(sp.geom_n, wi_e) < 0.0f;
+                            float3 sh_o_use = below ? (sp.pos - sp.geom_n * 2e-4f) : sh_o;
+                            uint sh_flags_use = below ? (shadow_flags & ~1u) : shadow_flags;
+                            float3 tr = shadow_transmittance(accel, sh_flags_use, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, wi_e, 1e6f);
                             if (any(tr > 0.0f)) {
                                 if (env_hdr->vol_sigma.w > 1e-6f) {
-                                    tr *= exp(-vol_optical_depth(sh_o, wi_e, env_hdr->vol_params.y, *env_hdr));
+                                    tr *= exp(-vol_optical_depth(sh_o_use, wi_e, env_hdr->vol_params.y, *env_hdr));
                                 }
                                 scale_e *= tr;
                                 float w_mis = power_heuristic(epdf, eval_bsdf_pdf_pbr(sp, wo, wi_e));
@@ -2333,39 +2467,76 @@ kernel void kernel_pathtrace(
                 float3 t_b, b_b;
                 make_onb(sp.n, t_b, b_b);
                 float u_lobe = rng_f32(rng);
-                float2 u_b = float2(rng_f32(rng), rng_f32(rng));
-                float p_trans = sp.trans_w * (1.0f - sp.metalness);
+                float2 u_b = rng_f32_2(rng);
+                float ndv_s = max(dot(sp.n, wo), 1e-5f);
+                float p_trans = gpu_trans_pick_prob(sp, ndv_s);
                 float p_spec = (1.0f - p_trans) * specular_pick_probability(sp);
 
                 float3 wi;
                 if (u_lobe < p_trans) {
                     if (bounce == 0u) first_is_spec = true;
-                    float eta = sp.front ? (1.0f / max(sp.ior, 1.01f)) : max(sp.ior, 1.01f);
+                    bool thin_walled = (sp.material_flags & 4u) != 0u;
+                    float eta_i = (sp.front || thin_walled) ? 1.0f : max(sp.ior, 1.01f);
+                    float eta_t = (sp.front || thin_walled) ? max(sp.ior, 1.01f) : 1.0f;
+                    float eta = eta_i / eta_t;
+                    bool rough_t = sp.roughness >= 0.04f;
                     float3 h = sp.n;
-                    if (sp.roughness >= 0.04f) {
+                    if (rough_t) {
                         // Sample the same visible GGX normal distribution as the CPU dielectric.
                         float a = sp.roughness * sp.roughness;
-                        float3 v = normalize(float3(dot(wo, t_b) * a, dot(wo, b_b) * a, max(dot(wo, sp.n), 1e-5f)));
+                        float3 v = normalize(float3(dot(wo, t_b) * a, dot(wo, b_b) * a, ndv_s));
                         float z = (1.0f - u_b.y) * (1.0f + v.z) - v.z;
                         float r = sqrt(max(0.0f, 1.0f - z * z));
                         float3 cap = v + float3(r * cos(TAU * u_b.x), r * sin(TAU * u_b.x), z);
                         h = normalize(t_b * (a * cap.x) + b_b * (a * cap.y) + sp.n * max(cap.z, 1e-5f));
                     }
                     float cosi = clamp(dot(wo, h), 0.0f, 1.0f);
-                    float k = 1.0f - eta * eta * (1.0f - cosi * cosi);
-                    float f0_d = pow((sp.ior - 1.0f) / (sp.ior + 1.0f), 2.0f);
-                    float fr = fresnel_schlick_s(cosi, f0_d);
-                    if (k < 0.0f || rng_f32(rng) < fr) {
-                        wi = normalize(reflect(-wo, h));
-                        ray_o = sp.pos + sp.geom_n * 2e-4f;
+                    bool did_tir = false;
+                    if (thin_walled) {
+                        float3 r_vec = normalize(reflect(-wo, h));
+                        float r_nd = dot(sp.n, r_vec);
+                        if (r_nd <= 1e-5f) break;
+                        wi = r_vec - sp.n * (2.0f * r_nd);
                     } else {
-                        wi = normalize(-wo * eta + h * (eta * cosi - sqrt(k)));
-                        if (sp.transmission_depth <= 0.0f) thru *= sp.trans_col;
+                        float sin2_t = eta * eta * max(1.0f - cosi * cosi, 0.0f);
+                        if (sin2_t >= 1.0f) {
+                            did_tir = true;
+                            wi = normalize(reflect(-wo, h));
+                            if (dot(sp.n, wi) <= 1e-5f) break;
+                            float coat_atten = (sp.coat_w > 1e-3f) ? (1.0f - sp.coat_w * fresnel_dielectric_gpu(ndv_s, 1.0f, 1.5f)) : 1.0f;
+                            float tir_w = min(coat_atten * (1.0f - sp.metalness) * sp.trans_w / max(p_trans, 1e-5f), 4.0f);
+                            thru *= tir_w;
+                            last_delta = true;
+                            last_pdf = 1.0f;
+                            ray_o = sp.pos + sp.geom_n * 2e-4f;
+                        } else {
+                            float cos_t = sqrt(max(1.0f - sin2_t, 0.0f));
+                            wi = normalize(h * (eta * cosi - cos_t) - wo * eta);
+                        }
+                    }
+                    if (!did_tir) {
+                        float ndl_t = dot(sp.n, wi);
+                        if (ndl_t >= -1e-5f) break;
+                        if (rough_t) {
+                            float3 tf = float3(0.0f);
+                            float tpdf = 0.0f;
+                            if (!eval_rough_transmission_gpu(sp, wo, wi, tf, tpdf) || tpdf <= 1e-7f) break;
+                            float3 w_raw = tf * (-ndl_t / tpdf);
+                            thru *= select(float3(0.0f), max(w_raw, float3(0.0f)), isfinite(w_raw));
+                            last_delta = false;
+                            last_pdf = tpdf;
+                            min_r = max(min_r, min(sp.roughness, 0.35f));
+                        } else {
+                            float fr = fresnel_dielectric_gpu(cosi, eta_i, eta_t);
+                            float coat_atten = (sp.coat_w > 1e-3f) ? (1.0f - sp.coat_w * fresnel_dielectric_gpu(ndv_s, 1.0f, 1.5f)) : 1.0f;
+                            float3 tint = (sp.transmission_depth > 0.0f) ? float3(1.0f) : sp.trans_col;
+                            float trans_num = coat_atten * (1.0f - sp.metalness) * sp.trans_w * (1.0f - fr);
+                            thru *= tint * min(trans_num / max(p_trans, 1e-5f), 4.0f);
+                            last_delta = true;
+                            last_pdf = p_trans;
+                        }
                         ray_o = sp.pos - sp.geom_n * 2e-4f;
                     }
-                    thru *= (1.0f / max(p_trans, 1e-4f)) * p_trans;
-                    last_delta = true;
-                    last_pdf = 1.0f;
                 } else if (u_lobe < p_trans + p_spec) {
                     if (bounce == 0u) first_is_spec = true;
                     float a = max(sp.roughness * sp.roughness, 0.004f);
@@ -2379,7 +2550,7 @@ kernel void kernel_pathtrace(
                     float pdf = max(eval_bsdf_pdf_pbr(sp, wo, wi), 1e-5f);
                     float3 f = eval_bsdf_pbr(sp, wo, wi);
                     thru *= f * (ndl / pdf);
-                    last_delta = sp.roughness < 0.04f;
+                    last_delta = false;
                     last_pdf = pdf;
                     min_r = max(min_r, min(sp.roughness, 0.35f));
                     ray_o = sp.pos + sp.geom_n * 2e-4f;
