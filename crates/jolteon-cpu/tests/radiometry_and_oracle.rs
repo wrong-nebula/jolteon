@@ -8,7 +8,7 @@ use jolteon_bvh::SceneBvh;
 use jolteon_cpu::bsdf::{eval_bsdf, eval_bsdf_pdf, sample_bsdf, SurfacePoint};
 use jolteon_cpu::env::BakedEnv;
 use jolteon_cpu::fixtures::{make_box, make_sphere, make_studio_cyclorama};
-use jolteon_cpu::oracle::audit_render;
+use jolteon_cpu::oracle::{audit_render, estimate_light_energy_from_gbuffer};
 use jolteon_cpu::path_cycles::{render_path_cycles_with_mode, MisMode};
 use jolteon_cpu::postfx::{resolve_to_rgba8, tonemap_pbr_neutral, RenderBuffers};
 use jolteon_cpu::render_scene;
@@ -743,4 +743,40 @@ fn test_adversarial_strict_oracle_rejects_every_failure_class() {
         let out = render_scene(&sc, &cfg);
         assert!(!out.audit.strict_pass && out.audit.failures.iter().any(|f| f.contains("BLEND_UNAPPLIED")));
     }
+}
+
+#[test]
+fn test_gbuffer_light_share_estimate_matches_cpu_path_tracer() {
+    let scene = build_clean_studio();
+    let bvh = SceneBvh::build(&scene, false, 0);
+    let env = BakedEnv::build(&scene.env);
+    let mut cfg = RenderConfig::default();
+    cfg.width = 96;
+    cfg.height = 96;
+    cfg.engine = RenderEngineKind::Path;
+    cfg.spp = 8;
+    cfg.tonemap = ToneMapper::Agx;
+
+    let reference = render_scene(&scene, &cfg);
+    let key_ref = reference.audit.light_shares[0].1;
+    assert!(key_ref > 0.2, "CPU reference key share too small: {key_ref}");
+
+    // 1. G-buffer without per-light energy (GPU backends) -> estimate must match CPU shares
+    let mut buf = reference.buffers.clone();
+    buf.light_energy.iter_mut().for_each(|e| *e = 0.0);
+    buf.env_energy = 0.0;
+    let empty = audit_render(&scene, &bvh, &buf, &reference.rgba8, &cfg, 1.0);
+    assert_eq!(empty.light_shares[0].1, 0.0);
+
+    estimate_light_energy_from_gbuffer(&scene, &env, &mut buf);
+    let est = audit_render(&scene, &bvh, &buf, &reference.rgba8, &cfg, 1.0);
+    let key_est = est.light_shares[0].1;
+    assert!((key_est - key_ref).abs() < 0.15, "key share {key_est:.3} vs CPU {key_ref:.3}");
+    assert!((est.env_share - reference.audit.env_share).abs() < 0.15, "env share {:.3} vs CPU {:.3}", est.env_share, reference.audit.env_share);
+
+    // 2. Buffers already carrying energy -> must be left untouched
+    let before = buf.light_energy.clone();
+    buf.env_energy *= 2.0;
+    estimate_light_energy_from_gbuffer(&scene, &env, &mut buf);
+    assert_eq!(buf.light_energy, before);
 }

@@ -253,6 +253,77 @@ pub fn audit_render_no_bvh(
     })
 }
 
+/// Estimate per-light and environment energy from the primary-hit G-buffer for backends that do not accumulate it.
+///
+/// Unshadowed diffuse `albedo / π · L · cos` per light plus SH env irradiance over at most ~65k pixels;
+/// camera misses add the background radiance. No-op when `buf` already carries energy.
+pub fn estimate_light_energy_from_gbuffer(scene: &Scene, env: &crate::env::BakedEnv, buf: &mut RenderBuffers) {
+    let already = buf.env_energy > 0.0 || buf.light_energy.iter().any(|&e| e > 0.0);
+    let w = buf.width as usize;
+    let h = buf.height as usize;
+    if already || w == 0 || h == 0 || buf.depth.len() < w * h || buf.normal.len() < w * h || buf.albedo.len() < w * h {
+        return;
+    }
+    if buf.light_energy.len() != scene.lights.len() {
+        buf.light_energy.resize(scene.lights.len(), 0.0);
+    }
+    let cam = &scene.camera;
+    let (cam_r, cam_u, cam_f) = cam.basis();
+    let aspect = w as f32 / h as f32;
+    let half_h = (cam.fov_y_deg * 0.5 * std::f32::consts::PI / 180.0).tan();
+    let half_w = half_h * aspect;
+    let step = (((w * h) as f64 / 65_536.0).sqrt().ceil() as usize).max(1);
+
+    let mut l_e = vec![0.0f64; scene.lights.len()];
+    let mut e_e = 0.0f64;
+    let mut y = step / 2;
+    while y < h {
+        let mut x = step / 2;
+        while x < w {
+            let i = y * w + x;
+            let ndc_x = 2.0 * ((x as f32 + 0.5) / w as f32) - 1.0 + 2.0 * cam.shift_x;
+            let ndc_y = 1.0 - 2.0 * ((y as f32 + 0.5) / h as f32) + 2.0 * cam.shift_y;
+            let (origin, dir) = match cam.projection {
+                jolteon_ir::CameraProjection::Orthographic { ortho_scale } => {
+                    let hw = ortho_scale * 0.5;
+                    let hh = hw / aspect.max(1e-6);
+                    (cam.pos + cam_r * (ndc_x * hw) + cam_u * (ndc_y * hh), cam_f)
+                }
+                _ => (cam.pos, (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize()),
+            };
+            let d = buf.depth[i];
+            if d.is_finite() && d < 1e20 {
+                let pos = origin + dir * d;
+                let mut n = buf.normal[i];
+                if n.len_sq() > 1e-12 {
+                    n = n.normalize();
+                    if n.dot(dir) > 0.0 {
+                        n = -n;
+                    }
+                    let diffuse = buf.albedo[i] * jolteon_ir::INV_PI;
+                    for (li, light) in scene.lights.iter().enumerate() {
+                        if let Some((wi, _dist, rad)) = crate::realtime::light_incidence(light, pos) {
+                            let ndl = n.dot(wi);
+                            if ndl > 1e-5 {
+                                l_e[li] += (diffuse * rad * ndl).luminance() as f64;
+                            }
+                        }
+                    }
+                    e_e += (diffuse * env.eval_irradiance_sh(n)).luminance() as f64;
+                }
+            } else {
+                e_e += env.eval_dir(dir).luminance() as f64;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    for (dst, src) in buf.light_energy.iter_mut().zip(l_e) {
+        *dst = src as f32;
+    }
+    buf.env_energy = e_e as f32;
+}
+
 #[inline]
 fn transform_local_aabb(local: jolteon_ir::Aabb, xform: jolteon_ir::Mat4) -> jolteon_ir::Aabb {
     if !local.is_valid() {
