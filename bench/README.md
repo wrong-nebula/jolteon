@@ -14,6 +14,7 @@ Reproducible scripts and committed JSON snapshots for every number reported in t
 | [`bench_rt_fast_vs_eevee.py`](bench_rt_fast_vs_eevee.py) | Real-Time 3-CSM + GTAO + TAA + CAS vs Fast EEVEE-Lite vs Blender EEVEE | stdout + `out/` |
 | [`bench_cc0_suite.py`](bench_cc0_suite.py) | Multi-asset CC0 look-dev matrix (`ToyCar`, `WaterBottle`, `SheenChair`, `AntiqueCamera`, `Lantern`, `BMW27`) | stdout + `out/` |
 | [`bench_sponza.py`](bench_sponza.py) | Crytek Sponza (`262K` tris, `69` PBR maps) interior & exterior stress suite | stdout + `out/` |
+| [`bench_photometry_cie171.py`](bench_photometry_cie171.py) | Real light units (`lumens=`, `cd=`, `lux=`) and the `incident()` meter against CIE 171:2006 TC 5.2 and TC 5.8, exact area and sun closed forms, closed-room flux conservation, and Mitsuba 3. Also sets 2:1 and 4:1 portrait rigs from meter readings and checks the rendered ratio and `EXP_OK`. Fails above 2 % on direct light or above 1 % on flux | [`results/photometry_cie171.json`](results/photometry_cie171.json) |
 | [`verify_gate.py`](verify_gate.py) | Full regression gate covering determinism, `--strict` oracles, and radiometric invariants | stdout |
 
 ## Quick Reproduce

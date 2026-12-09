@@ -93,10 +93,11 @@ Coordinates are **Z-up, meters**. Chain object modifiers with `|`; sum lights/en
 
 ### Lighting & Environment (`+`)
 - `env("studio_soft"|"studio_3point"|"product_dark_rim"|"arch_overcast"|"clear_day_sky"|"golden_hour_sky"|"sky"|"/path/to/env.hdr", ev=0, rot=0, sun_el=42, sun_az=35)`
-- `area_light("key", size=(2.5,1.5), ev=4.2, power=, temp=5600, color=(r,g,b), pos=(x,y,z)) | aim(target, az=38, el=42, dist=5)`
-- `sun_light("sun", az=35, el=42, power=5.0, temp=5800, angle=0.53)`
-- `point_light("fill", pos=(x,y,z), power=100, temp=6500, radius=0.1)`
+- `area_light("key", size=(2.5,1.5), ev=4.2 | power=W | lumens=lm | cd=cd, temp=5600, color=(r,g,b), pos=(x,y,z)) | aim(target, az=38, el=42, dist=5)`
+- `sun_light("sun", az=35, el=42, power=5.0 | lux=lx, temp=5800, angle=0.53)`
+- `point_light("fill", pos=(x,y,z), power=100 | lumens=lm | cd=cd, temp=6500, radius=0.1)`
 - `clear_lights()`
+- `incident("name", pos=(x,y,z), normal=(0,0,1) | facing="key"|"camera", bounce=false)` — incident light meter: lux per light, `EV100` (ISO 2720, flat receptor) and `ev_hint` for `render(ev=)`. Photometric units use 683 lm per render watt of luminance; `cd` is peak intensity. Set key:fill ratios by meter reading, e.g. ratio = `incident` on the key side / on the fill side.
 
 ### Camera & Render
 - `camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22)`

@@ -34,10 +34,14 @@ Object Pipe (|):
   shadow_catcher(true|false) | hero(true|false)
 Lighting & Environment:
   env("studio_soft"|"studio_3point"|"product_dark_rim"|"arch_overcast"|"clear_day_sky"|"golden_hour_sky"|"sky"|"path.exr|.hdr|.png|.jpg", ev=0, rot=0, bg_blur=0, bg_ev=0, sun_el=42, sun_az=35)
-  area_light("key", size=(2.5,1.5), ev=4.2, power=, temp=5600, color=(r,g,b), pos=(x,y,z)) | aim(target, az=38, el=42, dist=5)
-  sun_light("sun", az=35, el=42, power=5.0, temp=5800, angle=0.53)
-  point_light("fill", pos=(x,y,z), power=100, temp=6500, radius=0.1)
+  area_light("key", size=(2.5,1.5), ev=4.2 | power=W | lumens=lm | cd=cd, temp=5600, color=(r,g,b), pos=(x,y,z)) | aim(target, az=38, el=42, dist=5)
+  sun_light("sun", az=35, el=42, power=5.0 | lux=lx, temp=5800, angle=0.53)
+  point_light("fill", pos=(x,y,z), power=100 | lumens=lm | cd=cd, temp=6500, radius=0.1)
   clear_lights()
+  Units: 683 lm per render watt of luminance; cd is peak (on-axis) intensity; one intensity unit per light.
+Meter:
+  incident("name", pos=(x,y,z) | obj, normal=(nx,ny,nz) | facing="light"|"camera"|(x,y,z), bounce=false|true|rays, strata=64)
+  -> lux per light + env (+ bounce), EV100 (ISO 2720 flat, C=250), ev_hint (render ev putting 18% grey at 0.18)
 Camera & Render:
   camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22)
   render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, ssr=true, ssilvb=true, transparent=false, include_hulls=false, lod=0, seed=42, strict=true)"#
@@ -88,6 +92,8 @@ pub struct Session {
     checkpoints: BTreeMap<String, SessionSnapshot>,
     #[cfg(not(target_arch = "wasm32"))]
     pub base_dir: Option<std::path::PathBuf>,
+    /// `incident()` readings taken by the script being evaluated, appended to its summary.
+    meter_notes: Vec<String>,
 }
 
 fn scene_geom_fingerprint(scene: &Scene, cfg: &RenderConfig) -> u64 {
@@ -180,6 +186,7 @@ impl Session {
             vars: BTreeMap::new(),
             last_render: None,
             last_probe_summary: None,
+            meter_notes: Vec::new(),
             temporal: TemporalHistory::new(),
             cached_bvh: None,
             cached_env: None,
@@ -218,6 +225,27 @@ impl Session {
         let e = std::sync::Arc::new(jolteon_cpu::env::BakedEnv::build(&self.scene.env));
         self.cached_env = Some((key, std::sync::Arc::clone(&e)));
         e
+    }
+
+    /// Append this eval's `incident()` readings to its summary.
+    fn with_meters(&mut self, summary: String) -> String {
+        if self.meter_notes.is_empty() {
+            return summary;
+        }
+        let mut s = summary.trim_end().to_string();
+        for note in self.meter_notes.drain(..) {
+            s.push('\n');
+            s.push_str(&note);
+        }
+        s.push('\n');
+        s
+    }
+
+    /// Take an incident meter reading at `pos` facing `normal` with the current scene.
+    pub fn incident(&mut self, pos: Vec3, normal: Vec3, opts: jolteon_cpu::photometry::MeterOptions) -> jolteon_cpu::photometry::IncidentReading {
+        let bvh = self.get_or_build_bvh();
+        let env = self.get_or_build_env();
+        jolteon_cpu::photometry::incident(&self.scene, &bvh, &env, &self.config, pos, normal, opts)
     }
 
     fn snapshot(&self) -> SessionSnapshot {
@@ -307,6 +335,7 @@ impl Session {
         let prev = self.snapshot();
         self.history.push(prev.clone());
         self.config.strict = strict;
+        self.meter_notes.clear();
 
         let statements = merge_multiline_statements(code);
         let mut did_render = false;
@@ -324,7 +353,7 @@ impl Session {
         let env = self.get_or_build_env();
         let out = jolteon_cpu::render_scene_with_cache(&self.scene, &bvh, &env, &self.config, &mut self.temporal);
         let ok = out.audit.strict_pass;
-        let summary = out.summary.clone();
+        let summary = self.with_meters(out.summary.clone());
         if !ok && strict {
             self.restore(prev);
             self.history.pop();
@@ -406,6 +435,7 @@ impl Session {
 
     fn probe_script(&mut self, code: &str, strict: bool, preload: Option<&std::path::Path>) -> Result<EvalResult, String> {
         self.config.strict = strict;
+        self.meter_notes.clear();
         let mut did_render = false;
         for stmt in merge_multiline_statements(code) {
             self.exec_stmt(&stmt, &mut did_render, preload).map_err(|e| format!("ERR [dsl] {e}"))?;
@@ -415,7 +445,7 @@ impl Session {
         let env = self.get_or_build_env();
         let audit = jolteon_cpu::oracle::probe_audit(&self.scene, &bvh, &env, &self.config);
         let ok = audit.strict_pass;
-        let summary = audit.format_summary(&self.scene, &self.config);
+        let summary = self.with_meters(audit.format_summary(&self.scene, &self.config));
         if !ok && strict {
             return Err(summary);
         }
@@ -432,6 +462,7 @@ impl Session {
         let prev = self.snapshot();
         self.history.push(prev.clone());
         self.config.strict = strict;
+        self.meter_notes.clear();
 
         let statements = merge_multiline_statements(code);
         let mut did_render = false;
@@ -455,6 +486,7 @@ impl Session {
             let (audit, summary) = jolteon_cpu::render_scene_streaming_png(
                 &self.scene, &bvh, &env, &self.config, writer,
             )?;
+            let summary = self.with_meters(summary);
             let ok = audit.strict_pass;
             if !ok && strict {
                 let _ = std::fs::remove_file(out_path);
@@ -470,7 +502,7 @@ impl Session {
                 &self.scene, &bvh, &env, &self.config, &mut self.temporal,
             );
             let ok = out.audit.strict_pass;
-            let summary = out.summary.clone();
+            let summary = self.with_meters(out.summary.clone());
             if !ok && strict {
                 self.restore(prev);
                 self.history.pop();
@@ -501,6 +533,7 @@ impl Session {
         let prev = self.snapshot();
         self.history.push(prev.clone());
         self.config.strict = strict;
+        self.meter_notes.clear();
 
         let statements = merge_multiline_statements(code);
         let mut did_render = false;
@@ -525,7 +558,7 @@ impl Session {
             }
         };
         let ok = out.audit.strict_pass;
-        let summary = out.summary.clone();
+        let summary = self.with_meters(out.summary.clone());
         if !ok && strict {
             self.restore(prev);
             self.history.pop();
@@ -827,8 +860,10 @@ impl Session {
                 };
                 let pos = Vec3::from_array(args.vec3_kw("pos").unwrap_or([3.0, -3.0, 4.0]));
                 let target = Vec3::from_array(args.vec3_kw("target").unwrap_or([0.0, 0.0, 0.5]));
+                let mut light = Light::area_rect(lname, pos, target, sz[0], sz[1], col, power);
+                apply_photometric(&mut light, &args, &["power", "ev", "lumens", "cd"])?;
                 let li = self.scene.lights.len();
-                self.scene.lights.push(Light::area_rect(lname, pos, target, sz[0], sz[1], col, power));
+                self.scene.lights.push(light);
                 Ok(PipeTarget::Light(li))
             }
             "sun_light" => {
@@ -841,8 +876,10 @@ impl Session {
                     .unwrap_or(Vec3::ONE);
                 let power = args.f32_kw("power").unwrap_or(4.5);
                 let angle = args.f32_kw("angle").unwrap_or(0.53);
+                let mut light = Light::sun(lname, dir_to_sun, col, power, angle);
+                apply_photometric(&mut light, &args, &["power", "lux"])?;
                 let li = self.scene.lights.len();
-                self.scene.lights.push(Light::sun(lname, dir_to_sun, col, power, angle));
+                self.scene.lights.push(light);
                 Ok(PipeTarget::Light(li))
             }
             "point_light" => {
@@ -853,9 +890,55 @@ impl Session {
                     .unwrap_or(Vec3::ONE);
                 let power = args.f32_kw("power").unwrap_or(150.0);
                 let radius = args.f32_kw("radius").unwrap_or(0.05);
+                let mut light = Light::point(lname, pos, col, power, radius);
+                apply_photometric(&mut light, &args, &["power", "lumens", "cd"])?;
                 let li = self.scene.lights.len();
-                self.scene.lights.push(Light::point(lname, pos, col, power, radius));
+                self.scene.lights.push(light);
                 Ok(PipeTarget::Light(li))
+            }
+            "incident" | "meter" => {
+                let label = args.str_pos(0).or_else(|| args.str_kw("name")).unwrap_or("meter").to_string();
+                let pos = if let Some(p) = args.vec3_kw("pos") {
+                    Vec3::from_array(p)
+                } else if let Some(ident) = args.ident_pos(0).or_else(|| args.kw.get("at").and_then(|a| match a { ArgVal::Ident(s) => Some(s.as_str()), _ => None })) {
+                    let b = self.resolve_bounds(Some(ident));
+                    if !b.is_valid() { return Err(format!("incident: unknown object '{ident}'")); }
+                    b.center()
+                } else {
+                    return Err("incident() needs pos=(x,y,z) or an object to meter at".into());
+                };
+                let normal = if let Some(n) = args.vec3_kw("normal") {
+                    Vec3::from_array(n)
+                } else {
+                    match args.kw.get("facing") {
+                        Some(ArgVal::Tuple(t)) if t.len() == 3 => Vec3::new(t[0], t[1], t[2]) - pos,
+                        Some(ArgVal::Str(name)) | Some(ArgVal::Ident(name)) => {
+                            if name == "camera" {
+                                self.scene.camera.pos - pos
+                            } else if let Some(l) = self.scene.lights.iter().find(|l| l.name == *name) {
+                                if matches!(l.kind, LightKind::Sun { .. }) { -l.dir } else { l.pos - pos }
+                            } else {
+                                return Err(format!("incident: facing='{name}' is neither 'camera' nor a light"));
+                            }
+                        }
+                        Some(_) => return Err("incident: facing= takes a light name, \"camera\" or (x,y,z)".into()),
+                        None => Vec3::Z,
+                    }
+                };
+                if normal.len_sq() < 1e-12 { return Err("incident: receptor normal has zero length".into()); }
+                let mut opts = jolteon_cpu::photometry::MeterOptions::default();
+                if let Some(b) = args.kw.get("bounce") {
+                    opts.bounce_rays = match b {
+                        ArgVal::Bool(true) => 4096,
+                        ArgVal::Bool(false) => 0,
+                        ArgVal::Num(n) if *n >= 0.0 => *n as u32,
+                        _ => return Err("incident: bounce= takes true/false or a ray count".into()),
+                    };
+                }
+                if let Some(n) = args.f32_kw("strata") { opts.light_strata = (n as u32).clamp(1, 512); }
+                let reading = self.incident(pos, normal, opts);
+                self.meter_notes.push(reading.format(&label));
+                Ok(PipeTarget::None)
             }
             "clear_lights" => {
                 self.scene.lights.clear();
@@ -959,6 +1042,7 @@ impl Session {
                 if let Some(m) = args.f32_kw("metallic").or_else(|| args.f32_kw("metal")) { mat.pbr.base_metalness = m; }
                 if let Some(r) = args.f32_kw("rough").or_else(|| args.f32_kw("roughness")) { mat.pbr.specular_roughness = r; }
                 if let Some(dr) = args.f32_kw("diff_rough") { mat.pbr.base_diffuse_roughness = dr; }
+                if let Some(sw) = args.f32_kw("spec") { mat.pbr.specular_weight = sw.max(0.0); }
                 if let Some(a) = args.f32_kw("aniso") { mat.pbr.specular_anisotropy = a; }
                 if let Some(ior) = args.f32_kw("ior") { mat.pbr.specular_ior = ior; }
                 if let Some(tr) = args.f32_kw("trans").or_else(|| args.f32_kw("transmission")) { mat.pbr.transmission_weight = tr; }
@@ -1278,4 +1362,30 @@ fn parse_val(s: &str) -> Result<ArgVal, String> {
         return Ok(ArgVal::Num(n));
     }
     Ok(ArgVal::Ident(s.to_string()))
+}
+
+/// Apply one photometric unit (`lumens=`, `cd=`, `lux=`) to a light, rejecting conflicting
+/// intensity units. `allowed` lists the intensity keywords this light accepts, in that order.
+fn apply_photometric(light: &mut Light, args: &CallArgs, allowed: &[&str]) -> Result<(), String> {
+    const UNITS: [&str; 5] = ["power", "ev", "lumens", "cd", "lux"];
+    let given: Vec<&str> = UNITS.iter().copied().filter(|k| args.kw.contains_key(*k)).collect();
+    if let Some(bad) = given.iter().find(|k| !allowed.contains(k)) {
+        return Err(format!("'{}' does not accept {bad}= (use one of {})", light.name,
+            allowed.iter().map(|k| format!("{k}=")).collect::<Vec<_>>().join(", ")));
+    }
+    if given.len() > 1 {
+        return Err(format!("'{}' sets {} together; choose one intensity unit",
+            light.name, given.iter().map(|k| format!("{k}=")).collect::<Vec<_>>().join(" and ")));
+    }
+    let value = |k: &str| -> Result<Option<f32>, String> {
+        match args.kw.get(k) {
+            None => Ok(None),
+            Some(ArgVal::Num(v)) if v.is_finite() && *v >= 0.0 => Ok(Some(*v)),
+            Some(_) => Err(format!("{k}= must be a finite nonnegative number")),
+        }
+    };
+    if let Some(lm) = value("lumens")? { light.set_lumens(lm); }
+    if let Some(cd) = value("cd")? { light.set_candela(cd); }
+    if let Some(lx) = value("lux")? { light.set_lux(lx); }
+    Ok(())
 }
