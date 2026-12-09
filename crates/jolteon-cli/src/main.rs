@@ -156,6 +156,7 @@ Render options:
   --backend auto|cpu|gpu   Compute backend (Metal on macOS, Vulkan on Windows/Linux, requires `--features gpu`)
   --res WxH                Resolution (default: 512x512)
   --spp N                  Path tracer samples per pixel (default: 16)
+  --noise-threshold FLOAT  Adaptive sampling noise threshold; NOISE_OK fails above 5x it (0 = off, default: 0.02)
   --taa N                  Real-Time mode Halton-jittered TAA accumulation frames (default: 1 = FXAA)
   --shadow-samples N       Real-Time / Fast stratified soft shadow rays per light 1..16 (default: auto)
   --csm N                  Real-Time mode Cascaded Shadow Map splits 1..4 (default: 3)
@@ -256,6 +257,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
                 }
             }
             "--spp" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { cfg.spp = v; } }
+            "--noise-threshold" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<f32>() { cfg.adaptive_threshold = v.max(0.0); } }
             "--taa" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<u32>() { cfg.taa_frames = v.clamp(1, 32); } }
             "--shadow-samples" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<u32>() { cfg.shadow_samples = v.clamp(1, 16); } }
             "--csm" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<u32>() { cfg.csm_cascades = v.clamp(1, 4); } }
