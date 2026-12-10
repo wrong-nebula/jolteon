@@ -174,4 +174,131 @@ impl Texture2D {
             )
         }
     }
+
+    /// Clamped bilinear alpha sample in `[0, 1] × [0, 1]` (zero border wrap for decal silhouettes).
+    #[inline]
+    pub fn sample_alpha_clamped(&self, u: f32, v: f32) -> f32 {
+        if self.width == 0
+            || self.height == 0
+            || !(0.0..=1.0).contains(&u)
+            || !(0.0..=1.0).contains(&v)
+        {
+            return 0.0;
+        }
+        let w = self.width;
+        let h = self.height;
+        let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+        let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let x0 = (fx.floor() as u32).min(w - 1);
+        let y0 = (fy.floor() as u32).min(h - 1);
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+
+        let i00 = ((y0 * w + x0) * 4 + 3) as usize;
+        let i10 = ((y0 * w + x1) * 4 + 3) as usize;
+        let i01 = ((y1 * w + x0) * 4 + 3) as usize;
+        let i11 = ((y1 * w + x1) * 4 + 3) as usize;
+
+        let w00 = (1.0 - tx) * (1.0 - ty);
+        let w10 = tx * (1.0 - ty);
+        let w01 = (1.0 - tx) * ty;
+        let w11 = tx * ty;
+
+        if !self.rgba32f.is_empty() {
+            let d = &self.rgba32f;
+            d[i00] * w00 + d[i10] * w10 + d[i01] * w01 + d[i11] * w11
+        } else {
+            let d = &self.rgba8;
+            (d[i00] as f32 * w00
+                + d[i10] as f32 * w10
+                + d[i01] as f32 * w01
+                + d[i11] as f32 * w11)
+                * (1.0 / 255.0)
+        }
+    }
+
+    /// Halo-free clamped bilinear RGBA decal sample in `[0, 1] × [0, 1]`.
+    /// Interpolates alpha-premultiplied linear RGB and un-premultiplies so straight-alpha PNG decals
+    /// never exhibit dark fringe halos along anti-aliased glyph or sticker borders.
+    #[inline]
+    pub fn sample_bilinear_clamped_alpha(&self, u: f32, v: f32) -> Vec4 {
+        if self.width == 0
+            || self.height == 0
+            || !(0.0..=1.0).contains(&u)
+            || !(0.0..=1.0).contains(&v)
+        {
+            return Vec4::new(0.0, 0.0, 0.0, 0.0);
+        }
+        let w = self.width;
+        let h = self.height;
+        let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+        let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let x0 = (fx.floor() as u32).min(w - 1);
+        let y0 = (fy.floor() as u32).min(h - 1);
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+
+        let idxs = [
+            ((y0 * w + x0) * 4) as usize,
+            ((y0 * w + x1) * 4) as usize,
+            ((y1 * w + x0) * 4) as usize,
+            ((y1 * w + x1) * 4) as usize,
+        ];
+        let ws = [
+            (1.0 - tx) * (1.0 - ty),
+            tx * (1.0 - ty),
+            (1.0 - tx) * ty,
+            tx * ty,
+        ];
+
+        let (mut pr, mut pg, mut pb, mut a_sum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        if !self.rgba32f.is_empty() {
+            let d = &self.rgba32f;
+            for k in 0..4 {
+                let i = idxs[k];
+                let a = d[i + 3];
+                let wa = ws[k] * a;
+                pr += d[i] * wa;
+                pg += d[i + 1] * wa;
+                pb += d[i + 2] * wa;
+                a_sum += wa;
+            }
+        } else if self.is_srgb {
+            const INV255: f32 = 1.0 / 255.0;
+            let tbl = srgb_u8_lut();
+            let d = &self.rgba8;
+            for k in 0..4 {
+                let i = idxs[k];
+                let a = d[i + 3] as f32 * INV255;
+                let wa = ws[k] * a;
+                pr += tbl[d[i] as usize] * wa;
+                pg += tbl[d[i + 1] as usize] * wa;
+                pb += tbl[d[i + 2] as usize] * wa;
+                a_sum += wa;
+            }
+        } else {
+            const INV255: f32 = 1.0 / 255.0;
+            let d = &self.rgba8;
+            for k in 0..4 {
+                let i = idxs[k];
+                let a = d[i + 3] as f32 * INV255;
+                let wa = ws[k] * a;
+                pr += (d[i] as f32 * INV255) * wa;
+                pg += (d[i + 1] as f32 * INV255) * wa;
+                pb += (d[i + 2] as f32 * INV255) * wa;
+                a_sum += wa;
+            }
+        }
+
+        if a_sum > 1e-5 {
+            let inv_a = 1.0 / a_sum;
+            Vec4::new(pr * inv_a, pg * inv_a, pb * inv_a, a_sum.clamp(0.0, 1.0))
+        } else {
+            Vec4::new(0.0, 0.0, 0.0, 0.0)
+        }
+    }
 }

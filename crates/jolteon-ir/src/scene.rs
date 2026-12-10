@@ -1,4 +1,20 @@
-use crate::{Aabb, Mat4, Material, Texture2D, Vec2, Vec3, PI};
+use crate::{
+    Aabb, Mat4, Material, SurfaceDetail, Texture2D, TextureMapping, UvTransform, Vec2, Vec3, PI,
+};
+use std::collections::HashMap;
+
+/// Configuration for crack-free adaptive mesh tessellation and physical micro-displacement.
+#[derive(Clone, Copy, Debug)]
+pub struct DisplaceSpec<'a> {
+    pub max_edge_m: f32,
+    pub max_tris: usize,
+    pub world_from_local: Mat4,
+    pub detail: SurfaceDetail,
+    pub height_tex: Option<&'a Texture2D>,
+    pub tex_amplitude_m: f32,
+    pub mapping: TextureMapping,
+    pub uv_transform: UvTransform,
+}
 
 /// Indexed triangle mesh in local space (Z-up meters).
 #[derive(Clone, Debug, Default)]
@@ -151,6 +167,436 @@ impl Mesh {
     }
 
     pub fn tri_count(&self) -> usize { self.indices.len() }
+
+    /// Extract macro convex CAD ridge & multi-segment `G1` fillet segments on the undisplaced mesh.
+    pub fn extract_convex_edges(&self) -> Vec<ConvexEdgeSeg> {
+        if self.indices.is_empty() || self.positions.is_empty() {
+            return Vec::new();
+        }
+        let quant = |p: Vec3| -> [i64; 3] {
+            [
+                (p.x as f64 * 1e6).round() as i64,
+                (p.y as f64 * 1e6).round() as i64,
+                (p.z as f64 * 1e6).round() as i64,
+            ]
+        };
+        let mut canon_pos: Vec<Vec3> = Vec::new();
+        let mut key_to_cid: HashMap<[i64; 3], u32> = HashMap::with_capacity(self.positions.len());
+        let mut vert_cid: Vec<u32> = Vec::with_capacity(self.positions.len());
+        for &p in &self.positions {
+            let k = quant(p);
+            let cid = *key_to_cid.entry(k).or_insert_with(|| {
+                let id = canon_pos.len() as u32;
+                canon_pos.push(p);
+                id
+            });
+            vert_cid.push(cid);
+        }
+
+        #[derive(Clone, Copy)]
+        struct FaceInfo {
+            n: Vec3,
+            area2: f32,
+            opp_cid: u32,
+        }
+        #[derive(Clone, Copy, Default)]
+        struct EdgeSlot {
+            count: u8,
+            f0: Option<FaceInfo>,
+            f1: Option<FaceInfo>,
+        }
+
+        let mut edge_map: HashMap<(u32, u32), EdgeSlot> =
+            HashMap::with_capacity(self.indices.len() * 2);
+        for &[i0, i1, i2] in &self.indices {
+            let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
+            if i0 >= vert_cid.len() || i1 >= vert_cid.len() || i2 >= vert_cid.len() {
+                continue;
+            }
+            let (c0, c1, c2) = (vert_cid[i0], vert_cid[i1], vert_cid[i2]);
+            if c0 == c1 || c1 == c2 || c2 == c0 {
+                continue;
+            }
+            let p0 = canon_pos[c0 as usize];
+            let p1 = canon_pos[c1 as usize];
+            let p2 = canon_pos[c2 as usize];
+            let cross = (p1 - p0).cross(p2 - p0);
+            let area2 = cross.len();
+            if area2 < 1e-12 {
+                continue;
+            }
+            let n = cross * (1.0 / area2);
+            for &(a, b, opp) in &[(c0, c1, c2), (c1, c2, c0), (c2, c0, c1)] {
+                let key = if a < b { (a, b) } else { (b, a) };
+                let slot = edge_map.entry(key).or_default();
+                if slot.count == 0 {
+                    slot.f0 = Some(FaceInfo {
+                        n,
+                        area2,
+                        opp_cid: opp,
+                    });
+                    slot.count = 1;
+                } else if slot.count == 1 {
+                    slot.f1 = Some(FaceInfo {
+                        n,
+                        area2,
+                        opp_cid: opp,
+                    });
+                    slot.count = 2;
+                } else {
+                    slot.count = 3;
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for (&(ca, cb), slot) in &edge_map {
+            if slot.count != 2 {
+                continue;
+            }
+            let (Some(fa), Some(fb)) = (slot.f0, slot.f1) else {
+                continue;
+            };
+            let dot = fa.n.dot(fb.n).clamp(-1.0, 1.0);
+            if dot > 0.992 {
+                continue;
+            }
+            let pa = canon_pos[ca as usize];
+            let pb = canon_pos[cb as usize];
+            let edge_len = (pb - pa).len();
+            if edge_len < 1e-6 {
+                continue;
+            }
+            let p_opp_b = canon_pos[fb.opp_cid as usize];
+            let p_opp_a = canon_pos[fa.opp_cid as usize];
+            let Some(dir_b) = (p_opp_b - pa).try_normalize() else {
+                continue;
+            };
+            let Some(dir_a) = (p_opp_a - pa).try_normalize() else {
+                continue;
+            };
+            if fa.n.dot(dir_b) > -0.02 || fb.n.dot(dir_a) > -0.02 {
+                continue;
+            }
+
+            let theta = dot.acos();
+            let min_alt = (fa.area2.min(fb.area2)) / edge_len;
+            let r_curv = min_alt / theta.max(1e-4);
+            let strength = if theta >= 0.418 {
+                ((theta - 0.18) * 1.15).clamp(0.35, 1.0)
+            } else if r_curv < 0.0024 {
+                (((0.0024 - r_curv) / 0.0019).clamp(0.15, 0.92))
+                    * ((theta / 0.418).sqrt().clamp(0.45, 1.0))
+            } else {
+                0.0
+            };
+            if strength > 0.05 {
+                out.push(ConvexEdgeSeg {
+                    a: pa,
+                    b: pb,
+                    strength,
+                });
+            }
+        }
+        out
+    }
+
+    /// Adaptively tessellate edges longer than `spec.max_edge_m` without T-junctions across hard
+    /// normal/UV seams, displace vertices along welded position normals, and refresh smooth-group normals.
+    pub fn displace_crack_free(&mut self, spec: &DisplaceSpec<'_>) {
+        if self.indices.is_empty() || self.positions.is_empty() {
+            return;
+        }
+        self.ensure_normals();
+        self.ensure_uvs();
+        let had_tangents =
+            self.tangents.len() == self.positions.len() && !self.tangents.is_empty();
+
+        let quant_pos = |p: Vec3| -> [i64; 3] {
+            [
+                (p.x as f64 * 1e6).round() as i64,
+                (p.y as f64 * 1e6).round() as i64,
+                (p.z as f64 * 1e6).round() as i64,
+            ]
+        };
+
+        let max_e = spec.max_edge_m;
+        let max_tris = spec.max_tris.max(self.indices.len());
+        if max_e > 1e-5 {
+            let max_e2 = max_e * max_e;
+            for _pass in 0..6 {
+                if self.indices.len() >= max_tris {
+                    break;
+                }
+                let mut canon_by_key: HashMap<[i64; 3], Vec3> =
+                    HashMap::with_capacity(self.positions.len());
+                let mut v_canon: Vec<Vec3> = Vec::with_capacity(self.positions.len());
+                for &p in &self.positions {
+                    let k = quant_pos(p);
+                    let cp = *canon_by_key.entry(k).or_insert(p);
+                    v_canon.push(cp);
+                }
+
+                let mut attr_edge_mid: HashMap<(u32, u32), u32> = HashMap::new();
+                let mut next_tris: Vec<[u32; 3]> = Vec::with_capacity(self.indices.len() * 2);
+                let mut next_mats: Vec<u32> = Vec::with_capacity(self.tri_materials.len() * 2);
+                let mut any_split = false;
+
+                for (ti, &[i0, i1, i2]) in self.indices.iter().enumerate() {
+                    let mat_id = self.tri_materials.get(ti).copied().unwrap_or(0);
+                    let budget_ok = next_tris.len() + 4 <= max_tris + 4;
+
+                    let mut split_edge = |a: u32, b: u32| -> Option<u32> {
+                        if !budget_ok {
+                            return None;
+                        }
+                        let pa = v_canon[a as usize];
+                        let pb = v_canon[b as usize];
+                        if (pb - pa).len_sq() <= max_e2 {
+                            return None;
+                        }
+                        let key = if a < b { (a, b) } else { (b, a) };
+                        if let Some(&mid) = attr_edge_mid.get(&key) {
+                            return Some(mid);
+                        }
+                        let mid_pos = (pa + pb) * 0.5;
+                        let mid_n = (self.normals[a as usize] + self.normals[b as usize])
+                            .try_normalize()
+                            .unwrap_or(self.normals[a as usize]);
+                        let mid_uv = (self.uvs[a as usize] + self.uvs[b as usize]) * 0.5;
+                        let new_idx = self.positions.len() as u32;
+                        self.positions.push(mid_pos);
+                        v_canon.push(mid_pos);
+                        self.normals.push(mid_n);
+                        self.uvs.push(mid_uv);
+                        if had_tangents {
+                            let ta = self.tangents[a as usize];
+                            let tb = self.tangents[b as usize];
+                            let t = Vec3::new(ta[0] + tb[0], ta[1] + tb[1], ta[2] + tb[2])
+                                .try_normalize()
+                                .unwrap_or(Vec3::X);
+                            self.tangents.push([t.x, t.y, t.z, ta[3]]);
+                        }
+                        attr_edge_mid.insert(key, new_idx);
+                        Some(new_idx)
+                    };
+
+                    let m01 = split_edge(i0, i1);
+                    let m12 = split_edge(i1, i2);
+                    let m20 = split_edge(i2, i0);
+                    let count =
+                        u8::from(m01.is_some()) + u8::from(m12.is_some()) + u8::from(m20.is_some());
+                    if count > 0 {
+                        any_split = true;
+                    }
+                    let mut push_tri = |t: [u32; 3]| {
+                        next_tris.push(t);
+                        next_mats.push(mat_id);
+                    };
+
+                    match (m01, m12, m20) {
+                        (None, None, None) => push_tri([i0, i1, i2]),
+                        (Some(m), None, None) => {
+                            push_tri([i0, m, i2]);
+                            push_tri([m, i1, i2]);
+                        }
+                        (None, Some(m), None) => {
+                            push_tri([i1, m, i0]);
+                            push_tri([m, i2, i0]);
+                        }
+                        (None, None, Some(m)) => {
+                            push_tri([i2, m, i1]);
+                            push_tri([m, i0, i1]);
+                        }
+                        (Some(a), Some(b), None) => {
+                            push_tri([a, i1, b]);
+                            let d_a2 = (v_canon[a as usize] - v_canon[i2 as usize]).len_sq();
+                            let d_b0 = (v_canon[b as usize] - v_canon[i0 as usize]).len_sq();
+                            if d_a2 <= d_b0 {
+                                push_tri([i0, a, i2]);
+                                push_tri([a, b, i2]);
+                            } else {
+                                push_tri([i0, a, b]);
+                                push_tri([i0, b, i2]);
+                            }
+                        }
+                        (None, Some(a), Some(b)) => {
+                            push_tri([a, i2, b]);
+                            let d_a0 = (v_canon[a as usize] - v_canon[i0 as usize]).len_sq();
+                            let d_b1 = (v_canon[b as usize] - v_canon[i1 as usize]).len_sq();
+                            if d_a0 <= d_b1 {
+                                push_tri([i1, a, i0]);
+                                push_tri([a, b, i0]);
+                            } else {
+                                push_tri([i1, a, b]);
+                                push_tri([i1, b, i0]);
+                            }
+                        }
+                        (Some(b), None, Some(a)) => {
+                            push_tri([a, i0, b]);
+                            let d_a1 = (v_canon[a as usize] - v_canon[i1 as usize]).len_sq();
+                            let d_b2 = (v_canon[b as usize] - v_canon[i2 as usize]).len_sq();
+                            if d_a1 <= d_b2 {
+                                push_tri([i2, a, i1]);
+                                push_tri([a, b, i1]);
+                            } else {
+                                push_tri([i2, a, b]);
+                                push_tri([i2, b, i1]);
+                            }
+                        }
+                        (Some(a), Some(b), Some(c)) => {
+                            push_tri([i0, a, c]);
+                            push_tri([a, i1, b]);
+                            push_tri([c, b, i2]);
+                            push_tri([a, b, c]);
+                        }
+                    }
+                }
+                self.indices = next_tris;
+                self.tri_materials = next_mats;
+                if !any_split {
+                    break;
+                }
+            }
+        }
+
+        let has_proc = spec.detail.has_procedural_grain();
+        let has_tex = spec.height_tex.is_some() && spec.tex_amplitude_m.abs() > 1e-8;
+        if !has_proc && !has_tex {
+            self.recompute_bounds();
+            return;
+        }
+
+        #[derive(Default)]
+        struct PosGroup {
+            pos_local: Vec3,
+            n_sum_local: Vec3,
+            uv_sum: Vec2,
+            count: u32,
+        }
+
+        let mut groups: Vec<PosGroup> = Vec::new();
+        let mut key_to_gid: HashMap<[i64; 3], usize> = HashMap::with_capacity(self.positions.len());
+        let mut vert_gid: Vec<usize> = Vec::with_capacity(self.positions.len());
+
+        for (vi, &p) in self.positions.iter().enumerate() {
+            let k = quant_pos(p);
+            let gid = *key_to_gid.entry(k).or_insert_with(|| {
+                let id = groups.len();
+                groups.push(PosGroup {
+                    pos_local: p,
+                    ..PosGroup::default()
+                });
+                id
+            });
+            groups[gid].uv_sum = groups[gid].uv_sum + self.uvs[vi];
+            groups[gid].count += 1;
+            vert_gid.push(gid);
+        }
+
+        for &[i0, i1, i2] in &self.indices {
+            let p0 = self.positions[i0 as usize];
+            let p1 = self.positions[i1 as usize];
+            let p2 = self.positions[i2 as usize];
+            let fn_area = (p1 - p0).cross(p2 - p0);
+            groups[vert_gid[i0 as usize]].n_sum_local += fn_area;
+            groups[vert_gid[i1 as usize]].n_sum_local += fn_area;
+            groups[vert_gid[i2 as usize]].n_sum_local += fn_area;
+        }
+
+        let inv_world = spec.world_from_local.inverse();
+        let mut group_delta_local: Vec<Vec3> = Vec::with_capacity(groups.len());
+
+        for g in &groups {
+            let n_loc = g.n_sum_local.try_normalize().unwrap_or(Vec3::Z);
+            let p_world = spec.world_from_local.transform_point(g.pos_local);
+            let n_world = Mat4::transform_normal_with_inv(inv_world, n_loc)
+                .try_normalize()
+                .unwrap_or(n_loc);
+
+            let mut h_m = 0.0f32;
+            if has_proc {
+                let (hp, _) = spec.detail.eval_grain_height_and_grad(p_world);
+                h_m += hp;
+            }
+            if let Some(tex) = spec.height_tex {
+                if spec.tex_amplitude_m.abs() > 1e-8 {
+                    let h_raw = match spec.mapping {
+                        TextureMapping::Uv => {
+                            let avg_uv = g.uv_sum * (1.0 / g.count.max(1) as f32);
+                            let uv_x = spec.uv_transform.apply([avg_uv.x, avg_uv.y]);
+                            tex.sample_bilinear(uv_x[0], uv_x[1]).x
+                        }
+                        TextureMapping::Triplanar { scale } => {
+                            let sc = scale.max(1e-4);
+                            let ax = n_world.x.abs();
+                            let ay = n_world.y.abs();
+                            let az = n_world.z.abs();
+                            let (wx, wy, wz) = (
+                                ax * ax * ax * ax,
+                                ay * ay * ay * ay,
+                                az * az * az * az,
+                            );
+                            let inv = 1.0 / (wx + wy + wz).max(1e-6);
+                            tex.sample_bilinear(p_world.y * sc, p_world.z * sc).x * (wx * inv)
+                                + tex.sample_bilinear(p_world.x * sc, p_world.z * sc).x * (wy * inv)
+                                + tex.sample_bilinear(p_world.x * sc, p_world.y * sc).x * (wz * inv)
+                        }
+                    };
+                    h_m += (h_raw * 2.0 - 1.0) * spec.tex_amplitude_m;
+                }
+            }
+
+            let p_world_disp = p_world + n_world * h_m;
+            let p_local_disp = inv_world.transform_point(p_world_disp);
+            group_delta_local.push(p_local_disp - g.pos_local);
+        }
+
+        let mut smooth_keys: Vec<(usize, [i32; 3])> = Vec::with_capacity(self.positions.len());
+        let mut smooth_map: HashMap<(usize, [i32; 3]), usize> =
+            HashMap::with_capacity(self.positions.len());
+        let mut vert_sid: Vec<usize> = Vec::with_capacity(self.positions.len());
+        for (vi, &n) in self.normals.iter().enumerate() {
+            let gid = vert_gid[vi];
+            let nk = [
+                (n.x * 200.0).round() as i32,
+                (n.y * 200.0).round() as i32,
+                (n.z * 200.0).round() as i32,
+            ];
+            let sid = *smooth_map.entry((gid, nk)).or_insert_with(|| {
+                let id = smooth_keys.len();
+                smooth_keys.push((gid, nk));
+                id
+            });
+            vert_sid.push(sid);
+            self.positions[vi] = groups[gid].pos_local + group_delta_local[gid];
+        }
+
+        let mut smooth_acc = vec![Vec3::ZERO; smooth_keys.len()];
+        for &[i0, i1, i2] in &self.indices {
+            let p0 = self.positions[i0 as usize];
+            let p1 = self.positions[i1 as usize];
+            let p2 = self.positions[i2 as usize];
+            let fn_area = (p1 - p0).cross(p2 - p0);
+            smooth_acc[vert_sid[i0 as usize]] += fn_area;
+            smooth_acc[vert_sid[i1 as usize]] += fn_area;
+            smooth_acc[vert_sid[i2 as usize]] += fn_area;
+        }
+
+        for (vi, &sid) in vert_sid.iter().enumerate() {
+            if let Some(nn) = smooth_acc[sid].try_normalize() {
+                self.normals[vi] = nn;
+                if had_tangents {
+                    let t_old = self.tangents[vi];
+                    let tv = Vec3::new(t_old[0], t_old[1], t_old[2]);
+                    if let Some(to) = (tv - nn * nn.dot(tv)).try_normalize() {
+                        self.tangents[vi] = [to.x, to.y, to.z, t_old[3]];
+                    }
+                }
+            }
+        }
+        self.recompute_bounds();
+    }
 }
 
 /// Scene object instance referencing a `Mesh`.
@@ -165,6 +611,9 @@ pub struct SceneObject {
     pub is_hero: bool,
     pub is_shadow_catcher: bool,
     pub visible: bool,
+    /// When `false` (e.g. studio `flag_card` negative-fill absorbers), primary camera rays pass straight
+    /// through while secondary bounce and shadow rays interact at full physical opacity.
+    pub visible_camera: bool,
     pub casts_shadow: bool,
     /// Automatically flagged for `UCX_*` / `UBX_*` / `USP_*` collision hulls (e.g. from Hullyeah).
     pub is_collision_hull: bool,
@@ -184,6 +633,7 @@ impl SceneObject {
             is_hero: true,
             is_shadow_catcher: false,
             visible: true,
+            visible_camera: true,
             casts_shadow: true,
             is_collision_hull: false,
             lod_level: 0,
@@ -294,7 +744,7 @@ impl Camera {
         let half_fov_y = (self.fov_y_deg * 0.5 * PI / 180.0).max(0.05);
         let half_fov_x = (half_fov_y.tan() * aspect.max(0.1)).atan();
         let min_half_fov = half_fov_y.min(half_fov_x);
-        let fill_clamped = fill.clamp(0.15, 0.92);
+        let fill_clamped = fill.clamp(0.15, 3.0);
         let dist = radius / (min_half_fov.sin() * fill_clamped);
         self.target = center;
         self.pos = center + dir_from_target * dist;
@@ -363,6 +813,8 @@ pub struct Light {
     pub power: f32,
     /// Cycles Light Falloff smoothing in squared scene units.
     pub falloff_smooth: f32,
+    /// Studio softbox UV edge feathering (`0.0` = sharp uniform edge, `0.0..=0.98` = flux-conserving smoothstep baffle roll-off).
+    pub feather: f32,
 }
 
 impl Light {
@@ -374,6 +826,7 @@ impl Light {
             mesh_emitter: false,
             angular_profile: None,
             falloff_smooth: 0.0,
+            feather: 0.0,
             visible_camera: false,
             kind: LightKind::AreaRect { size_x: size_x.max(0.01), size_y: size_y.max(0.01), spread_rad: PI },
             pos,
@@ -392,6 +845,7 @@ impl Light {
             mesh_emitter: false,
             angular_profile: None,
             falloff_smooth: 0.0,
+            feather: 0.0,
             visible_camera: false,
             kind: LightKind::AreaDisk { radius: radius.max(0.005), spread_rad: PI },
             pos,
@@ -408,6 +862,7 @@ impl Light {
             mesh_emitter: false,
             angular_profile: None,
             falloff_smooth: 0.0,
+            feather: 0.0,
             visible_camera: false,
             kind: LightKind::Sun { angular_diameter_rad: (angle_deg.max(0.05)) * PI / 180.0 },
             pos: Vec3::ZERO,
@@ -424,6 +879,7 @@ impl Light {
             mesh_emitter: false,
             angular_profile: None,
             falloff_smooth: 0.0,
+            feather: 0.0,
             visible_camera: false,
             kind: LightKind::Point { radius: radius.max(0.0) },
             pos,
@@ -451,6 +907,7 @@ impl Light {
             mesh_emitter: false,
             angular_profile: None,
             falloff_smooth: 0.0,
+            feather: 0.0,
             visible_camera: false,
             kind: LightKind::Spot {
                 radius: radius.max(0.0),
@@ -558,6 +1015,48 @@ impl Light {
             LightKind::Sun { .. } => self.color * self.power,
             LightKind::Point { .. } | LightKind::Spot { .. } => self.color * (self.power / (4.0 * PI)),
         }
+    }
+
+    /// Flux-conserving angular honeycomb-grid beam-spread multiplier (`1.0` when `spread_rad >= PI`).
+    #[inline]
+    pub fn eval_spread_shaping(spread_rad: f32, cos_l: f32) -> f32 {
+        if spread_rad >= PI - 1e-4 {
+            return 1.0;
+        }
+        let ratio = PI / spread_rad.clamp(0.08, PI);
+        let p = ((ratio * ratio - 1.0) * 1.5).max(0.0);
+        0.5 * (p + 2.0) * cos_l.clamp(0.0, 1.0).powf(p)
+    }
+
+    /// Exact flux-conserving softbox UV edge feathering + beam-spread multiplier on `AreaRect`
+    /// (`u_norm`, `v_norm` in `[-1, 1]`). Returns exact `1.0` when `feather == 0` and `spread_rad == PI`.
+    #[inline]
+    pub fn eval_rect_shaping(&self, spread_rad: f32, u_norm: f32, v_norm: f32, cos_l: f32) -> f32 {
+        let ang = Self::eval_spread_shaping(spread_rad, cos_l);
+        let f = self.feather.clamp(0.0, 0.98);
+        if f <= 1e-4 {
+            return ang;
+        }
+        let rx = ((1.0 - u_norm.abs()) / f).clamp(0.0, 1.0);
+        let ry = ((1.0 - v_norm.abs()) / f).clamp(0.0, 1.0);
+        let wx = rx * rx * (3.0 - 2.0 * rx);
+        let wy = ry * ry * (3.0 - 2.0 * ry);
+        let mean_1d = (1.0 - 0.5 * f).max(0.05);
+        ang * (wx * wy) / (mean_1d * mean_1d)
+    }
+
+    /// Exact flux-conserving softbox radial feathering + beam-spread multiplier on `AreaDisk` (`r_norm` in `[0, 1]`).
+    #[inline]
+    pub fn eval_disk_shaping(&self, spread_rad: f32, r_norm: f32, cos_l: f32) -> f32 {
+        let ang = Self::eval_spread_shaping(spread_rad, cos_l);
+        let f = self.feather.clamp(0.0, 0.98);
+        if f <= 1e-4 {
+            return ang;
+        }
+        let rt = ((1.0 - r_norm.clamp(0.0, 1.0)) / f).clamp(0.0, 1.0);
+        let wr = rt * rt * (3.0 - 2.0 * rt);
+        let mean_disk = (1.0 - f + 0.3 * f * f).max(0.05);
+        ang * wr / mean_disk
     }
 }
 
@@ -853,6 +1352,10 @@ pub struct RenderConfig {
     pub exposure_ev: f32,
     pub auto_exposure: bool,
     pub bloom_strength: f32,
+    /// Procedural optical lens-dirt / combiner-glass dust scattering illuminated by bright glare (`0.0..=1.0`).
+    pub lens_dirt: f32,
+    /// Physical optical chromatic dispersion (spectral glare shift + quadratic lateral lens CA, `0.0..=1.0`).
+    pub lens_dispersion: f32,
     pub ssr_enabled: bool,
     pub ssilvb_enabled: bool,
     pub sdf_ao_enabled: bool,
@@ -873,6 +1376,11 @@ pub struct RenderConfig {
     pub include_collision_hulls: bool,
     pub lod_level: u8,
     pub transparent_bg: bool,
+    /// Dark-field studio photography mode: evaluates `EXP_OK` over foreground hero pixels (`obj_id != 0`)
+    /// so intentional `#000000` dark-field studio voids pass `--strict` while under/overexposed heroes still fail.
+    pub dark_field: bool,
+    /// Explicit macro/bust framing mode: allows hero geometry to intentionally cross the frame border (`CLIP=0`).
+    pub allow_crop: bool,
     /// Indirect bounce radiance luminance clamp (`<= 0.0` disables clamping for unbiased verification).
     pub indirect_clamp: f32,
     /// Secondary-bounce glossy roughness clamping (Filter Glossy; `false` for unbiased verification).
@@ -893,6 +1401,8 @@ impl Default for RenderConfig {
             exposure_ev: 0.0,
             auto_exposure: false,
             bloom_strength: 0.03,
+            lens_dirt: 0.0,
+            lens_dispersion: 0.0,
             ssr_enabled: true,
             ssilvb_enabled: true,
             sdf_ao_enabled: false,
@@ -907,6 +1417,8 @@ impl Default for RenderConfig {
             include_collision_hulls: false,
             lod_level: 0,
             transparent_bg: false,
+            dark_field: false,
+            allow_crop: false,
             indirect_clamp: 10.0,
             filter_glossy: true,
         }
@@ -929,16 +1441,76 @@ impl CyclesSampling {
     }
 }
 
+/// Undisplaced local-space convex ridge or tight CAD fillet segment for continuous physical-mm edge wear.
+#[derive(Clone, Copy, Debug)]
+pub struct ConvexEdgeSeg {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub strength: f32,
+}
+
+/// Physical shading preset for OBB-projected vector/raster decals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecalPreset {
+    #[default]
+    Silkscreen,
+    FoilSticker,
+}
+
+impl DecalPreset {
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "silkscreen" | "ink" | "pad_print" | "laser_mark" => Some(Self::Silkscreen),
+            "foil_sticker" | "foil" | "sticker" | "vinyl" => Some(Self::FoilSticker),
+            _ => None,
+        }
+    }
+}
+
+/// Oriented Bounding Box (OBB) decal projection frame in Z-up world space (`asset.extras.sculta_decals` or DSL).
+#[derive(Clone, Debug)]
+pub struct DecalAnchor {
+    pub name: String,
+    pub target_part: Option<String>,
+    pub bind_obj_idx: Option<usize>,
+    pub bind_world_from_local: Mat4,
+    pub origin: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub normal: Vec3,
+    pub size: Vec3,
+    pub default_preset: DecalPreset,
+}
+
+/// Active RGBA decal bound to a named [`DecalAnchor`].
+#[derive(Clone, Debug)]
+pub struct DecalLayer {
+    pub anchor_name: String,
+    pub anchor_idx: usize,
+    pub texture_id: u32,
+    pub preset: DecalPreset,
+    pub opacity: f32,
+    pub thickness_m: f32,
+    pub crinkle: f32,
+    pub peel: f32,
+    /// Corner & edge vinyl scuff/alpha erosion strength (`0.0..1.5`).
+    pub scuff: f32,
+    pub roughness: f32,
+}
+
 /// Complete Scene IR shared across CPU, WASM, DSL, MCP, and future GPU crate.
 /// Heavy payloads (`meshes` via `Arc<Mesh>`, `textures` via `Arc<Vec<u8>>` inside `Texture2D`)
 /// make `Scene::clone()` genuinely O(1) CoW for transactional `Session::snapshot()`.
 #[derive(Clone, Debug)]
 pub struct Scene {
     pub meshes: Vec<std::sync::Arc<Mesh>>,
+    pub mesh_convex_edges: Vec<std::sync::Arc<Vec<ConvexEdgeSeg>>>,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture2D>,
     pub objects: Vec<SceneObject>,
     pub lights: Vec<Light>,
+    pub decal_anchors: Vec<DecalAnchor>,
+    pub decals: Vec<DecalLayer>,
     pub camera: Camera,
     /// True if `camera` was explicitly imported from a loaded `.glb`/`.gltf`/`.blend` scene.
     pub camera_from_asset: bool,
@@ -959,10 +1531,13 @@ impl Default for Scene {
     fn default() -> Self {
         Self {
             meshes: Vec::new(),
+            mesh_convex_edges: Vec::new(),
             materials: vec![Material::default()],
             textures: Vec::new(),
             objects: Vec::new(),
             lights: Vec::new(),
+            decal_anchors: Vec::new(),
+            decals: Vec::new(),
             camera: Camera::default(),
             camera_from_asset: false,
             view_transform: None,
@@ -995,8 +1570,34 @@ impl Scene {
         mesh.ensure_uvs();
         mesh.ensure_tangents();
         mesh.recompute_bounds();
+        let edges = std::sync::Arc::new(mesh.extract_convex_edges());
         let idx = self.meshes.len();
         self.meshes.push(std::sync::Arc::new(mesh));
+        self.mesh_convex_edges.push(edges);
+        idx
+    }
+
+    pub fn add_displaced_mesh_from(&mut self, source_mesh_idx: usize, mesh: Mesh) -> usize {
+        let edges = self
+            .mesh_convex_edges
+            .get(source_mesh_idx)
+            .cloned()
+            .unwrap_or_else(|| {
+                let fallback = self
+                    .meshes
+                    .get(source_mesh_idx)
+                    .map(|m| m.extract_convex_edges())
+                    .unwrap_or_default();
+                std::sync::Arc::new(fallback)
+            });
+        let idx = self.meshes.len();
+        self.meshes.push(std::sync::Arc::new(mesh));
+        if self.mesh_convex_edges.len() == idx {
+            self.mesh_convex_edges.push(edges);
+        } else {
+            self.mesh_convex_edges.resize_with(idx, Default::default);
+            self.mesh_convex_edges.push(edges);
+        }
         idx
     }
 

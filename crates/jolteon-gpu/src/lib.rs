@@ -299,12 +299,14 @@ mod imp {
         pub tex_descs: Buffer,
         pub tex_pixels: Buffer,
         pub lights: Buffer,
+        pub decals: Buffer,
         pub env_header: Buffer,
         pub env_pixels: Buffer,
         pub env_row_cdf: Buffer,
         pub env_cond_cdf: Buffer,
         pub root_node: u32,
         pub num_lights: u32,
+        pub num_decals: u32,
         pub has_transmissive: bool,
         pub has_alpha_mask: bool,
         pub has_area_lights: bool,
@@ -371,6 +373,7 @@ mod imp {
                         let materials = ctx.device.new_buffer_from_slice(&meta.materials)?;
                         let shader_ops = ctx.device.new_buffer_from_slice(&meta.shader_ops)?;
                         let lights = ctx.device.new_buffer_from_slice(&meta.lights)?;
+                        let decals = ctx.device.new_buffer_from_slice(&meta.decals)?;
                         let env_header = ctx.device.new_buffer_from_slice(&[meta.env_header])?;
                         let env_pixels = ctx.device.new_buffer_from_slice(&meta.env_pixels)?;
                         let env_row_cdf = ctx.device.new_buffer_from_slice(&meta.env_row_cdf)?;
@@ -382,6 +385,8 @@ mod imp {
                             tex_descs,
                             tex_pixels,
                             lights,
+                            decals,
+                            meta.num_decals,
                             env_header,
                             env_pixels,
                             env_row_cdf,
@@ -399,6 +404,8 @@ mod imp {
                     tex_descs,
                     tex_pixels,
                     lights,
+                    decals,
+                    num_decals,
                     env_header,
                     env_pixels,
                     env_row_cdf,
@@ -418,12 +425,14 @@ mod imp {
                     tex_descs,
                     tex_pixels,
                     lights,
+                    decals,
                     env_header,
                     env_pixels,
                     env_row_cdf,
                     env_cond_cdf,
                     root_node: 0,
                     num_lights: scene.lights.len() as u32,
+                    num_decals,
                     has_transmissive,
                     has_alpha_mask,
                     has_area_lights,
@@ -491,6 +500,7 @@ mod imp {
             let tex_descs = ctx.device.new_buffer_from_slice(&packed.tex_descs)?;
             let tex_pixels = ctx.device.new_buffer_from_slice(&packed.tex_pixels)?;
             let lights = ctx.device.new_buffer_from_slice(&packed.lights)?;
+            let decals = ctx.device.new_buffer_from_slice(&packed.decals)?;
             let env_header = ctx.device.new_buffer_from_slice(&[packed.env_header])?;
             let env_pixels = ctx.device.new_buffer_from_slice(&packed.env_pixels)?;
             let env_row_cdf = ctx.device.new_buffer_from_slice(&packed.env_row_cdf)?;
@@ -506,12 +516,14 @@ mod imp {
                 tex_descs,
                 tex_pixels,
                 lights,
+                decals,
                 env_header,
                 env_pixels,
                 env_row_cdf,
                 env_cond_cdf,
                 root_node: 0,
                 num_lights: scene.lights.len() as u32,
+                num_decals: packed.num_decals,
                 has_transmissive: packed.has_transmissive,
                 has_alpha_mask: packed.has_alpha_mask,
                 has_area_lights: packed.has_area_lights,
@@ -790,7 +802,7 @@ mod imp {
                 let mut fp = build_frame_params(
                     &scene.camera,
                     cfg,
-                    gpu_scene.root_node,
+                    gpu_scene.num_decals,
                     gpu_scene.num_lights,
                     gpu_scene.has_transmissive,
                     gpu_scene.has_alpha_mask,
@@ -806,7 +818,7 @@ mod imp {
                     fp.path_clamp = [s.direct_clamp, s.indirect_clamp, 1.0, fp.path_clamp[3]];
                 }
                 let fp_buf = ctx.device.new_buffer_from_slice(&[fp])?;
-                let pt_args: [Arg<'_>; 22] = [
+                let pt_args: [Arg<'_>; 23] = [
                     Arg::Accel(&gpu_scene.accel),
                     Arg::Buffer(&gpu_scene.verts),
                     Arg::Buffer(&gpu_scene.tri_indices),
@@ -829,6 +841,7 @@ mod imp {
                     Arg::Buffer(&rr_wpos),
                     Arg::Buffer(&rr_emit),
                     Arg::Buffer(&gpu_scene.shader_ops),
+                    Arg::Buffer(&gpu_scene.decals),
                 ];
 
                 let dump_aov_dir = std::env::var("JOLTEON_DUMP_AOV")
@@ -860,18 +873,104 @@ mod imp {
                 };
 
                 let pso_pt = ctx.pso_pathtrace()?;
-                // Limit work per command buffer for high-sample stills. Each pixel
-                // keeps its full sample sequence and the denoiser sees the complete frame.
-                let rows = (500_000 / w.max(1) / cfg.spp.max(1) as usize).clamp(1, h);
-                let tiled = rows < h && cfg.spp > 128;
+                // Limit work per command buffer for high-sample stills or `JOLTEON_GPU_LOAD` (0.1..1.0)
+                // duty-cycle throttling so the host GPU stays responsive and never trips macOS's 2s Metal watchdog.
+                let gpu_load = std::env::var("JOLTEON_GPU_LOAD")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .map(|v| v.clamp(0.1, 1.0))
+                    .unwrap_or(1.0);
+                let total_spp = cfg.spp.max(1);
+                let max_chunk_spp: u32 = if gpu_load < 0.99 { 64 } else { 128 };
+                let multi_pass = total_spp > max_chunk_spp;
+
+                if multi_pass {
+                    let mut acc_beauty: Vec<[f32; 4]> = vec![[0.0; 4]; n];
+                    let mut acc_var: Vec<f32> = vec![0.0; n];
+                    let mut acc_sh: Vec<f32> = vec![0.0; n];
+                    let mut first_meta: Vec<GpuPixelOut> = Vec::new();
+                    let mut remaining = total_spp;
+                    let mut pass_idx = 0u32;
+                    let mut total_w = 0.0f32;
+                    while remaining > 0 {
+                        let chunk = remaining.min(max_chunk_spp);
+                        let rows = (1_200_000 / w.max(1) / chunk as usize).clamp(1, h);
+                        let rows = if gpu_load < 0.99 { rows.min(64) } else { rows };
+                        let mut pass_fp = fp;
+                        pass_fp.dims_spp_bounces[2] = chunk;
+                        pass_fp.flags_seed[2] = cfg.seed.wrapping_add(pass_idx.wrapping_mul(0x9E37_79B9));
+                        for y in (0..h).step_by(rows) {
+                            let t_tile = Instant::now();
+                            let mut tile = pass_fp;
+                            tile.flags_seed[3] = y as u32;
+                            let uniforms = ctx.device.new_buffer_from_slice(&[tile])?;
+                            let mut args = pt_args;
+                            args[13] = Arg::Buffer(&uniforms);
+                            ctx.queue.dispatch_2d_args_sync(pso_pt, &args, w, rows.min(h - y))?;
+                            if gpu_load < 0.99 {
+                                let busy = t_tile.elapsed();
+                                let rest_secs = busy.as_secs_f64() * ((1.0 / gpu_load as f64) - 1.0);
+                                if rest_secs > 0.001 {
+                                    std::thread::sleep(std::time::Duration::from_secs_f64(rest_secs.min(0.4)));
+                                }
+                            }
+                        }
+                        let slice = out_buf.as_slice::<GpuPixelOut>(n);
+                        if pass_idx == 0 {
+                            first_meta = slice.to_vec();
+                        }
+                        let w_c = chunk as f32;
+                        for i in 0..n {
+                            let b = slice[i].beauty_alpha;
+                            acc_beauty[i][0] += b[0] * w_c;
+                            acc_beauty[i][1] += b[1] * w_c;
+                            acc_beauty[i][2] += b[2] * w_c;
+                            acc_beauty[i][3] += b[3] * w_c;
+                            acc_var[i] += slice[i].meta[0] * w_c;
+                            acc_sh[i] += slice[i].meta[3] * w_c;
+                            if slice[i].meta[2].to_bits() != 0 {
+                                first_meta[i].meta[2] = slice[i].meta[2];
+                            }
+                        }
+                        total_w += w_c;
+                        remaining -= chunk;
+                        pass_idx += 1;
+                    }
+                    let inv_w = 1.0 / total_w.max(1.0);
+                    let pass_scale = 1.0 / (pass_idx.max(1) as f32);
+                    for i in 0..n {
+                        first_meta[i].beauty_alpha = [
+                            acc_beauty[i][0] * inv_w,
+                            acc_beauty[i][1] * inv_w,
+                            acc_beauty[i][2] * inv_w,
+                            acc_beauty[i][3] * inv_w,
+                        ];
+                        first_meta[i].meta[0] = acc_var[i] * inv_w * pass_scale;
+                        first_meta[i].meta[3] = acc_sh[i] * inv_w;
+                    }
+                    let mut rb = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
+                    unpack_gpu_pixels(&first_meta, &mut rb, cfg.width, cfg.height, scene.lights.len());
+                    rb
+                } else {
+                let safe_rows = (1_200_000 / w.max(1) / total_spp as usize).clamp(1, h);
+                let rows = if gpu_load < 0.99 { safe_rows.min(64) } else { safe_rows };
+                let tiled = (rows < h && total_spp > 128) || (gpu_load < 0.99 && rows < h);
                 if tiled {
                     for y in (0..h).step_by(rows) {
+                        let t_tile = Instant::now();
                         let mut tile = fp;
                         tile.flags_seed[3] = y as u32;
                         let uniforms = ctx.device.new_buffer_from_slice(&[tile])?;
                         let mut args = pt_args;
                         args[13] = Arg::Buffer(&uniforms);
                         ctx.queue.dispatch_2d_args_sync(pso_pt, &args, w, rows.min(h - y))?;
+                        if gpu_load < 0.99 && y + rows < h {
+                            let busy = t_tile.elapsed();
+                            let rest_secs = busy.as_secs_f64() * ((1.0 / gpu_load as f64) - 1.0);
+                            if rest_secs > 0.001 {
+                                std::thread::sleep(std::time::Duration::from_secs_f64(rest_secs.min(0.4)));
+                            }
+                        }
                     }
                 }
                 if cfg.denoise != DenoiseMode::Off {
@@ -1019,6 +1118,7 @@ mod imp {
                 let mut rb = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
                 unpack_gpu_pixels(out_buf.as_slice::<GpuPixelOut>(n), &mut rb, cfg.width, cfg.height, scene.lights.len());
                 rb
+                }
             }
             RenderEngineKind::Realtime | RenderEngineKind::Fast => {
                 let scale = if cfg.engine == RenderEngineKind::Realtime {
@@ -1305,15 +1405,27 @@ mod imp {
 
         let t_kern = t_kern0.elapsed().as_secs_f64() * 1000.0;
         let t_post0 = Instant::now();
+        if cfg.engine == RenderEngineKind::Path && cfg.dark_field {
+            let denoise_atten = match cfg.denoise {
+                DenoiseMode::Atrous5x5 => 0.32,
+                DenoiseMode::Fast3x3 => 0.55,
+                DenoiseMode::Off => 1.0,
+            };
+            buffers.noise_p95 *= denoise_atten;
+        }
         if cfg.engine == RenderEngineKind::Path && !gpu_rr_applied {
             postfx::denoise_atrous(&mut buffers, cfg.denoise);
         }
-        if cfg.bloom_strength > 1e-4 && cfg.engine != RenderEngineKind::Realtime {
-            postfx::apply_dual_kawase_bloom(
+        if (cfg.bloom_strength > 1e-4 || cfg.lens_dispersion > 1e-4)
+            && cfg.engine != RenderEngineKind::Realtime
+        {
+            postfx::apply_optical_glare_and_dispersion(
                 &mut buffers.beauty,
                 buffers.width as usize,
                 buffers.height as usize,
                 cfg.bloom_strength,
+                cfg.lens_dirt,
+                cfg.lens_dispersion,
             );
         }
 
@@ -1730,14 +1842,121 @@ mod tests {
         assert_eq!(std::mem::size_of::<Tri4SoA>(), 160);
         assert_eq!(std::mem::size_of::<upload::GpuVertex>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuInstance>(), 112);
-        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 176);
+        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 320);
+        assert_eq!(std::mem::size_of::<upload::GpuDecal>(), 96);
         assert_eq!(std::mem::size_of::<upload::GpuTexDesc>(), 16);
-        assert_eq!(std::mem::size_of::<upload::GpuLight>(), 112);
+        assert_eq!(std::mem::size_of::<upload::GpuLight>(), 128);
         assert_eq!(std::mem::size_of::<upload::GpuEnvHeader>(), 240);
         assert_eq!(std::mem::size_of::<upload::GpuFrameParams>(), 240);
         assert_eq!(std::mem::size_of::<upload::GpuNeuralParams>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuPostParams>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuPixelOut>(), 64);
+    }
+
+    #[test]
+    fn gpu_phases_2_to_4_parity_bevel_decal_flag_and_collimated_speckle() {
+        let Some(ctx) = test_gpu_context() else { return };
+        let mut scene = make_test_scene();
+        scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+        // Enable Phase 2-4 surface detail on the sphere
+        let sm = scene.objects[1].material_override.unwrap() as usize;
+        scene.materials[sm].detail.bevel_radius = 0.015;
+        scene.materials[sm].detail.grain_kind = jolteon_ir::GrainKind::CastStipple;
+        scene.materials[sm].detail.grain_scale = 800.0;
+        scene.materials[sm].detail.bump_amplitude = 0.0001;
+        scene.materials[sm].detail.edge_wear = 0.6;
+        scene.materials[sm].detail.wear_bias = [0.0, -0.8, 0.6];
+        scene.materials[sm].detail.scratches = 0.5;
+
+        // Add a feathered area light
+        let mut key = Light::area_rect(
+            "key",
+            Vec3::new(1.5, -2.0, 2.0),
+            Vec3::new(0.0, 0.0, 0.6),
+            1.2,
+            1.2,
+            Vec3::ONE,
+            60.0,
+        );
+        key.feather = 0.6;
+        scene.lights = vec![key];
+
+        // Add a camera-invisible negative-fill flag card right in front of the camera!
+        let flag_mi = scene.add_mesh(make_sphere("neg_flag_mesh", 0.35, 12, 8));
+        let mut p_flag = OpenPbrParams::default();
+        p_flag.base_color = [0.0, 0.0, 0.0];
+        p_flag.specular_weight = 0.0;
+        let flag_mat = scene.materials.len() as u32;
+        scene.materials.push(Material::from_pbr("flag", p_flag));
+        let mut flag_obj = SceneObject::new(99, "neg_flag", flag_mi);
+        flag_obj.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.0, -1.2, 0.6)));
+        flag_obj.material_override = Some(flag_mat);
+        flag_obj.visible_camera = false;
+        flag_obj.casts_shadow = true;
+        scene.objects.push(flag_obj);
+
+        // Add a collimated holographic quad facing -Y with laser speckle
+        let holo_mi = scene.add_mesh(make_sphere("holo_mesh", 0.16, 12, 8));
+        let mut p_holo = OpenPbrParams::default();
+        p_holo.base_color = [0.0, 0.0, 0.0];
+        p_holo.emission_color = [1.0, 0.08, 0.02];
+        p_holo.emission_luminance = 14.0;
+        p_holo.recompute_flags();
+        let mut holo_mat = Material::from_pbr("holo", p_holo);
+        holo_mat.detail.collimated_axis = [0.0, -1.0, 0.0];
+        holo_mat.detail.eyebox_cos = 18.0f32.to_radians().cos();
+        holo_mat.detail.laser_speckle = 0.75;
+        holo_mat.detail.speckle_scale = 180.0;
+        let holo_mat_id = scene.materials.len() as u32;
+        scene.materials.push(holo_mat);
+        let mut holo_obj = SceneObject::new(100, "holo_reticle", holo_mi);
+        holo_obj.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.0, -0.85, 0.65)));
+        holo_obj.material_override = Some(holo_mat_id);
+        scene.objects.push(holo_obj);
+
+        let cfg = RenderConfig {
+            width: 96,
+            height: 96,
+            engine: RenderEngineKind::Path,
+            spp: 16,
+            denoise: jolteon_ir::DenoiseMode::Off,
+            dark_field: true,
+            ..RenderConfig::default()
+        };
+
+        // On-axis (-Y) view: flag card MUST be camera-invisible (sphere still visible!), holo MUST glow red
+        scene.camera.pos = Vec3::new(0.0, -2.5, 0.65);
+        scene.camera.target = Vec3::new(0.0, 0.0, 0.65);
+        scene.camera.fov_y_deg = 38.0;
+        let on_axis = render_scene_gpu(&ctx, &scene, &cfg).unwrap();
+        assert!(!on_axis.buffers.obj_id.contains(&99), "flag card must be invisible to GPU camera rays");
+        assert!(on_axis.buffers.obj_id.contains(&scene.objects[1].id), "sphere behind flag must be visible");
+        let red_px = on_axis
+            .rgba8
+            .chunks_exact(4)
+            .filter(|px| {
+                u16::from(px[0]) > 160
+                    && u16::from(px[0]) > u16::from(px[1]) + 25
+                    && u16::from(px[0]) > u16::from(px[2]) + 40
+            })
+            .count();
+        assert!(red_px > 10, "on-axis GPU collimated hologram should emit visible red reticle (got {red_px} px)");
+
+        // Off-axis (+Z top) view: collimated hologram MUST be transparent directly to camera rays
+        scene.camera.pos = Vec3::new(0.0, -0.85, 3.2);
+        scene.camera.target = Vec3::new(0.0, -0.85, 0.65);
+        scene.camera.fov_y_deg = 38.0;
+        let off_axis = render_scene_gpu(&ctx, &scene, &cfg).unwrap();
+        let center_idx = (48 * 96 + 48) * 4;
+        let cpx = &off_axis.rgba8[center_idx..center_idx + 4];
+        assert!(
+            !(u16::from(cpx[0]) > 140 && u16::from(cpx[0]) > u16::from(cpx[1]) + 60),
+            "off-axis center pixel over collimated hologram must not emit red directly (got {cpx:?})"
+        );
+        assert!(
+            !off_axis.buffers.obj_id.contains(&100),
+            "collimated hologram must pass through without registering as opaque primary hit"
+        );
     }
 
     fn test_gpu_context() -> Option<GpuContext> {

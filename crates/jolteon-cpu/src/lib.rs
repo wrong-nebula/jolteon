@@ -93,8 +93,17 @@ pub fn render_scene_with_cache(
     if cfg.engine == RenderEngineKind::Path {
         postfx::denoise_atrous(&mut buffers, cfg.denoise);
     }
-    if cfg.bloom_strength > 1e-4 && cfg.engine != RenderEngineKind::Realtime {
-        postfx::apply_dual_kawase_bloom(&mut buffers.beauty, cfg.width as usize, cfg.height as usize, cfg.bloom_strength);
+    if (cfg.bloom_strength > 1e-4 || cfg.lens_dispersion > 1e-4)
+        && cfg.engine != RenderEngineKind::Realtime
+    {
+        postfx::apply_optical_glare_and_dispersion(
+            &mut buffers.beauty,
+            cfg.width as usize,
+            cfg.height as usize,
+            cfg.bloom_strength,
+            cfg.lens_dirt,
+            cfg.lens_dispersion,
+        );
     }
 
     let mut rgba8 = postfx::resolve_to_rgba8(

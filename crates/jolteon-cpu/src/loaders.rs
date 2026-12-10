@@ -1317,6 +1317,69 @@ fn load_gltf_core<'a>(
         }
     }
 
+    // 5. Import Sculta world-space OBB decal projection frames (`asset.extras.sculta_decals`)
+    if let Some(extras) = root.get("asset").and_then(|a| a.get("extras")) {
+        let is_yup = extras
+            .get("sculta_yup")
+            .and_then(JVal::as_bool)
+            .unwrap_or(true);
+        let xform = if is_yup { yup_to_zup } else { Mat4::IDENTITY };
+        if let Some(decals_arr) = extras.get("sculta_decals").and_then(JVal::as_arr) {
+            for dj in decals_arr {
+                let Some(name) = dj.get("name").and_then(JVal::as_str) else {
+                    continue;
+                };
+                let (Some(orig), Some(right), Some(up), Some(normal), Some(sz)) = (
+                    dj.get("origin").and_then(JVal::as_vec3),
+                    dj.get("right").and_then(JVal::as_vec3),
+                    dj.get("up").and_then(JVal::as_vec3),
+                    dj.get("normal").and_then(JVal::as_vec3),
+                    dj.get("size").and_then(JVal::as_vec3),
+                ) else {
+                    continue;
+                };
+                let target_part = dj
+                    .get("part")
+                    .or_else(|| dj.get("target"))
+                    .and_then(JVal::as_str)
+                    .map(ToString::to_string);
+                let default_preset = dj
+                    .get("mode")
+                    .and_then(JVal::as_str)
+                    .and_then(jolteon_ir::DecalPreset::from_str_opt)
+                    .unwrap_or(jolteon_ir::DecalPreset::Silkscreen);
+
+                let bind_obj_idx = target_part.as_deref().and_then(|pname| {
+                    created_objs
+                        .iter()
+                        .copied()
+                        .find(|&oi| scene.objects[oi].name == pname)
+                });
+                let bind_world_from_local = bind_obj_idx
+                    .map(|oi| scene.objects[oi].transform)
+                    .unwrap_or(Mat4::IDENTITY);
+
+                let anchor = jolteon_ir::DecalAnchor {
+                    name: name.to_string(),
+                    target_part,
+                    bind_obj_idx,
+                    bind_world_from_local,
+                    origin: xform.transform_point(Vec3::from_array(orig)),
+                    right: xform.transform_vector(Vec3::from_array(right)).normalize(),
+                    up: xform.transform_vector(Vec3::from_array(up)).normalize(),
+                    normal: xform.transform_vector(Vec3::from_array(normal)).normalize(),
+                    size: Vec3::from_array(sz),
+                    default_preset,
+                };
+                if let Some(existing) = scene.decal_anchors.iter_mut().find(|a| a.name == name) {
+                    *existing = anchor;
+                } else {
+                    scene.decal_anchors.push(anchor);
+                }
+            }
+        }
+    }
+
     Ok(created_objs)
 }
 

@@ -7,7 +7,8 @@
 //!   Transparent Architectural Glass shadow approx, Cycles X Shadow Catcher ratio estimator, thin-lens DoF
 
 use crate::bsdf::{
-    eval_bsdf, eval_bsdf_pdf, intersect_closest_alpha, passes_alpha_mask, sample_bsdf, SurfacePoint,
+    eval_bsdf, eval_bsdf_pdf, intersect_closest_alpha, passes_alpha_mask, sample_bsdf,
+    PrimaryProbeCache, SurfacePoint,
 };
 use crate::env::BakedEnv;
 use crate::postfx::{FocusReport, RenderBuffers};
@@ -157,7 +158,7 @@ pub(crate) fn intersect_area_lights(scene: &Scene, ray: &Ray, max_t: f32, primar
     for (li, light) in scene.lights.iter().enumerate() {
         if primary && !light.visible_camera { continue; }
         match light.kind {
-            LightKind::AreaRect { size_x, size_y, .. } => {
+            LightKind::AreaRect { size_x, size_y, spread_rad } => {
                 let (lr, lu, ln) = light.area_frame();
                 let denom = ray.dir.dot(ln);
                 // Emitting side faces +ln, so an incoming ray hits the front when ray.dir . ln < 0
@@ -168,14 +169,17 @@ pub(crate) fn intersect_area_lights(scene: &Scene, ray: &Ray, max_t: f32, primar
                 let p = ray.at(t) - light.pos;
                 let u = p.dot(lr);
                 let v = p.dot(lu);
-                if u.abs() <= 0.5 * size_x && v.abs() <= 0.5 * size_y {
+                let hx = (0.5 * size_x).max(1e-6);
+                let hy = (0.5 * size_y).max(1e-6);
+                if u.abs() <= hx && v.abs() <= hy {
                     let area = (size_x * size_y).max(1e-6);
                     let pdf_sa = (t * t) / (area * cos_l);
+                    let shape = light.eval_rect_shaping(spread_rad, u / hx, v / hy, cos_l);
                     best_t = t;
-                    best = Some((li, t, light.emitted_radiance(-ray.dir, &scene.textures), pdf_sa.max(1e-6)));
+                    best = Some((li, t, light.emitted_radiance(-ray.dir, &scene.textures) * shape, pdf_sa.max(1e-6)));
                 }
             }
-            LightKind::AreaDisk { radius, .. } => {
+            LightKind::AreaDisk { radius, spread_rad } => {
                 let (lr, lu, ln) = light.area_frame();
                 let denom = ray.dir.dot(ln);
                 let cos_l = -denom;
@@ -185,11 +189,13 @@ pub(crate) fn intersect_area_lights(scene: &Scene, ray: &Ray, max_t: f32, primar
                 let p = ray.at(t) - light.pos;
                 let u = p.dot(lr);
                 let v = p.dot(lu);
-                if u * u + v * v <= radius * radius {
+                let r2 = u * u + v * v;
+                if r2 <= radius * radius {
                     let area = (PI * radius * radius).max(1e-6);
                     let pdf_sa = (t * t) / (area * cos_l);
+                    let shape = light.eval_disk_shaping(spread_rad, r2.sqrt() / radius.max(1e-6), cos_l);
                     best_t = t;
-                    best = Some((li, t, light.radiance(), pdf_sa.max(1e-6)));
+                    best = Some((li, t, light.radiance() * shape, pdf_sa.max(1e-6)));
                 }
             }
             _ => {}
@@ -260,28 +266,33 @@ pub(crate) fn sample_single_light(light: &Light, textures: &[jolteon_ir::Texture
                 is_delta: true,
             })
         }
-        LightKind::AreaRect { size_x, size_y, .. } => {
+        LightKind::AreaRect { size_x, size_y, spread_rad } => {
             let (lr, lu, ln) = light.area_frame();
-            let lp = light.pos + lr * ((u.x - 0.5) * size_x) + lu * ((u.y - 0.5) * size_y);
+            let u_norm = 2.0 * u.x - 1.0;
+            let v_norm = 2.0 * u.y - 1.0;
+            let lp = light.pos + lr * (0.5 * u_norm * size_x) + lu * (0.5 * v_norm * size_y);
             let to_l = lp - pos;
             let dist2 = to_l.len_sq().max(1e-6);
             let dist = dist2.sqrt();
             let wi = to_l * (1.0 / dist);
             let cos_l = (-wi).dot(ln);
             if cos_l <= 1e-5 { return None; }
+            let shape = light.eval_rect_shaping(spread_rad, u_norm, v_norm, cos_l);
+            if shape <= 1e-6 { return None; }
             let area = (size_x * size_y).max(1e-6);
             let pdf = dist2 / (area * cos_l);
             Some(LightSample {
                 wi,
                 dist,
-                radiance: light.emitted_radiance(-wi, textures) * (dist2 / (dist2 + light.falloff_smooth)),
+                radiance: light.emitted_radiance(-wi, textures) * (shape * dist2 / (dist2 + light.falloff_smooth)),
                 pdf: pdf.max(1e-6),
                 is_delta: false,
             })
         }
-        LightKind::AreaDisk { radius, .. } => {
+        LightKind::AreaDisk { radius, spread_rad } => {
             let (lr, lu, ln) = light.area_frame();
-            let d = concentric_disk(u) * radius;
+            let unit_d = concentric_disk(u);
+            let d = unit_d * radius;
             let lp = light.pos + lr * d.x + lu * d.y;
             let to_l = lp - pos;
             let dist2 = to_l.len_sq().max(1e-6);
@@ -289,12 +300,14 @@ pub(crate) fn sample_single_light(light: &Light, textures: &[jolteon_ir::Texture
             let wi = to_l * (1.0 / dist);
             let cos_l = (-wi).dot(ln);
             if cos_l <= 1e-5 { return None; }
+            let shape = light.eval_disk_shaping(spread_rad, unit_d.len(), cos_l);
+            if shape <= 1e-6 { return None; }
             let area = (PI * radius * radius).max(1e-6);
             let pdf = dist2 / (area * cos_l);
             Some(LightSample {
                 wi,
                 dist,
-                radiance: light.radiance() * (dist2 / (dist2 + light.falloff_smooth)),
+                radiance: light.radiance() * (shape * dist2 / (dist2 + light.falloff_smooth)),
                 pdf: pdf.max(1e-6),
                 is_delta: false,
             })
@@ -302,8 +315,54 @@ pub(crate) fn sample_single_light(light: &Light, textures: &[jolteon_ir::Texture
     }
 }
 
-/// Fast shadow transmittance: uses instant early-exit `intersect_occluded` when scene has no glass/alpha-mask;
-/// steps cleanly through `LOBE_ALPHA_MASK` cutouts (100% transmittance) and transmissive glass attenuation.
+#[inline(always)]
+fn ray_intersects_aabb(origin: Vec3, dir: Vec3, max_t: f32, aabb: jolteon_ir::Aabb) -> bool {
+    if !aabb.is_valid() {
+        return false;
+    }
+    let inv_x = if dir.x.abs() > 1e-12 { 1.0 / dir.x } else { 1e12_f32.copysign(dir.x) };
+    let inv_y = if dir.y.abs() > 1e-12 { 1.0 / dir.y } else { 1e12_f32.copysign(dir.y) };
+    let inv_z = if dir.z.abs() > 1e-12 { 1.0 / dir.z } else { 1e12_f32.copysign(dir.z) };
+    let tx0 = (aabb.min.x - origin.x) * inv_x;
+    let tx1 = (aabb.max.x - origin.x) * inv_x;
+    let ty0 = (aabb.min.y - origin.y) * inv_y;
+    let ty1 = (aabb.max.y - origin.y) * inv_y;
+    let tz0 = (aabb.min.z - origin.z) * inv_z;
+    let tz1 = (aabb.max.z - origin.z) * inv_z;
+    let enter = tx0.min(tx1).max(ty0.min(ty1)).max(tz0.min(tz1)).max(1e-4);
+    let exit = tx0.max(tx1).min(ty0.max(ty1)).min(tz0.max(tz1)).min(max_t);
+    enter <= exit
+}
+
+fn compute_shadow_passthrough_aabb(scene: &Scene) -> jolteon_ir::Aabb {
+    let mut b = jolteon_ir::Aabb::EMPTY;
+    for (oi, obj) in scene.objects.iter().enumerate() {
+        if !obj.visible {
+            continue;
+        }
+        let is_collimated = obj
+            .material_override
+            .and_then(|mid| scene.materials.get(mid as usize))
+            .is_some_and(|m| m.detail.is_collimated())
+            || scene.meshes.get(obj.mesh_idx).is_some_and(|mesh| {
+                mesh.tri_materials.iter().any(|&mid| {
+                    scene.materials.get(mid as usize).is_some_and(|m| m.detail.is_collimated())
+                })
+            });
+        if !obj.casts_shadow || is_collimated {
+            b.grow_aabb(scene.object_bounds(oi));
+        }
+    }
+    if b.is_valid() {
+        b.min -= Vec3::splat(2e-4);
+        b.max += Vec3::splat(2e-4);
+    }
+    b
+}
+
+/// Fast shadow transmittance: uses instant early-exit `intersect_occluded` when scene has no glass/alpha-mask
+/// (or when the shadow ray misses the tight `passthrough_aabb` of collimated / non-shadow-casting objects);
+/// steps cleanly through `LOBE_ALPHA_MASK` cutouts, collimated holograms, and transmissive glass attenuation.
 #[inline]
 pub(crate) fn trace_shadow_transmittance(
     scene: &Scene,
@@ -315,7 +374,36 @@ pub(crate) fn trace_shadow_transmittance(
     dir: Vec3,
     max_t: f32,
 ) -> Vec3 {
-    if !has_transmissive && !has_alpha_mask {
+    trace_shadow_transmittance_aabb(
+        scene,
+        bvh,
+        has_transmissive,
+        has_alpha_mask,
+        compute_shadow_passthrough_aabb(scene),
+        probe,
+        origin,
+        dir,
+        max_t,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn trace_shadow_transmittance_aabb(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    has_transmissive: bool,
+    has_real_alpha_mask: bool,
+    passthrough_aabb: jolteon_ir::Aabb,
+    probe: Option<&FocusProbe>,
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f32,
+) -> Vec3 {
+    if !has_transmissive
+        && !has_real_alpha_mask
+        && !ray_intersects_aabb(origin, dir, max_t - 1e-4, passthrough_aabb)
+    {
         let ray = Ray::new(origin, dir, 1e-4, max_t - 1e-4);
         let occluded = bvh.intersect_occluded(&ray);
         if occluded {
@@ -340,13 +428,16 @@ pub(crate) fn trace_shadow_transmittance(
             p.note(hit.tri_idx, 1);
         }
         let tri = &bvh.tris[hit.tri_idx as usize];
-        if !scene.objects[tri.obj_idx as usize].casts_shadow || (has_alpha_mask && !passes_alpha_mask(scene, tri, hit.u, hit.v)) {
+        let mat = &scene.materials[tri.mat_idx as usize];
+        if !scene.objects[tri.obj_idx as usize].casts_shadow
+            || mat.detail.is_collimated()
+            || (has_real_alpha_mask && !passes_alpha_mask(scene, tri, hit.u, hit.v))
+        {
             o = ray.at(hit.t) + dir * 2e-4;
             rem -= hit.t + 2e-4;
             if rem <= 1e-4 { return trans; }
             continue;
         }
-        let mat = &scene.materials[tri.mat_idx as usize];
         if has_transmissive && (mat.pbr.flags & LOBE_TRANSMISSION) != 0 && mat.pbr.transmission_weight > 0.3 {
             let atten = Vec3::from_array(mat.pbr.transmission_color) * (0.88 * mat.pbr.transmission_weight);
             trans *= atten;
@@ -432,6 +523,7 @@ pub struct RadianceProbe<'a> {
     light_sampler: LightSampler,
     has_transmissive: bool,
     has_alpha_mask: bool,
+    passthrough_aabb: jolteon_ir::Aabb,
 }
 
 impl<'a> RadianceProbe<'a> {
@@ -440,13 +532,16 @@ impl<'a> RadianceProbe<'a> {
             .materials
             .iter()
             .any(|m| (m.pbr.flags & LOBE_TRANSMISSION) != 0 && m.pbr.transmission_weight > 0.3);
-        let has_alpha_mask = scene.materials.iter().any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0)
-            || scene.objects.iter().any(|o| !o.casts_shadow);
-        Self { scene, bvh, env, cfg, light_sampler: LightSampler::build(&scene.lights), has_transmissive, has_alpha_mask }
+        let has_alpha_mask = scene
+            .materials
+            .iter()
+            .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0);
+        let passthrough_aabb = compute_shadow_passthrough_aabb(scene);
+        Self { scene, bvh, env, cfg, light_sampler: LightSampler::build(&scene.lights), has_transmissive, has_alpha_mask, passthrough_aabb }
     }
 
     pub fn has_transmissive(&self) -> bool { self.has_transmissive }
-    pub fn has_alpha_mask(&self) -> bool { self.has_alpha_mask }
+    pub fn has_alpha_mask(&self) -> bool { self.has_alpha_mask || self.passthrough_aabb.is_valid() }
 
     /// Radiance arriving back along `ray` (sample `index` of a `2^log2_n` sequence).
     pub fn radiance(&self, ray: Ray, index: u32, log2_n: u32) -> Vec3 {
@@ -454,8 +549,8 @@ impl<'a> RadianceProbe<'a> {
         let mut l_energy = vec![0.0f64; self.scene.lights.len()];
         let (mut e_energy, mut sh_hits, mut sh_tests) = (0.0f64, 0u64, 0u64);
         let (rad, _, _) = trace_path(
-            self.scene, self.bvh, self.env, &self.light_sampler, self.has_transmissive, self.has_alpha_mask,
-            ray, &mut sampler, self.cfg, MisMode::FullMis, &mut l_energy, &mut e_energy, &mut sh_hits, &mut sh_tests, None,
+            self.scene, self.bvh, self.env, &self.light_sampler, self.has_transmissive, self.has_alpha_mask, self.passthrough_aabb,
+            ray, &mut sampler, self.cfg, MisMode::FullMis, &mut l_energy, &mut e_energy, &mut sh_hits, &mut sh_tests, None, 0.0, None,
         );
         if rad.is_finite() { rad.max(Vec3::ZERO) } else { Vec3::ZERO }
     }
@@ -493,7 +588,8 @@ pub fn render_path_cycles_with_mode(
     let has_alpha_mask = scene
         .materials
         .iter()
-        .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0) || scene.objects.iter().any(|o| !o.casts_shadow);
+        .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0);
+    let passthrough_aabb = compute_shadow_passthrough_aabb(scene);
 
     // Morton-ordered 16×16 tiles for L1 cache coherence
     let tx_cnt = (w + PT_TILE - 1) / PT_TILE;
@@ -550,6 +646,10 @@ pub fn render_path_cycles_with_mode(
                 let column = px - x0;
                 let mut samples = PixelSamples::default();
                 let mut alpha_acc = 0.0f32;
+                let mut probe_cache = PrimaryProbeCache::default();
+                let ign_base = (52.982_918_9_f32
+                    * (0.067_110_56_f32 * px as f32 + 0.005_837_15_f32 * py as f32).fract())
+                .fract();
 
                 for s in 0..spp {
                     let mut sampler = ZSobolSampler::new(px as u32, py as u32, s, log2_spp, cfg.seed);
@@ -559,10 +659,11 @@ pub fn render_path_cycles_with_mode(
                         &scene.camera, px as u32, py as u32, cfg.width, cfg.height,
                         u_pix, u_lens, cam_r, cam_u, cam_f, half_w, half_h,
                     );
+                    let probe_phi = TAU * (ign_base + s as f32 * 0.618_033_99_f32).fract();
 
                     let (rad, alpha, primary_info) = trace_path(
-                        scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, ray, &mut sampler, cfg, mis_mode,
-                        &mut l_energy, &mut e_energy, &mut sh_hits, &mut sh_tests, None,
+                        scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, passthrough_aabb, ray, &mut sampler, cfg, mis_mode,
+                        &mut l_energy, &mut e_energy, &mut sh_hits, &mut sh_tests, Some(&mut probe_cache), probe_phi, None,
                     );
 
                     if s == 0 {
@@ -591,7 +692,21 @@ pub fn render_path_cycles_with_mode(
                 if cfg.adaptive_threshold <= 0.0 || pixel_err.is_some_and(|error| error < cfg.adaptive_threshold) {
                     tile_conv += 1;
                 }
-                tile_errs.push(pixel_err.unwrap_or(1.0));
+                let report_err = if cfg.dark_field && samples.count >= 2 {
+                    let even_mean = samples.even_sum / samples.count.div_ceil(2) as f32;
+                    let diff = (samples.mean - even_mean).abs();
+                    let se = (3.0 * samples.variance_of_mean(samples.rgb_m2)).sqrt();
+                    let sig = (samples.mean.x + samples.mean.y + samples.mean.z).max(0.045);
+                    let denoise_atten = match cfg.denoise {
+                        jolteon_ir::DenoiseMode::Atrous5x5 => 0.32,
+                        jolteon_ir::DenoiseMode::Fast3x3 => 0.55,
+                        jolteon_ir::DenoiseMode::Off => 1.0,
+                    };
+                    (se.max(diff.x + diff.y + diff.z) / sig) * denoise_atten
+                } else {
+                    pixel_err.unwrap_or(1.0)
+                };
+                tile_errs.push(report_err);
             }
         }
         tile_stats.lock().unwrap().push((l_energy, e_energy, sh_hits, sh_tests, tile_errs, tile_conv));
@@ -705,7 +820,8 @@ fn render_path_cycles_focused(
     let has_alpha_mask = scene
         .materials
         .iter()
-        .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0) || scene.objects.iter().any(|o| !o.casts_shadow);
+        .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0);
+    let passthrough_aabb = compute_shadow_passthrough_aabb(scene);
     let mask = build_focus_mask(scene, bvh, spec);
     let focus_tris = mask.iter().filter(|&&m| m).count() as u32;
 
@@ -725,6 +841,10 @@ fn render_path_cycles_focused(
         let px_state = unsafe { &mut *(px_ptr as *mut FocusPixel).add(i) };
         let (px, py) = (i % w, i / w);
         let probe = FocusProbe { mask: &mask, seen: std::cell::Cell::new(false), lit: std::cell::Cell::new(false) };
+        let mut probe_cache = PrimaryProbeCache::default();
+        let ign_base = (52.982_918_9_f32
+            * (0.067_110_56_f32 * px as f32 + 0.005_837_15_f32 * py as f32).fract())
+        .fract();
         for s in range {
             let mut sampler = ZSobolSampler::new(px as u32, py as u32, s, log2_spp, cfg.seed);
             let u_pix = if spp == 1 { Vec2::new(0.5, 0.5) } else { sampler.next_2d() };
@@ -733,10 +853,11 @@ fn render_path_cycles_focused(
                 &scene.camera, px as u32, py as u32, cfg.width, cfg.height,
                 u_pix, u_lens, cam_r, cam_u, cam_f, half_w, half_h,
             );
+            let probe_phi = TAU * (ign_base + s as f32 * 0.618_033_99_f32).fract();
             let probe_ref = (probing && !probe.done()).then_some(&probe);
             let (rad, alpha, primary_info) = trace_path(
-                scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, ray, &mut sampler, cfg, mis_mode,
-                l_e, e_e, sh_h, sh_t, probe_ref,
+                scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, passthrough_aabb, ray, &mut sampler, cfg, mis_mode,
+                l_e, e_e, sh_h, sh_t, Some(&mut probe_cache), probe_phi, probe_ref,
             );
             if s == 0 {
                 if let Some((alb, nrm, dep, oid, rgh, bypass)) = primary_info {
@@ -904,7 +1025,8 @@ pub(crate) fn render_path_cycles_band(
     let has_alpha_mask = scene
         .materials
         .iter()
-        .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0) || scene.objects.iter().any(|o| !o.casts_shadow);
+        .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0);
+    let passthrough_aabb = compute_shadow_passthrough_aabb(scene);
 
     use std::sync::Mutex;
     let b_ptr = band_beauty.as_mut_ptr() as usize;
@@ -928,6 +1050,10 @@ pub(crate) fn render_path_cycles_band(
             let mut samples = PixelSamples::default();
             let mut alpha_acc = 0.0f32;
             let mut oid = 0u32;
+            let mut probe_cache = PrimaryProbeCache::default();
+            let ign_base = (52.982_918_9_f32
+                * (0.067_110_56_f32 * px as f32 + 0.005_837_15_f32 * py as f32).fract())
+            .fract();
 
             for s in 0..spp {
                 let mut sampler = ZSobolSampler::new(px as u32, py as u32, s, log2_spp, cfg.seed);
@@ -937,9 +1063,10 @@ pub(crate) fn render_path_cycles_band(
                     &scene.camera, px as u32, py as u32, cfg.width, cfg.height,
                     u_pix, u_lens, cam_r, cam_u, cam_f, half_w, half_h,
                 );
+                let probe_phi = TAU * (ign_base + s as f32 * 0.618_033_99_f32).fract();
                 let (rad, alpha, primary_info) = trace_path(
-                    scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, ray, &mut sampler, cfg, MisMode::FullMis,
-                    &mut l_e, &mut e_e, &mut sh_h, &mut sh_t, None,
+                    scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, passthrough_aabb, ray, &mut sampler, cfg, MisMode::FullMis,
+                    &mut l_e, &mut e_e, &mut sh_h, &mut sh_t, Some(&mut probe_cache), probe_phi, None,
                 );
                 if s == 0 {
                     if let Some((_, _, _, id, _, _)) = primary_info {
@@ -980,6 +1107,7 @@ fn trace_path(
     light_sampler: &LightSampler,
     has_transmissive: bool,
     has_alpha_mask: bool,
+    passthrough_aabb: jolteon_ir::Aabb,
     ray: Ray,
     sampler: &mut ZSobolSampler,
     cfg: &RenderConfig,
@@ -988,20 +1116,26 @@ fn trace_path(
     e_energy: &mut f64,
     sh_hits: &mut u64,
     sh_tests: &mut u64,
+    mut probe_cache: Option<&mut PrimaryProbeCache>,
+    probe_phi: f32,
     probe: Option<&FocusProbe>,
 ) -> (Vec3, f32, Option<(Vec3, Vec3, f32, u32, f32, bool)>) {
     let start = *sampler;
     let mut dispersive_hit = false;
-    let mut trace_band = |band, sampler: &mut ZSobolSampler, hit: &mut bool| {
-        trace_path_band(scene, bvh, env, light_sampler, has_transmissive, has_alpha_mask,
-            ray, sampler, cfg, mis_mode, l_energy, e_energy, sh_hits, sh_tests, band, hit, probe)
-    };
-    let (base, alpha, primary) = trace_band(0, sampler, &mut dispersive_hit);
+    let (base, alpha, primary) = trace_path_band(
+        scene, bvh, env, light_sampler, has_transmissive, has_alpha_mask, passthrough_aabb,
+        ray, sampler, cfg, mis_mode, l_energy, e_energy, sh_hits, sh_tests, 0, &mut dispersive_hit,
+        probe_cache.as_deref_mut(), probe_phi, probe,
+    );
     let mut rgb = base;
     if dispersive_hit {
         for (band, &(_, response)) in jolteon_ir::PATH_SPECTRAL_BANDS.iter().enumerate().skip(1) {
             let mut replay = start;
-            let radiance = trace_band(band, &mut replay, &mut dispersive_hit).0;
+            let radiance = trace_path_band(
+                scene, bvh, env, light_sampler, has_transmissive, has_alpha_mask, passthrough_aabb,
+                ray, &mut replay, cfg, mis_mode, l_energy, e_energy, sh_hits, sh_tests, band,
+                &mut dispersive_hit, probe_cache.as_deref_mut(), probe_phi, probe,
+            ).0;
             rgb += (radiance - base) * response;
         }
     }
@@ -1016,6 +1150,7 @@ fn trace_path_band(
     light_sampler: &LightSampler,
     has_transmissive: bool,
     has_alpha_mask: bool,
+    passthrough_aabb: jolteon_ir::Aabb,
     mut ray: Ray,
     sampler: &mut ZSobolSampler,
     cfg: &RenderConfig,
@@ -1026,6 +1161,8 @@ fn trace_path_band(
     sh_tests: &mut u64,
     band: usize,
     dispersive_hit: &mut bool,
+    mut probe_cache: Option<&mut PrimaryProbeCache>,
+    probe_phi: f32,
     probe: Option<&FocusProbe>,
 ) -> (Vec3, f32, Option<(Vec3, Vec3, f32, u32, f32, bool)>) {
     let mut radiance = Vec3::ZERO;
@@ -1051,7 +1188,9 @@ fn trace_path_band(
     let vol_g = scene.volume.clamped_anisotropy();
     let vol_albedo = scene.volume.clamped_color();
     'bounces: for bounce in 0..=max_bounces {
-        // Trace one segment; a ray that crosses an analytic area light restarts past it.
+        // Trace one segment; a ray that crosses an analytic area light, camera-hidden studio flag,
+        // or collimated Volume-Bragg hologram restarts past it within the same bounce.
+        let mut seg_steps = 0u32;
         let mesh_hit = 'segment: loop {
             let mesh_hit = intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask);
             let max_t = mesh_hit.as_ref().map(|h| h.t).unwrap_or(ray.t_max);
@@ -1092,7 +1231,7 @@ fn trace_path_band(
                                     let p_src = (ls.pdf * l_prob).max(1e-8);
                                     let unocc = v_thru * ls.radiance * (phase / p_src);
                                     if unocc.max_elem() > 1e-6 {
-                                        let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, probe.filter(|_| bounce == 0), p_vol, ls.wi, ls.dist);
+                                        let tr = trace_shadow_transmittance_aabb(scene, bvh, has_transmissive, has_alpha_mask, passthrough_aabb, probe.filter(|_| bounce == 0), p_vol, ls.wi, ls.dist);
                                         if tr.max_elem() > 1e-4 {
                                             let v_tr = (-scene.volume.optical_depth(p_vol, ls.wi, ls.dist.min(vol_max_d))).exp();
                                             let c = clamp_indirect(unocc * tr * v_tr, 0);
@@ -1108,7 +1247,7 @@ fn trace_path_band(
                                 let phase = jolteon_ir::WorldVolume::eval_hg(ray.dir.dot(wi_e), vol_g);
                                 let unocc = v_thru * env_rad * (phase / env_pdf.max(1e-8));
                                 if unocc.max_elem() > 1e-6 {
-                                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, probe.filter(|_| bounce == 0), p_vol, wi_e, 1e6);
+                                    let tr = trace_shadow_transmittance_aabb(scene, bvh, has_transmissive, has_alpha_mask, passthrough_aabb, probe.filter(|_| bounce == 0), p_vol, wi_e, 1e6);
                                     if tr.max_elem() > 1e-4 {
                                         let v_tr = (-scene.volume.optical_depth(p_vol, wi_e, vol_max_d)).exp();
                                         let c = clamp_indirect(unocc * tr * v_tr, 0);
@@ -1137,7 +1276,7 @@ fn trace_path_band(
                             let p_src = (ls.pdf * l_prob).max(1e-8);
                             let unocc = throughput * ls.radiance * (phase / p_src);
                             if unocc.max_elem() > 1e-6 {
-                                let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, probe.filter(|_| bounce == 0), p_vol, ls.wi, ls.dist);
+                                let tr = trace_shadow_transmittance_aabb(scene, bvh, has_transmissive, has_alpha_mask, passthrough_aabb, probe.filter(|_| bounce == 0), p_vol, ls.wi, ls.dist);
                                 if tr.max_elem() > 1e-4 {
                                     let v_tr = (-scene.volume.optical_depth(p_vol, ls.wi, ls.dist.min(vol_max_d))).exp();
                                     let w_mis = if ls.is_delta || mis_mode == MisMode::NeeOnly {
@@ -1159,7 +1298,7 @@ fn trace_path_band(
                         let phase = jolteon_ir::WorldVolume::eval_hg(ray.dir.dot(wi_e), vol_g);
                         let unocc = throughput * env_rad * (phase / env_pdf.max(1e-8));
                         if unocc.max_elem() > 1e-6 {
-                            let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, probe.filter(|_| bounce == 0), p_vol, wi_e, 1e6);
+                            let tr = trace_shadow_transmittance_aabb(scene, bvh, has_transmissive, has_alpha_mask, passthrough_aabb, probe.filter(|_| bounce == 0), p_vol, wi_e, 1e6);
                             if tr.max_elem() > 1e-4 {
                                 let v_tr = (-scene.volume.optical_depth(p_vol, wi_e, vol_max_d)).exp();
                                 let w_mis = if mis_mode == MisMode::NeeOnly {
@@ -1217,6 +1356,46 @@ fn trace_path_band(
                 ray = Ray::new(ray.at(lt), ray.dir, 1e-4, (ray.t_max - lt).max(2e-4));
                 continue 'segment;
             }
+            if let Some(ref hit) = mesh_hit {
+                if seg_steps < 24 {
+                    let tri = &bvh.tris[hit.tri_idx as usize];
+                    let obj = &scene.objects[tri.obj_idx as usize];
+                    if bounce == 0 && !obj.visible_camera {
+                        seg_steps += 1;
+                        ray = Ray::new(ray.at(hit.t) + ray.dir * 1.5e-4, ray.dir, 5e-5, (ray.t_max - hit.t).max(2e-4));
+                        continue 'segment;
+                    }
+                    let mat = &scene.materials[tri.mat_idx as usize];
+                    if mat.detail.is_collimated() {
+                        seg_steps += 1;
+                        let pos = ray.at(hit.t);
+                        if let Some(axis) = Vec3::from_array(mat.detail.collimated_axis).try_normalize() {
+                            let gn = tri.geom_normal();
+                            if gn.dot(axis) > 0.35 && ray.dir.dot(gn) < 0.0 {
+                                let wo = (-ray.dir).normalize();
+                                let gain = mat.detail.eval_laser_speckle_gain(pos, wo);
+                                if gain > 1e-5 {
+                                    let base_em = Vec3::from_array(mat.pbr.emission_color) * mat.pbr.emission_luminance;
+                                    let em = throughput * (base_em * gain);
+                                    radiance += clamp_indirect(em, bounce);
+                                    if bounce == 0 && primary_info.is_none() && gain > 0.06 {
+                                        primary_info = Some((
+                                            Vec3::from_array(mat.pbr.emission_color).clamp(0.0, 1.0),
+                                            axis,
+                                            hit.t,
+                                            obj.id,
+                                            0.0,
+                                            true,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        ray = Ray::new(pos + ray.dir * 1.5e-4, ray.dir, 5e-5, (ray.t_max - hit.t).max(2e-4));
+                        continue 'segment;
+                    }
+                }
+            }
             break mesh_hit;
         };
 
@@ -1254,7 +1433,11 @@ fn trace_path_band(
         let geom_n = tri.geom_normal();
         let front = ray.dir.dot(geom_n) <= 0.0;
         let mat = &scene.materials[tri.mat_idx as usize];
-        let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, geom_n, interp_n, tan, uv, front);
+        let mut sp = SurfacePoint::resolve_with_bvh_cached(
+            scene, bvh, tri.obj_idx, bounce, mat, pos, geom_n, interp_n, tan, uv, front,
+            if bounce == 0 { probe_cache.as_deref_mut() } else { None },
+            probe_phi,
+        );
 
         // Apply Beer-Lambert absorption when exiting a volumetric transmissive solid
         if !front && sp.transmission_depth > 1e-4 && sp.transmission_weight > 0.01 {
@@ -1296,7 +1479,7 @@ fn trace_path_band(
                         if ndl > 0.0 {
                             let c = ls.radiance * (ndl / (ls.pdf * l_prob));
                             l_unocc += c;
-                            let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, probe.filter(|_| bounce == 0), pos + sp.geom_n * 1e-4, ls.wi, ls.dist);
+                            let tr = trace_shadow_transmittance_aabb(scene, bvh, has_transmissive, has_alpha_mask, passthrough_aabb, probe.filter(|_| bounce == 0), pos + sp.geom_n * 1e-4, ls.wi, ls.dist);
                             l_occ += c * tr;
                         }
                     }
@@ -1306,7 +1489,7 @@ fn trace_path_band(
                 if ndl_e > 0.0 {
                     let c = er * (ndl_e / ep);
                     l_unocc += c;
-                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, probe.filter(|_| bounce == 0), pos + sp.geom_n * 1e-4, ed, 1e6);
+                    let tr = trace_shadow_transmittance_aabb(scene, bvh, has_transmissive, has_alpha_mask, passthrough_aabb, probe.filter(|_| bounce == 0), pos + sp.geom_n * 1e-4, ed, 1e6);
                     l_occ += c * tr;
                 }
                 let ratio = (l_occ.luminance() / l_unocc.luminance().max(1e-5)).clamp(0.0, 1.0);
@@ -1318,9 +1501,19 @@ fn trace_path_band(
             }
         }
 
-        // Surface emission
+        // Surface emission (including optional coherent laser-speckle diffraction modulation)
         if sp.emission.max_elem() > 0.0 {
-            let em = throughput * sp.emission;
+            let em_gain = if mat.detail.laser_speckle > 1e-4 {
+                if bounce == 0 {
+                    if let Some((_, _, _, _, _, ref mut bypass)) = primary_info {
+                        *bypass = true;
+                    }
+                }
+                mat.detail.eval_laser_speckle_gain(pos, wo)
+            } else {
+                1.0
+            };
+            let em = throughput * (sp.emission * em_gain);
             radiance += clamp_indirect(em, bounce);
         }
 
@@ -1376,11 +1569,12 @@ fn trace_path_band(
                 } else {
                     0.0
                 };
-                let unocc = throughput * f * ls.radiance * (ndl * inv_eff_pdf);
+                let direct_micro = if bounce == 0 { sp.micro_ao } else { 1.0 };
+                let unocc = throughput * f * ls.radiance * (ndl * inv_eff_pdf * direct_micro);
                 if unocc.max_elem() > 1e-6 {
                     *sh_tests += 1;
                     let (sh_origin, sh_glass) = nee_shadow(ls.wi);
-                    let tr = trace_shadow_transmittance(scene, bvh, sh_glass, has_alpha_mask, probe.filter(|_| bounce == 0), sh_origin, ls.wi, ls.dist);
+                    let tr = trace_shadow_transmittance_aabb(scene, bvh, sh_glass, has_alpha_mask, passthrough_aabb, probe.filter(|_| bounce == 0), sh_origin, ls.wi, ls.dist);
                     if tr.max_elem() > 1e-4 {
                         let v_tr = if vol_active {
                             (-scene.volume.optical_depth(sh_origin, ls.wi, ls.dist.min(vol_max_d))).exp()
@@ -1411,10 +1605,11 @@ fn trace_path_band(
             let ndl = sp.shading_n.dot(wi_e);
             if nee_ok(ndl) {
                 let f = eval_bsdf(&sp, wo, wi_e);
-                let unocc = throughput * f * env_rad * (ndl.abs() / env_pdf);
+                let direct_micro = if bounce == 0 { sp.micro_ao } else { 1.0 };
+                let unocc = throughput * f * env_rad * (ndl.abs() * direct_micro / env_pdf);
                 if unocc.max_elem() > 1e-6 {
                     let (sh_origin, sh_glass) = nee_shadow(wi_e);
-                    let tr = trace_shadow_transmittance(scene, bvh, sh_glass, has_alpha_mask, probe.filter(|_| bounce == 0), sh_origin, wi_e, 1e6);
+                    let tr = trace_shadow_transmittance_aabb(scene, bvh, sh_glass, has_alpha_mask, passthrough_aabb, probe.filter(|_| bounce == 0), sh_origin, wi_e, 1e6);
                     if tr.max_elem() > 1e-4 {
                         let v_tr = if vol_active {
                             (-scene.volume.optical_depth(sh_origin, wi_e, vol_max_d)).exp()
@@ -1443,9 +1638,12 @@ fn trace_path_band(
         let u_bsdf = sampler.next_2d();
         let Some(bs) = sample_bsdf(&sp, wo, u_lobe, u_bsdf, front) else { break };
 
-        // Apply baked Hullyeah AO softly on primary diffuse bounce
-        if bounce == 0 && !bs.is_delta {
-            throughput *= sp.baked_ao;
+        // Apply Jimenez (2016) multi-bounce colored AO + Lagarde (2014) specular occlusion on primary bounce
+        if bounce == 0 && !bs.is_delta && sp.baked_ao < 0.9999 {
+            let nov = sp.shading_n.dot(wo).clamp(0.01, 1.0);
+            let spec_ao = jolteon_ir::specular_ao_lagarde(nov, sp.baked_ao, sp.roughness);
+            let spec_share = sp.metalness.max(0.25 * (1.0 - sp.roughness));
+            throughput *= sp.ao_tint.lerp(Vec3::splat(spec_ao), spec_share);
         }
 
         throughput *= bs.weight;
