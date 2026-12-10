@@ -11,9 +11,10 @@
 
 use jolteon_bvh::{SceneBvh, SceneHit, WorldTri};
 use jolteon_ir::{
-    Material, Onb, OpenPbrParams, Ray, Scene, Texture2D, Vec2, Vec3, INV_PI, LOBE_ALPHA_MASK,
-    LOBE_COAT, LOBE_EMISSION, LOBE_FUZZ, LOBE_METAL, LOBE_THIN_FILM, LOBE_THIN_WALLED,
-    LOBE_TRANSMISSION, PI, TAU,
+    eval_foil_crinkle_grad, eval_merillou_scratches, eval_value_fbm3, multi_bounce_ao, DecalPreset,
+    Material, Onb, OpenPbrParams, Ray, Scene, Texture2D, TextureMapping, Vec2, Vec3, Vec4,
+    WearSubstrate, INV_PI, LOBE_ALPHA_MASK, LOBE_COAT, LOBE_EMISSION, LOBE_FUZZ, LOBE_METAL,
+    LOBE_THIN_FILM, LOBE_THIN_WALLED, LOBE_TRANSMISSION, PI, TAU,
 };
 
 /// Returns `true` if the hit point on `tri` passes glTF `alphaMode: MASK` (or if the material is opaque).
@@ -96,11 +97,407 @@ pub struct SurfacePoint {
     pub thin_film_ior: f32,
     pub emission: Vec3,
     pub baked_ao: f32,
+    pub ao_tint: Vec3,
+    pub micro_ao: f32,
     pub opacity: f32,
     pub flags: u32,
     /// `true` when the ray arrived on the side the geometric normal faces. Sets the refraction
     /// direction (`1 → ior` or `ior → 1`) and the lobe selection weights.
     pub front_face: bool,
+}
+
+#[inline]
+fn sample_tex_mapped(
+    tex: &Texture2D,
+    mapping: TextureMapping,
+    uv_x: Vec2,
+    pos: Vec3,
+    geom_n: Vec3,
+    fast_rt: bool,
+) -> Vec4 {
+    let samp = |u: f32, v: f32| -> Vec4 {
+        if fast_rt {
+            tex.sample_nearest(u, v)
+        } else {
+            tex.sample_bilinear(u, v)
+        }
+    };
+    match mapping {
+        TextureMapping::Uv => samp(uv_x.x, uv_x.y),
+        TextureMapping::Triplanar { scale } => {
+            let s = scale.max(1e-4);
+            let ax = geom_n.x.abs();
+            let ay = geom_n.y.abs();
+            let az = geom_n.z.abs();
+            let wx = (ax * ax) * (ax * ax);
+            let wy = (ay * ay) * (ay * ay);
+            let wz = (az * az) * (az * az);
+            let inv_sum = 1.0 / (wx + wy + wz).max(1e-6);
+            let (wx, wy, wz) = (wx * inv_sum, wy * inv_sum, wz * inv_sum);
+            let (mut rx, mut ry, mut rz, mut rw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            if wx > 1e-3 {
+                let c = samp(pos.y * s, pos.z * s);
+                rx += c.x * wx;
+                ry += c.y * wx;
+                rz += c.z * wx;
+                rw += c.w * wx;
+            }
+            if wy > 1e-3 {
+                let c = samp(pos.x * s, pos.z * s);
+                rx += c.x * wy;
+                ry += c.y * wy;
+                rz += c.z * wy;
+                rw += c.w * wy;
+            }
+            if wz > 1e-3 {
+                let c = samp(pos.x * s, pos.y * s);
+                rx += c.x * wz;
+                ry += c.y * wz;
+                rz += c.z * wz;
+                rw += c.w * wz;
+            }
+            Vec4::new(rx, ry, rz, rw)
+        }
+    }
+}
+
+#[inline]
+fn sample_normal_mapped(
+    tex: &Texture2D,
+    normal_scale: f32,
+    mapping: TextureMapping,
+    uv_x: Vec2,
+    pos: Vec3,
+    geom_n: Vec3,
+    n: Vec3,
+    tangent: [f32; 4],
+    fast_rt: bool,
+) -> Vec3 {
+    let samp = |u: f32, v: f32| -> Vec4 {
+        if fast_rt {
+            tex.sample_nearest(u, v)
+        } else {
+            tex.sample_bilinear(u, v)
+        }
+    };
+    let mapped = match mapping {
+        TextureMapping::Uv => {
+            let s = samp(uv_x.x, uv_x.y);
+            let nx = (s.x * 2.0 - 1.0) * normal_scale;
+            let ny = (s.y * 2.0 - 1.0) * normal_scale;
+            let nz = (s.z * 2.0 - 1.0).max(0.05);
+            let t_raw = Vec3::new(tangent[0], tangent[1], tangent[2]);
+            let t = (t_raw - n * n.dot(t_raw))
+                .try_normalize()
+                .unwrap_or_else(|| Onb::from_normal(n).t);
+            let b = n.cross(t) * tangent[3];
+            (t * nx + b * ny + n * nz).normalize()
+        }
+        TextureMapping::Triplanar { scale } => {
+            let sc = scale.max(1e-4);
+            let ax = geom_n.x.abs();
+            let ay = geom_n.y.abs();
+            let az = geom_n.z.abs();
+            let wx = (ax * ax) * (ax * ax);
+            let wy = (ay * ay) * (ay * ay);
+            let wz = (az * az) * (az * az);
+            let inv_sum = 1.0 / (wx + wy + wz).max(1e-6);
+            let (wx, wy, wz) = (wx * inv_sum, wy * inv_sum, wz * inv_sum);
+            let mut delta = Vec3::ZERO;
+            if wx > 1e-3 {
+                let s = samp(pos.y * sc, pos.z * sc);
+                let nx = (s.x * 2.0 - 1.0) * normal_scale;
+                let ny = (s.y * 2.0 - 1.0) * normal_scale;
+                delta += Vec3::new(0.0, nx * geom_n.x.signum(), ny) * wx;
+            }
+            if wy > 1e-3 {
+                let s = samp(pos.x * sc, pos.z * sc);
+                let nx = (s.x * 2.0 - 1.0) * normal_scale;
+                let ny = (s.y * 2.0 - 1.0) * normal_scale;
+                delta += Vec3::new(-nx * geom_n.y.signum(), 0.0, ny) * wy;
+            }
+            if wz > 1e-3 {
+                let s = samp(pos.x * sc, pos.y * sc);
+                let nx = (s.x * 2.0 - 1.0) * normal_scale;
+                let ny = (s.y * 2.0 - 1.0) * normal_scale;
+                delta += Vec3::new(nx * geom_n.z.signum(), ny, 0.0) * wz;
+            }
+            let d_ortho = delta - n * n.dot(delta);
+            (n + d_ortho).normalize()
+        }
+    };
+    if mapped.dot(geom_n) > 0.02 {
+        mapped
+    } else {
+        n
+    }
+}
+
+#[inline]
+fn hit_outward_normal(scene: &Scene, tri: &WorldTri, u: f32, v: f32, ray_dir: Vec3) -> Vec3 {
+    let gn = tri.geom_normal();
+    let (sn, _) = tri.interp_normal_uv(scene, u, v);
+    let n = sn.try_normalize().unwrap_or(gn);
+    if ray_dir.dot(gn) <= 0.0 {
+        n
+    } else {
+        -n
+    }
+}
+
+/// Per-pixel stack-local cache for deterministic macro curvature & cross-part joint probes.
+/// Computes the exact 8-direction BVH probe once on `s == 0` (zero variance on `edge_wear`,
+/// `cavity_dirt`, `joint_grime`, `dust`), skips bevel rays on flat interior faces, and uses
+/// a 2-direction golden-ratio rotated bevel probe on beveled ridges for sub-pixel anti-aliasing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrimaryProbeCache {
+    pub valid: bool,
+    pub obj_idx: u32,
+    pub pos: Vec3,
+    pub gn: Vec3,
+    pub ray_convexity: f32,
+    pub concavity: f32,
+    pub joint_prox: f32,
+    pub flat_bevel: bool,
+}
+
+/// Fast 2-direction golden-ratio rotated stochastic bevel normal probe (`4×` fewer BVH rays than 8-dir,
+/// isotropic across samples with zero 8-axis directional banding and full sub-pixel anti-aliasing).
+#[inline]
+fn probe_bevel_2dir_rotated(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    obj_idx: u32,
+    pos: Vec3,
+    gn: Vec3,
+    sn: Vec3,
+    r_bevel: f32,
+    phi: f32,
+) -> Vec3 {
+    if r_bevel <= 1e-6 {
+        return sn;
+    }
+    let onb = Onb::from_normal(sn);
+    let (sp, cp) = phi.sin_cos();
+    let d0 = (onb.t * cp + onb.b * sp).normalize();
+    let dirs = [d0, -d0];
+    // Base weight `0.5 = 2.0 * (2 / 8)` matches the exact expected normal blend of 8-direction probing.
+    let mut bev_n = sn * 0.5;
+    let eps = (0.05 * r_bevel).max(2e-6);
+
+    for dir_t in dirs {
+        let r_conc = Ray::new(pos + gn * eps, dir_t, eps * 0.5, r_bevel);
+        let mut handled_concave = false;
+        if let Some(h) = bvh.intersect_closest(&r_conc) {
+            let ht = &bvh.tris[h.tri_idx as usize];
+            if ht.obj_idx == obj_idx {
+                let nh = hit_outward_normal(scene, ht, h.u, h.v, dir_t);
+                if nh.dot(sn) < 0.985 {
+                    let w = (1.0 - h.t / r_bevel).clamp(0.0, 1.0);
+                    bev_n += nh * (w * w * 0.85);
+                    handled_concave = true;
+                }
+            }
+        }
+        if !handled_concave {
+            let r_down = Ray::new(
+                pos + dir_t * r_bevel + gn * (0.65 * r_bevel),
+                -gn,
+                eps * 0.5,
+                1.35 * r_bevel,
+            );
+            let mut cliff = true;
+            if let Some(h) = bvh.intersect_closest(&r_down) {
+                let ht = &bvh.tris[h.tri_idx as usize];
+                if ht.obj_idx == obj_idx {
+                    cliff = false;
+                    let nh = hit_outward_normal(scene, ht, h.u, h.v, -gn);
+                    if nh.dot(sn) < 0.86 {
+                        bev_n += nh * 0.35;
+                    }
+                }
+            }
+            if cliff {
+                let r_back = Ray::new(
+                    pos + dir_t * r_bevel - gn * (0.45 * r_bevel),
+                    -dir_t,
+                    eps * 0.5,
+                    1.15 * r_bevel,
+                );
+                if let Some(h) = bvh.intersect_closest(&r_back) {
+                    let ht = &bvh.tris[h.tri_idx as usize];
+                    if ht.obj_idx == obj_idx {
+                        let nh = hit_outward_normal(scene, ht, h.u, h.v, -dir_t);
+                        let d_edge = (r_bevel - h.t).clamp(0.0, r_bevel);
+                        let w = (1.0 - d_edge / r_bevel).clamp(0.0, 1.0);
+                        bev_n += nh * (w * w * 0.95);
+                    }
+                }
+            }
+        }
+    }
+
+    let cand = bev_n.try_normalize().unwrap_or(sn);
+    if cand.dot(gn) > 0.03 { cand } else { sn }
+}
+
+fn probe_bevel_and_curvature(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    obj_idx: u32,
+    pos: Vec3,
+    gn: Vec3,
+    sn: Vec3,
+    r_bevel: f32,
+    r_wear: f32,
+) -> (Vec3, f32, f32) {
+    const DIRS_2D: [(f32, f32); 8] = [
+        (1.0, 0.0),
+        (0.707_106_77, 0.707_106_77),
+        (0.0, 1.0),
+        (-0.707_106_77, 0.707_106_77),
+        (-1.0, 0.0),
+        (-0.707_106_77, -0.707_106_77),
+        (0.0, -1.0),
+        (0.707_106_77, -0.707_106_77),
+    ];
+
+    let onb = Onb::from_normal(sn);
+    let mut bev_n = sn * 2.0;
+    let mut conv_sum = 0.0f32;
+    let mut conc_sum = 0.0f32;
+
+    for &(dx, dy) in &DIRS_2D {
+        let dir_t = (onb.t * dx + onb.b * dy).normalize();
+        let mut flat_interior = false;
+
+        if r_wear > 1e-6 {
+            let eps = (0.04 * r_wear).max(2e-6);
+            let r_conc = Ray::new(pos + gn * eps, dir_t, eps * 0.5, r_wear);
+            let mut hit_wall = false;
+            if let Some(h) = bvh.intersect_closest(&r_conc) {
+                let ht = &bvh.tris[h.tri_idx as usize];
+                if ht.obj_idx == obj_idx {
+                    let nh = hit_outward_normal(scene, ht, h.u, h.v, dir_t);
+                    let crease = (1.0 - nh.dot(sn)).clamp(0.0, 1.0);
+                    if crease > 0.06 {
+                        conc_sum += (1.0 - h.t / r_wear).clamp(0.0, 1.0) * crease.sqrt();
+                        hit_wall = true;
+                    }
+                }
+            }
+            if !hit_wall {
+                let r_down = Ray::new(
+                    pos + dir_t * r_wear + gn * (0.80 * r_wear),
+                    -gn,
+                    eps * 0.5,
+                    1.75 * r_wear,
+                );
+                if let Some(h) = bvh.intersect_closest(&r_down) {
+                    let ht = &bvh.tris[h.tri_idx as usize];
+                    if ht.obj_idx == obj_idx {
+                        let nh = hit_outward_normal(scene, ht, h.u, h.v, -gn);
+                        let div = dir_t.dot(nh - sn);
+                        if div > 0.34 {
+                            conv_sum += ((div - 0.25) * 1.35).clamp(0.0, 1.0);
+                        } else if div < -0.34 {
+                            conc_sum += ((-div - 0.25) * 1.35).clamp(0.0, 1.0);
+                        } else if r_wear >= r_bevel
+                            && nh.dot(sn) > 0.985
+                            && (h.t - 0.80 * r_wear).abs() < 0.12 * r_wear
+                        {
+                            flat_interior = true;
+                        }
+                    } else {
+                        conv_sum += 0.65;
+                    }
+                } else {
+                    let r_back = Ray::new(
+                        pos + dir_t * r_wear - gn * (0.50 * r_wear),
+                        -dir_t,
+                        eps * 0.5,
+                        1.15 * r_wear,
+                    );
+                    if let Some(h) = bvh.intersect_closest(&r_back) {
+                        let ht = &bvh.tris[h.tri_idx as usize];
+                        if ht.obj_idx == obj_idx {
+                            let d_edge = (r_wear - h.t).clamp(0.0, r_wear);
+                            conv_sum += (1.0 - d_edge / r_wear).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        if r_bevel > 1e-6 && !flat_interior {
+            let eps = (0.05 * r_bevel).max(2e-6);
+            let r_conc = Ray::new(pos + gn * eps, dir_t, eps * 0.5, r_bevel);
+            let mut handled_concave = false;
+            if let Some(h) = bvh.intersect_closest(&r_conc) {
+                let ht = &bvh.tris[h.tri_idx as usize];
+                if ht.obj_idx == obj_idx {
+                    let nh = hit_outward_normal(scene, ht, h.u, h.v, dir_t);
+                    if nh.dot(sn) < 0.985 {
+                        let w = (1.0 - h.t / r_bevel).clamp(0.0, 1.0);
+                        bev_n += nh * (w * w * 0.85);
+                        handled_concave = true;
+                    }
+                }
+            }
+            if !handled_concave {
+                let r_down = Ray::new(
+                    pos + dir_t * r_bevel + gn * (0.65 * r_bevel),
+                    -gn,
+                    eps * 0.5,
+                    1.35 * r_bevel,
+                );
+                let mut cliff = true;
+                if let Some(h) = bvh.intersect_closest(&r_down) {
+                    let ht = &bvh.tris[h.tri_idx as usize];
+                    if ht.obj_idx == obj_idx {
+                        cliff = false;
+                        let nh = hit_outward_normal(scene, ht, h.u, h.v, -gn);
+                        if nh.dot(sn) < 0.86 {
+                            bev_n += nh * 0.35;
+                        }
+                    }
+                }
+                if cliff {
+                    let r_back = Ray::new(
+                        pos + dir_t * r_bevel - gn * (0.45 * r_bevel),
+                        -dir_t,
+                        eps * 0.5,
+                        1.15 * r_bevel,
+                    );
+                    if let Some(h) = bvh.intersect_closest(&r_back) {
+                        let ht = &bvh.tris[h.tri_idx as usize];
+                        if ht.obj_idx == obj_idx {
+                            let nh = hit_outward_normal(scene, ht, h.u, h.v, -dir_t);
+                            let d_edge = (r_bevel - h.t).clamp(0.0, r_bevel);
+                            let w = (1.0 - d_edge / r_bevel).clamp(0.0, 1.0);
+                            bev_n += nh * (w * w * 0.95);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let out_n = if r_bevel > 1e-6 {
+        let cand = bev_n.try_normalize().unwrap_or(sn);
+        if cand.dot(gn) > 0.03 {
+            cand
+        } else {
+            sn
+        }
+    } else {
+        sn
+    };
+    (
+        out_n,
+        (conv_sum * 0.25).clamp(0.0, 1.0),
+        (conc_sum * 0.25).clamp(0.0, 1.0),
+    )
 }
 
 impl SurfacePoint {
@@ -130,7 +527,78 @@ impl SurfacePoint {
         uv: Vec2,
         front_face: bool,
     ) -> Self {
-        Self::resolve_mode(mat, textures, pos, geom_n, interp_n, tangent, uv, front_face, false)
+        Self::resolve_mode(
+            None, 0, 0, mat, textures, pos, geom_n, interp_n, tangent, uv, front_face, false, None, 0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn resolve_with_bvh(
+        scene: &Scene,
+        bvh: &SceneBvh,
+        obj_idx: u32,
+        bounce: u32,
+        mat: &Material,
+        pos: Vec3,
+        geom_n: Vec3,
+        interp_n: Vec3,
+        tangent: [f32; 4],
+        uv: Vec2,
+        front_face: bool,
+    ) -> Self {
+        Self::resolve_mode(
+            Some((scene, bvh)),
+            obj_idx,
+            bounce,
+            mat,
+            &scene.textures,
+            pos,
+            geom_n,
+            interp_n,
+            tangent,
+            uv,
+            front_face,
+            false,
+            None,
+            0.0,
+        )
+    }
+
+    /// Cached & stochastic-bevel BVH resolve for multi-spp path tracing (~5x faster on displaced CAD meshes).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn resolve_with_bvh_cached(
+        scene: &Scene,
+        bvh: &SceneBvh,
+        obj_idx: u32,
+        bounce: u32,
+        mat: &Material,
+        pos: Vec3,
+        geom_n: Vec3,
+        interp_n: Vec3,
+        tangent: [f32; 4],
+        uv: Vec2,
+        front_face: bool,
+        probe_cache: Option<&mut PrimaryProbeCache>,
+        probe_phi: f32,
+    ) -> Self {
+        Self::resolve_mode(
+            Some((scene, bvh)),
+            obj_idx,
+            bounce,
+            mat,
+            &scene.textures,
+            pos,
+            geom_n,
+            interp_n,
+            tangent,
+            uv,
+            front_face,
+            false,
+            probe_cache,
+            probe_phi,
+        )
     }
 
     /// Lean Real-Time resolve: bilinear base color, single-texel nearest auxiliary maps, no unused ONB/aniso sqrt.
@@ -145,12 +613,17 @@ impl SurfacePoint {
         uv: Vec2,
         front_face: bool,
     ) -> Self {
-        Self::resolve_mode(mat, textures, pos, geom_n, interp_n, tangent, uv, front_face, true)
+        Self::resolve_mode(
+            None, 0, 0, mat, textures, pos, geom_n, interp_n, tangent, uv, front_face, true, None, 0.0,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn resolve_mode(
+        bvh_ctx: Option<(&Scene, &SceneBvh)>,
+        obj_idx: u32,
+        bounce: u32,
         mat: &Material,
         textures: &[Texture2D],
         pos: Vec3,
@@ -160,8 +633,11 @@ impl SurfacePoint {
         uv: Vec2,
         front_face: bool,
         fast_rt: bool,
+        mut probe_cache: Option<&mut PrimaryProbeCache>,
+        probe_phi: f32,
     ) -> Self {
         let p: &OpenPbrParams = &mat.pbr;
+        let mapping = mat.textures.mapping;
         let uv_arr = mat.textures.uv_transform.apply([uv.x, uv.y]);
         let uv_x = Vec2::new(uv_arr[0], uv_arr[1]);
 
@@ -169,7 +645,7 @@ impl SurfacePoint {
         let mut opacity = p.opacity;
         if let Some(ti) = mat.textures.base_color {
             if let Some(tex) = textures.get(ti as usize) {
-                let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
+                let s = sample_tex_mapped(tex, mapping, uv_x, pos, geom_n, fast_rt);
                 base_color *= s.xyz();
                 opacity *= s.w;
             }
@@ -180,14 +656,14 @@ impl SurfacePoint {
         let mut baked_ao = 1.0f32;
         if let Some(ti) = mat.textures.metallic_roughness {
             if let Some(tex) = textures.get(ti as usize) {
-                let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
+                let s = sample_tex_mapped(tex, mapping, uv_x, pos, geom_n, fast_rt);
                 roughness *= s.y;
                 metalness *= s.z;
             }
         }
         if let Some(ti) = mat.textures.occlusion {
             if let Some(tex) = textures.get(ti as usize) {
-                let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
+                let s = sample_tex_mapped(tex, mapping, uv_x, pos, geom_n, fast_rt);
                 let strength = mat.textures.occlusion_strength.clamp(0.0, 1.0);
                 baked_ao = 1.0 + strength * (s.x - 1.0);
             }
@@ -200,7 +676,7 @@ impl SurfacePoint {
         };
         if let Some(ti) = mat.textures.emissive {
             if let Some(tex) = textures.get(ti as usize) {
-                let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
+                let s = sample_tex_mapped(tex, mapping, uv_x, pos, geom_n, fast_rt);
                 emission = if emission.max_elem() > 0.0 {
                     emission * s.xyz()
                 } else {
@@ -209,33 +685,553 @@ impl SurfacePoint {
             }
         }
 
-        // Tangent-space normal mapping (matches glTF 2.0 & Hullyeah tangent-space normal maps)
         let mut n = interp_n.normalize();
         if let Some(ti) = mat.textures.normal {
             if let Some(tex) = textures.get(ti as usize) {
-                let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
-                let nx = (s.x * 2.0 - 1.0) * mat.textures.normal_scale;
-                let ny = (s.y * 2.0 - 1.0) * mat.textures.normal_scale;
-                let nz = (s.z * 2.0 - 1.0).max(0.05);
-                let t_raw = Vec3::new(tangent[0], tangent[1], tangent[2]);
-                let t = (t_raw - n * n.dot(t_raw)).try_normalize().unwrap_or_else(|| Onb::from_normal(n).t);
-                let b = n.cross(t) * tangent[3];
-                let mapped = (t * nx + b * ny + n * nz).normalize();
-                if mapped.dot(geom_n) > 0.02 {
-                    n = mapped;
+                n = sample_normal_mapped(
+                    tex,
+                    mat.textures.normal_scale,
+                    mapping,
+                    uv_x,
+                    pos,
+                    geom_n,
+                    n,
+                    tangent,
+                    fast_rt,
+                );
+            }
+        }
+
+        let (gn, mut sn) = if front_face {
+            (geom_n, n)
+        } else {
+            (-geom_n, -n)
+        };
+
+        let det = &mat.detail;
+        let mut chip_mask = 0.0f32;
+        let mut foil_cover = 0.0f32;
+        let mut decal_cover = 0.0f32;
+        let mut micro_ao = 1.0f32;
+        let mut concavity_val = 0.0f32;
+        let mut joint_prox = 0.0f32;
+        let mut dust_sheen = 0.0f32;
+        let mut coat_override: Option<(f32, f32)> = None;
+        let is_metal_sub = match det.wear_substrate {
+            WearSubstrate::Metal => true,
+            WearSubstrate::Dielectric => false,
+            WearSubstrate::Auto => p.base_metalness >= 0.30,
+        };
+
+        if !fast_rt {
+            if det.needs_bvh_probe() && bounce == 0 {
+                if let Some((scene, bvh)) = bvh_ctx {
+                    let r_wear =
+                        if det.edge_wear > 1e-4 || det.cavity_dirt > 1e-4 || det.dust > 1e-4 {
+                            det.wear_radius
+                        } else {
+                            0.0
+                        };
+                    let r_macro = r_wear.max(det.joint_radius * 0.5).max(det.bevel_radius).max(0.0004);
+                    let r_cache2 = (0.42 * r_macro) * (0.42 * r_macro);
+                    let cache_hit = probe_cache.as_deref().is_some_and(|c| {
+                        c.valid
+                            && c.obj_idx == obj_idx
+                            && gn.dot(c.gn) > 0.96
+                            && (pos - c.pos).len_sq() <= r_cache2
+                    });
+
+                    let (beveled_n, ray_convexity, concavity) = if cache_hit {
+                        let c = *probe_cache.as_deref().unwrap();
+                        joint_prox = c.joint_prox;
+                        let bn = if c.flat_bevel {
+                            sn
+                        } else {
+                            probe_bevel_2dir_rotated(
+                                scene, bvh, obj_idx, pos, gn, sn, det.bevel_radius, probe_phi,
+                            )
+                        };
+                        (bn, c.ray_convexity, c.concavity)
+                    } else {
+                        let (bn, rc, cc) = probe_bevel_and_curvature(
+                            scene,
+                            bvh,
+                            obj_idx,
+                            pos,
+                            gn,
+                            sn,
+                            det.bevel_radius,
+                            r_wear,
+                        );
+                        if det.joint_grime > 1e-4 || det.edge_wear > 1e-4 {
+                            joint_prox =
+                                bvh.query_cross_part_joint(obj_idx, pos, gn, bn, det.joint_radius);
+                        }
+                        if let Some(c) = probe_cache.as_deref_mut() {
+                            *c = PrimaryProbeCache {
+                                valid: true,
+                                obj_idx,
+                                pos,
+                                gn,
+                                ray_convexity: rc,
+                                concavity: cc,
+                                joint_prox,
+                                flat_bevel: bn.dot(sn) > 0.9998 && rc < 0.01 && cc < 0.01,
+                            };
+                        }
+                        (bn, rc, cc)
+                    };
+                    sn = beveled_n;
+                    concavity_val = concavity;
+
+                    // #1 + #4: Phase 2 Crisp Bistable Bare-Aluminum Edge Damage + Exterior Exposure & Directional Hotspots
+                    if det.edge_wear > 1e-4 && ray_convexity > 0.14 {
+                        let exposure = (1.0 - 2.4 * concavity).clamp(0.0, 1.0)
+                            * (1.0 - 2.0 * joint_prox).clamp(0.0, 1.0);
+                        if exposure > 0.03 {
+                            let seg_wear =
+                                bvh.query_convex_edge_wear(obj_idx, pos, det.wear_radius);
+                            let macro_conv = if !bvh.edge_nodes.is_empty() {
+                                seg_wear.max(ray_convexity * 0.55) * exposure
+                            } else {
+                                ray_convexity * exposure
+                            };
+                            if macro_conv > 0.12 {
+                                let bias_v = Vec3::from_array(det.wear_bias);
+                                let bias_len = bias_v.len();
+                                let dir_weight = if bias_len > 1e-4 {
+                                    let align = (sn.dot(bias_v * (1.0 / bias_len)) * 0.5 + 0.5).clamp(0.0, 1.0);
+                                    let strength = bias_len.clamp(0.0, 1.0);
+                                    (1.0 - 0.32 * strength) + (0.48 * strength) * align.powf(1.2)
+                                } else {
+                                    1.0
+                                };
+                                // 3-octave jagged paint-chip breakup: 26 mm untouched/worn pockets + 6 mm nicks + 0.5 mm jagged flake edges
+                                let n_pocket = eval_value_fbm3(pos * 38.0, 2, 0x1F83_D9AB);
+                                let n_nick = eval_value_fbm3(pos * 170.0, 3, 0x3C6E_F372);
+                                let n_jagged = eval_value_fbm3(pos * 1850.0, 2, 0xBB67_AE85);
+                                let breakup = n_pocket * 0.32 + n_nick * 0.42 + n_jagged * 0.26;
+                                let score = macro_conv * dir_weight * (0.48 + 0.56 * det.edge_wear)
+                                    + (breakup - 0.54) * 0.92;
+                                if is_metal_sub {
+                                    if score > 0.50 {
+                                        let t = ((score - 0.50) / 0.038).clamp(0.0, 1.0);
+                                        chip_mask = t * t * (3.0 - 2.0 * t);
+                                        let rim = 4.0 * chip_mask * (1.0 - chip_mask);
+                                        let mut alloy = Vec3::from_array(det.wear_color);
+                                        if alloy.max_elem() < 0.60 {
+                                            alloy = alloy.max(Vec3::splat(0.65));
+                                        }
+                                        base_color =
+                                            (base_color * (1.0 - 0.28 * rim)).lerp(alloy, chip_mask);
+                                        if chip_mask > 0.08 {
+                                            metalness = if chip_mask >= 0.5 { 0.98 } else { 0.95 };
+                                        }
+                                        roughness += (det.wear_roughness - roughness) * chip_mask;
+                                        micro_ao *= 1.0 - 0.18 * rim;
+                                    }
+                                } else if score > 0.50 {
+                                    let t = ((score - 0.50) / 0.14).clamp(0.0, 1.0);
+                                    let scuff = t * t * (3.0 - 2.0 * t) * 0.55;
+                                    let chalk = (base_color + Vec3::splat(0.032)).clamp(0.0, 0.30);
+                                    base_color = base_color.lerp(chalk, scuff);
+                                    metalness = 0.0;
+                                    roughness = (roughness + 0.11 * scuff).min(0.90);
+                                }
+                            }
+                        }
+                    }
+
+                    if det.cavity_dirt > 1e-4 && concavity > 0.04 {
+                        let cav = (concavity * det.cavity_dirt).clamp(0.0, 0.85);
+                        baked_ao *= 1.0 - 0.45 * cav;
+                        micro_ao *= 1.0 - 0.20 * cav;
+                        base_color *= 1.0 - 0.28 * cav;
+                        roughness = (roughness + 0.22 * cav).min(0.95);
+                    }
+
+                    if det.joint_grime > 1e-4 && joint_prox > 0.03 {
+                        let n_grime = 0.72 + 0.28 * eval_value_fbm3(pos * 880.0, 2, 0x510E_527F);
+                        let grime = (joint_prox * det.joint_grime * n_grime).clamp(0.0, 0.88);
+                        let oil_col = Vec3::new(0.010, 0.009, 0.009);
+                        base_color = base_color.lerp(oil_col, 0.58 * grime);
+                        metalness *= 1.0 - 0.72 * grime;
+                        roughness += (0.66 - roughness) * (0.60 * grime);
+                        baked_ao *= 1.0 - 0.52 * grime;
+                        micro_ao *= 1.0 - 0.34 * grime;
+                    }
+                }
+            }
+
+            // OBB Multi-Channel Decal Compositor (`Silkscreen` & `FoilSticker` with curled-lip relief #5)
+            if bounce <= 1 {
+                if let Some((scene, _)) = bvh_ctx {
+                    for layer in &scene.decals {
+                        let Some(anchor) = scene.decal_anchors.get(layer.anchor_idx) else {
+                            continue;
+                        };
+                        if let Some(boi) = anchor.bind_obj_idx {
+                            if boi != obj_idx as usize {
+                                continue;
+                            }
+                        } else if let Some(ref tpart) = anchor.target_part {
+                            if scene
+                                .objects
+                                .get(obj_idx as usize)
+                                .is_none_or(|o| o.name != *tpart)
+                            {
+                                continue;
+                            }
+                        }
+                        let Some(tex) = textures.get(layer.texture_id as usize) else {
+                            continue;
+                        };
+
+                        let (p_anc, gn_anc) = if let Some(boi) = anchor.bind_obj_idx {
+                            let obj = &scene.objects[boi];
+                            if anchor.bind_world_from_local.cols != obj.transform.cols {
+                                let m = anchor.bind_world_from_local * obj.inv_transform;
+                                (
+                                    m.transform_point(pos),
+                                    m.transform_vector(gn).try_normalize().unwrap_or(gn),
+                                )
+                            } else {
+                                (pos, gn)
+                            }
+                        } else {
+                            (pos, gn)
+                        };
+
+                        let facing = gn_anc.dot(anchor.normal);
+                        if facing <= 0.15 {
+                            continue;
+                        }
+                        let face_fade = ((facing - 0.15) * 4.0).clamp(0.0, 1.0);
+
+                        let rel = p_anc - anchor.origin;
+                        let dz = rel.dot(anchor.normal).abs();
+                        let min_half = if anchor.bind_obj_idx.is_some() {
+                            0.0032
+                        } else {
+                            1e-4
+                        };
+                        let half_d = (anchor.size.z * 0.5).max(min_half);
+                        if dz > half_d {
+                            continue;
+                        }
+                        let z_fade = ((half_d - dz) / (half_d * 0.18).max(1e-5)).clamp(0.0, 1.0);
+
+                        let sx = anchor.size.x.max(1e-5);
+                        let sy = anchor.size.y.max(1e-5);
+                        let u = 0.5 + rel.dot(anchor.right) / sx;
+                        let v = 0.5 - rel.dot(anchor.up) / sy;
+
+                        match layer.preset {
+                            DecalPreset::Silkscreen => {
+                                if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                                    continue;
+                                }
+                                let samp = tex.sample_bilinear_clamped_alpha(u, v);
+                                let mut a = samp.w
+                                    * layer.opacity
+                                    * face_fade
+                                    * z_fade
+                                    * (1.0 - 0.85 * chip_mask);
+                                if layer.scuff > 1e-3 && a > 1e-4 {
+                                    let ns = eval_value_fbm3(pos * 460.0, 3, 0x5BE0_CD19);
+                                    let rub = ((ns - (0.76 - 0.22 * layer.scuff)) * 4.5).clamp(0.0, 0.88);
+                                    a *= 1.0 - rub;
+                                }
+                                if a > 1e-4 {
+                                    decal_cover = decal_cover.max(a);
+                                    base_color = base_color.lerp(samp.xyz(), a);
+                                    metalness *= 1.0 - 0.92 * a;
+                                    roughness += (layer.roughness - roughness) * (0.85 * a);
+                                }
+                            }
+                            DecalPreset::FoilSticker => {
+                                let pad_u = (0.00045 / sx).min(0.12);
+                                let pad_v = (0.00045 / sy).min(0.12);
+                                if u < -pad_u
+                                    || u > 1.0 + pad_u
+                                    || v < -pad_v
+                                    || v > 1.0 + pad_v
+                                {
+                                    continue;
+                                }
+                                let samp = tex.sample_bilinear_clamped_alpha(u, v);
+
+                                if bounce == 0 {
+                                    let du_ao = (0.00036 / sx).min(0.10);
+                                    let dv_ao = (0.00036 / sy).min(0.10);
+                                    let a_ring = 0.25
+                                        * (tex.sample_alpha_clamped(u + du_ao, v)
+                                            + tex.sample_alpha_clamped(u - du_ao, v)
+                                            + tex.sample_alpha_clamped(u, v + dv_ao)
+                                            + tex.sample_alpha_clamped(u, v - dv_ao));
+                                    if samp.w < 0.55 && a_ring > 0.04 {
+                                        let undercut = ((1.0 - samp.w)
+                                            * a_ring
+                                            * 2.1
+                                            * face_fade
+                                            * z_fade)
+                                            .clamp(0.0, 0.78);
+                                        baked_ao *= 1.0 - 0.55 * undercut;
+                                        micro_ao *= 1.0 - 0.46 * undercut;
+                                        base_color *= 1.0 - 0.25 * undercut;
+                                    }
+                                }
+
+                                let mut a = samp.w * layer.opacity * face_fade * z_fade;
+                                if a > 1e-4 {
+                                    let du_l = (0.00024 / sx).min(0.08);
+                                    let dv_l = (0.00024 / sy).min(0.08);
+                                    let a_px = tex.sample_alpha_clamped(u + du_l, v);
+                                    let a_mx = tex.sample_alpha_clamped(u - du_l, v);
+                                    let a_py = tex.sample_alpha_clamped(u, v + dv_l);
+                                    let a_my = tex.sample_alpha_clamped(u, v - dv_l);
+                                    let da_dx = (a_px - a_mx) / (2.0 * du_l * sx).max(1e-5);
+                                    let da_dy = -(a_py - a_my) / (2.0 * dv_l * sy).max(1e-5);
+                                    let grad_inward = anchor.right * da_dx + anchor.up * da_dy;
+
+                                    let mut peel_mask = 0.0f32;
+                                    let mut corner_scuff = 0.0f32;
+                                    if layer.peel > 1e-3 || layer.scuff > 1e-3 {
+                                        let r_peel_m = 0.00042 + 0.00055 * layer.peel.max(layer.scuff);
+                                        let du_p = (r_peel_m / sx).min(0.18);
+                                        let dv_p = (r_peel_m / sy).min(0.18);
+                                        let a_erode = tex
+                                            .sample_alpha_clamped(u + du_p, v)
+                                            .min(tex.sample_alpha_clamped(u - du_p, v))
+                                            .min(tex.sample_alpha_clamped(u, v + dv_p))
+                                            .min(tex.sample_alpha_clamped(u, v - dv_p))
+                                            .min(tex.sample_alpha_clamped(
+                                                u + 0.72 * du_p,
+                                                v + 0.72 * dv_p,
+                                            ))
+                                            .min(tex.sample_alpha_clamped(
+                                                u - 0.72 * du_p,
+                                                v + 0.72 * dv_p,
+                                            ))
+                                            .min(tex.sample_alpha_clamped(
+                                                u + 0.72 * du_p,
+                                                v - 0.72 * dv_p,
+                                            ))
+                                            .min(tex.sample_alpha_clamped(
+                                                u - 0.72 * du_p,
+                                                v - 0.72 * dv_p,
+                                            ));
+                                        let rim_band = (samp.w - a_erode).clamp(0.0, 1.0);
+                                        let ux_c = (2.0 * u - 1.0).abs().clamp(0.0, 1.0);
+                                        let vy_c = (2.0 * v - 1.0).abs().clamp(0.0, 1.0);
+                                        let corner_w = (ux_c * ux_c * vy_c * vy_c).clamp(0.0, 1.0);
+                                        let edge_zone = (rim_band + 0.75 * corner_w).clamp(0.0, 1.0);
+                                        if edge_zone > 0.04 {
+                                            let np1 = eval_value_fbm3(pos * 260.0, 3, 0xA54F_F53A);
+                                            let np2 = eval_value_fbm3(pos * 1450.0, 2, 0x3C6E_F372);
+                                            let n_peel = np1 * 0.68 + np2 * 0.32;
+                                            if layer.peel > 1e-3 && rim_band > 0.04 {
+                                                let p_score = rim_band * (0.48 + 0.75 * layer.peel)
+                                                    + (n_peel - 0.54) * 0.72;
+                                                if p_score > 0.38 {
+                                                    let pt = ((p_score - 0.38) / 0.06).clamp(0.0, 1.0);
+                                                    peel_mask = pt * pt * (3.0 - 2.0 * pt);
+                                                }
+                                            }
+                                            if layer.scuff > 1e-3 {
+                                                let ns1 = eval_value_fbm3(pos * 340.0, 3, 0x5BE0_CD19);
+                                                let ns2 = eval_value_fbm3(pos * 1680.0, 2, 0x1F83_D9AB);
+                                                let n_sc = ns1 * 0.62 + ns2 * 0.38;
+                                                let s_score = edge_zone * (0.42 + 0.72 * layer.scuff)
+                                                    + (n_sc - 0.52) * 0.78;
+                                                if s_score > 0.48 {
+                                                    let st = ((s_score - 0.48) / 0.08).clamp(0.0, 1.0);
+                                                    corner_scuff = st * st * (3.0 - 2.0 * st);
+                                                    // Outer chipped vinyl tears away to expose bare housing/adhesive
+                                                    if s_score > 0.68 {
+                                                        let et = ((s_score - 0.68) / 0.07).clamp(0.0, 1.0);
+                                                        a *= 1.0 - 0.92 * (et * et * (3.0 - 2.0 * et));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if a > 1e-4 {
+                                        foil_cover = foil_cover.max(a);
+                                        decal_cover = decal_cover.max(a);
+                                        peel_mask = peel_mask.max(corner_scuff * 0.85);
+
+                                        if bounce == 0 {
+                                            let step_slope = grad_inward
+                                                * (layer.thickness_m * (2.6 + 1.8 * peel_mask));
+                                            let crinkle_grad = if layer.crinkle > 1e-3 {
+                                                eval_foil_crinkle_grad(pos, 0.000_018 * layer.crinkle)
+                                            } else {
+                                                Vec3::ZERO
+                                            };
+                                            let total_grad = step_slope + crinkle_grad;
+                                            let grad_t = total_grad - sn * sn.dot(total_grad);
+                                            if let Some(pn) = (sn - grad_t * a).try_normalize() {
+                                                if pn.dot(gn) > 0.04 {
+                                                    sn = pn;
+                                                }
+                                            }
+                                        }
+
+                                        let foil_col = Vec3::new(0.76, 0.79, 0.84);
+                                        let sticker_col = samp.xyz().lerp(foil_col, peel_mask);
+                                        let sticker_met = 0.02 + (0.96 - 0.02) * peel_mask;
+                                        let sticker_rgh =
+                                            layer.roughness + (0.18 - layer.roughness) * peel_mask;
+                                        let sticker_coat = 0.96 * (1.0 - 0.82 * peel_mask);
+
+                                        base_color = base_color.lerp(sticker_col, a);
+                                        metalness += (sticker_met - metalness) * a;
+                                        roughness += (sticker_rgh - roughness) * a;
+                                        let prev_cw = coat_override.map_or(p.coat_weight, |(cw, _)| cw);
+                                        coat_override =
+                                            Some((prev_cw + (sticker_coat - prev_cw) * a, 0.068));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if det.has_procedural_grain() {
+                let (_h, grad) = det.eval_grain_height_and_grad(pos);
+                let grain_atten = (1.0 - 0.75 * chip_mask) * (1.0 - 0.88 * foil_cover);
+                let mut grad_t = (grad - sn * sn.dot(grad)) * grain_atten;
+                let gm = grad_t.len();
+                let gm_soft = gm / (1.0 + gm * 4.8);
+                if gm > 1e-6 {
+                    grad_t *= gm_soft / gm;
+                }
+                if let Some(perturbed) = (sn - grad_t).try_normalize() {
+                    if perturbed.dot(gn) > 0.03 {
+                        sn = perturbed;
+                    }
+                }
+                let tok = (gm_soft * gm_soft * 0.24).min(0.14);
+                roughness = (roughness * roughness + tok).sqrt().clamp(0.02, 1.0);
+                if bounce > 0 {
+                    let slope_sigma = det.bump_amplitude * det.grain_scale * 0.42 * grain_atten;
+                    let var = (slope_sigma * slope_sigma).min(0.06);
+                    roughness = (roughness * roughness + var).sqrt().clamp(0.02, 1.0);
+                }
+            }
+
+            if det.smudge_roughness > 1e-4 {
+                let sc_sm = det.smudge_scale.max(1.0);
+                let n_broad = eval_value_fbm3(pos * sc_sm, 3, 0x6A09_E667);
+                let n_oil = eval_value_fbm3(
+                    pos * (sc_sm * 2.35) + Vec3::new(7.1, -4.3, 2.9),
+                    2,
+                    0x243F_6A88,
+                );
+                let mottle = (n_broad * 0.65 + n_oil * 0.35 - 0.5) * 2.0;
+                let w_sm = (1.0 - 0.78 * foil_cover) * (1.0 - 0.75 * chip_mask);
+                roughness =
+                    (roughness + mottle * det.smudge_roughness * 1.25 * w_sm).clamp(0.02, 1.0);
+                let oil_dark = (-mottle).clamp(0.0, 1.0)
+                    * (det.smudge_roughness * 1.4).min(0.24)
+                    * w_sm;
+                let dry_lift = mottle.clamp(0.0, 1.0)
+                    * (det.smudge_roughness * 0.35).min(0.06)
+                    * w_sm;
+                base_color =
+                    base_color * (1.0 - oil_dark) + Vec3::new(0.0045, 0.0044, 0.0042) * dry_lift;
+                if let Some((cw, cr)) = coat_override {
+                    coat_override = Some((cw, (cr + mottle * 0.045).clamp(0.03, 0.35)));
+                }
+            }
+
+            // #3a: Mérillou dual-scale V-groove + ploughed-burr hairline micro-scratches
+            if bounce == 0 && det.scratches > 1e-4 {
+                let (scr_grad, scr_cut, scr_burr) =
+                    eval_merillou_scratches(pos, sn, det.scratches, det.scratch_depth);
+                if scr_cut > 1e-4 || scr_burr > 1e-4 {
+                    let gt = scr_grad - sn * sn.dot(scr_grad);
+                    if let Some(pn) = (sn - gt).try_normalize() {
+                        if pn.dot(gn) > 0.04 {
+                            sn = pn;
+                        }
+                    }
+                    if is_metal_sub && foil_cover < 0.5 {
+                        let score_m = (scr_cut * 0.12).clamp(0.0, 0.18);
+                        let alloy = Vec3::from_array(det.wear_color);
+                        base_color = base_color.lerp(alloy, score_m);
+                        metalness = (metalness + 0.35 * score_m).min(0.95);
+                        roughness = (roughness - 0.07 * scr_burr).clamp(0.05, 1.0);
+                    } else {
+                        let scuff = (scr_cut * 0.10).clamp(0.0, 0.16);
+                        let pale = (base_color + Vec3::splat(0.025)).min(Vec3::splat(0.45));
+                        base_color = base_color.lerp(pale, scuff);
+                        roughness = (roughness + 0.06 * scuff).min(0.92);
+                    }
+                    micro_ao *= 1.0 - 0.18 * scr_cut;
+                }
+            }
+
+            // #3b: Hsu-Wong sheltered upward-facing settled matte dust
+            if det.dust > 1e-4 {
+                let cos_up = sn.z.max(0.0);
+                if cos_up > 0.14 {
+                    let ut = ((cos_up - 0.14) / 0.56).clamp(0.0, 1.0);
+                    let upward = ut * ut * (3.0 - 2.0 * ut);
+                    let n_dust = 0.25 + 0.75 * eval_value_fbm3(pos * 135.0, 3, 0x9B05_688C);
+                    let shelter = ((1.0 - baked_ao).max(0.0) * 0.90
+                        + concavity_val * 1.35
+                        + joint_prox * 0.85)
+                        .clamp(0.0, 1.0);
+                    let wipe = (1.0 - 0.85 * chip_mask) * (1.0 - 0.82 * decal_cover);
+                    let dust_m = (det.dust * upward * shelter * n_dust * wipe).clamp(0.0, 0.72);
+                    if dust_m > 1e-3 {
+                        let d_col = Vec3::from_array(det.dust_color);
+                        base_color = base_color.lerp(d_col, 0.58 * dust_m);
+                        roughness += (0.88 - roughness) * (0.70 * dust_m);
+                        metalness *= 1.0 - 0.65 * dust_m;
+                        if let Some((cw, cr)) = coat_override {
+                            coat_override = Some((cw * (1.0 - 0.55 * dust_m), cr));
+                        }
+                        dust_sheen = dust_m;
+                    }
                 }
             }
         }
 
-        let (gn, sn) = if front_face { (geom_n, n) } else { (-geom_n, -n) };
         let mut flags = p.flags;
         let mut trans_color = Vec3::from_array(p.transmission_color);
         let mut ior = p.specular_ior;
         let mut dispersion = p.transmission_dispersion;
-        let mut coat = p.coat_weight;
+        let (mut coat, coat_rough_val) =
+            coat_override.unwrap_or((p.coat_weight, p.coat_roughness));
+        if dust_sheen > 1e-3 && coat_override.is_none() {
+            coat *= 1.0 - 0.55 * dust_sheen;
+        }
+        let mut fuzz_w = p.fuzz_weight;
+        let mut fuzz_col = Vec3::from_array(p.fuzz_color);
+        let mut fuzz_rgh = p.fuzz_roughness;
+        if dust_sheen > 1e-3 {
+            fuzz_w = fuzz_w.max(0.32 * dust_sheen);
+            if p.fuzz_weight <= 1e-4 {
+                fuzz_col = (Vec3::from_array(det.dust_color) * 1.35).clamp(0.0, 1.0);
+                fuzz_rgh = 0.72;
+            }
+            flags |= LOBE_FUZZ;
+        }
         if !mat.svm.is_empty() {
             let mut surface = jolteon_ir::shader::ShaderSurface {
-                base: base_color, rough: roughness, metallic: metalness, emission, trans_color, ior, dispersion, coat,
+                base: base_color,
+                rough: roughness,
+                metallic: metalness,
+                emission,
+                trans_color,
+                ior,
+                dispersion,
+                coat,
             };
             surface.shade(&mat.svm, pos, sn, uv_x);
             base_color = surface.base;
@@ -247,12 +1243,16 @@ impl SurfacePoint {
             dispersion = surface.dispersion;
             coat = surface.coat;
             flags &= !(LOBE_METAL | LOBE_EMISSION | LOBE_COAT);
-            if coat > 1e-4 { flags |= LOBE_COAT; }
-            if metalness > 1e-4 { flags |= LOBE_METAL; }
-            if emission.max_elem() > 1e-5 { flags |= LOBE_EMISSION; }
+            if emission.max_elem() > 1e-5 {
+                flags |= LOBE_EMISSION;
+            }
         }
         let onb = if fast_rt {
-            Onb { t: Vec3::X, b: Vec3::Y, n: sn }
+            Onb {
+                t: Vec3::X,
+                b: Vec3::Y,
+                n: sn,
+            }
         } else {
             let mut o = Onb::from_normal(sn);
             if p.specular_anisotropy.abs() > 1e-3 {
@@ -267,6 +1267,24 @@ impl SurfacePoint {
             o
         };
 
+        if coat > 1e-4 {
+            flags |= LOBE_COAT;
+            if !fast_rt && coat_rough_val > 1e-3 {
+                let r2 = roughness * roughness;
+                let cr2 = coat_rough_val * coat_rough_val;
+                roughness = (r2 * r2 + 0.18 * coat.clamp(0.0, 1.0) * cr2 * cr2)
+                    .sqrt()
+                    .sqrt();
+            }
+        } else {
+            flags &= !LOBE_COAT;
+        }
+        if metalness > 1e-4 {
+            flags |= LOBE_METAL;
+        } else {
+            flags &= !LOBE_METAL;
+        }
+
         let r_clamped = roughness.clamp(0.015, 1.0);
         let (alpha_x, alpha_y) = if fast_rt {
             let a = r_clamped * r_clamped;
@@ -274,8 +1292,15 @@ impl SurfacePoint {
         } else {
             let alpha = r_clamped * r_clamped;
             let aspect = (1.0 - 0.9 * p.specular_anisotropy.clamp(-0.99, 0.99)).sqrt();
-            ((alpha / aspect).clamp(0.0004, 1.0), (alpha * aspect).clamp(0.0004, 1.0))
+            (
+                (alpha / aspect).clamp(0.0004, 1.0),
+                (alpha * aspect).clamp(0.0004, 1.0),
+            )
         };
+
+        let base_clamped = base_color.clamp(0.0, 1.0);
+        let baked_ao_clamped = baked_ao.clamp(0.05, 1.0);
+        let ao_tint = multi_bounce_ao(base_clamped, baked_ao_clamped);
 
         Self {
             pos,
@@ -283,7 +1308,7 @@ impl SurfacePoint {
             shading_n: sn,
             onb,
             uv: uv_x,
-            base_color: base_color.clamp(0.0, 1.0),
+            base_color: base_clamped,
             metalness: metalness.clamp(0.0, 1.0),
             diffuse_roughness: p.base_diffuse_roughness.clamp(0.0, 1.0),
             roughness: r_clamped,
@@ -296,20 +1321,30 @@ impl SurfacePoint {
             transmission_color: trans_color.clamp(0.0, 1.0),
             transmission_depth: p.transmission_depth.max(0.0),
             thin_walled: (p.flags & LOBE_THIN_WALLED) != 0,
-            dispersion: if p.flags & LOBE_THIN_WALLED == 0 { dispersion.max(0.0) } else { 0.0 },
+            dispersion: if p.flags & LOBE_THIN_WALLED == 0 {
+                dispersion.max(0.0)
+            } else {
+                0.0
+            },
             coat_weight: coat.clamp(0.0, 1.0),
-            coat_roughness: p.coat_roughness.clamp(0.015, 1.0),
+            coat_roughness: coat_rough_val.clamp(0.015, 1.0),
             coat_ior: p.coat_ior.clamp(1.01, 2.5),
             coat_color: Vec3::from_array(p.coat_color).clamp(0.0, 1.0),
-            coat_darkening: p.coat_darkening.clamp(0.0, 1.0),
-            fuzz_weight: p.fuzz_weight.clamp(0.0, 1.0),
-            fuzz_color: Vec3::from_array(p.fuzz_color).clamp(0.0, 1.0),
-            fuzz_roughness: p.fuzz_roughness.clamp(0.05, 1.0),
+            coat_darkening: if foil_cover > 0.25 {
+                p.coat_darkening.max(0.85 * foil_cover).clamp(0.0, 1.0)
+            } else {
+                p.coat_darkening.clamp(0.0, 1.0)
+            },
+            fuzz_weight: fuzz_w.clamp(0.0, 1.0),
+            fuzz_color: fuzz_col.clamp(0.0, 1.0),
+            fuzz_roughness: fuzz_rgh.clamp(0.05, 1.0),
             thin_film_weight: p.thin_film_weight.clamp(0.0, 1.0),
             thin_film_thickness_nm: p.thin_film_thickness_nm.max(0.0),
             thin_film_ior: p.thin_film_ior.clamp(1.01, 3.0),
             emission,
-            baked_ao: baked_ao.clamp(0.05, 1.0),
+            baked_ao: baked_ao_clamped,
+            ao_tint,
+            micro_ao: micro_ao.clamp(0.08, 1.0),
             opacity: opacity.clamp(0.0, 1.0),
             flags,
             front_face,
@@ -723,12 +1758,19 @@ pub fn eval_bsdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> Vec3 {
         let coat_trans_spec = 1.0 - e_coat_o.max(e_coat_i);
         let coat_trans_diff = (1.0 - e_coat_o) * (1.0 - e_coat_i) / (1.0 - e_coat_avg).max(1e-4);
         let coat_tint = Vec3::ONE.lerp(sp.coat_color, sp.coat_weight);
-        // OpenPBR internal TIR coat darkening approximation
+        // #5: ASWF OpenPBR v1.1.2 §6.3 per-channel RGB internal TIR coat darkening (`deltaDark`)
         let kr = 1.0 - (1.0 - fresnel_dielectric(0.5, 1.0, sp.coat_ior)) / (sp.coat_ior * sp.coat_ior);
-        let dark = (1.0 - kr) / (1.0 - sp.base_color.luminance().min(0.95) * kr).max(0.1);
-        let dark_mix = 1.0 + sp.coat_darkening * sp.coat_weight * (dark - 1.0);
-        f_spec_total = f_spec_total * coat_tint * (coat_trans_spec * dark_mix) + coat_lobe;
-        f_diff_total = f_diff_total * coat_tint * (coat_trans_diff * dark_mix);
+        let alb = sp.base_color.clamp(0.0, 1.0);
+        let dark_rgb = Vec3::new(
+            (1.0 - kr) / (1.0 - alb.x * kr).max(1e-4),
+            (1.0 - kr) / (1.0 - alb.y * kr).max(1e-4),
+            (1.0 - kr) / (1.0 - alb.z * kr).max(1e-4),
+        );
+        let dark_w = sp.coat_darkening * sp.coat_weight;
+        let dark_diff = Vec3::ONE + (dark_rgb - Vec3::ONE) * dark_w;
+        let dark_spec = Vec3::ONE + (dark_rgb - Vec3::ONE) * (dark_w * (1.0 - 0.65 * sp.metalness));
+        f_spec_total = f_spec_total * coat_tint * dark_spec * coat_trans_spec + coat_lobe;
+        f_diff_total = f_diff_total * coat_tint * dark_diff * coat_trans_diff;
     }
 
     let mut f_base = f_spec_total + f_diff_total;

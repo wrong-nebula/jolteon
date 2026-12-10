@@ -2,7 +2,7 @@
 //! octant traversal permutations (`Fuetterling et al. 2017`).
 
 use crate::{F32x4, Tri4SoA, TriHit, WoopRay};
-use jolteon_ir::{Aabb, Mat4, Ray, Scene, Vec2, Vec3};
+use jolteon_ir::{Aabb, Mat4, Onb, Ray, Scene, Vec2, Vec3};
 
 const NUM_BINS: usize = 16;
 const LEAF_BIT: u32 = 1 << 31;
@@ -222,12 +222,29 @@ pub struct SceneHit {
     pub tri_idx: u32,
 }
 
-/// Complete scene acceleration structure (`BVH4` + `Tri4SoA` + world-space triangle data).
+#[derive(Clone, Copy, Debug)]
+pub struct WorldEdgeSeg {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub obj_idx: u32,
+    pub strength: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EdgeBvhNode {
+    pub bounds: Aabb,
+    pub left_or_offset: u32,
+    pub right_or_count: u32,
+}
+
+/// Complete scene acceleration structure (`BVH4` + `Tri4SoA` + world-space triangle data + convex-edge BVH).
 #[derive(Clone, Debug)]
 pub struct SceneBvh {
     pub nodes: Vec<Bvh4Node>,
     pub tri4s: Vec<Tri4SoA>,
     pub tris: Vec<WorldTri>,
+    pub edge_nodes: Vec<EdgeBvhNode>,
+    pub edge_segs: Vec<WorldEdgeSeg>,
     pub root: u32,
     pub bounds: Aabb,
     pub pre_split_added: usize,
@@ -348,11 +365,15 @@ impl SceneBvh {
                 nodes: Vec::new(),
                 tri4s: Vec::new(),
                 tris,
+                edge_nodes: Vec::new(),
+                edge_segs: Vec::new(),
                 root: EMPTY_CHILD,
                 bounds: Aabb::EMPTY,
                 pre_split_added: 0,
             };
         }
+
+        let (edge_nodes, edge_segs) = build_edge_seg_bvh(scene, include_hulls, lod_level);
 
         let (pre_split_added, root2, bvh2_nodes, leaf_prims) = if large_scene {
             // Parallel in-place >500K-tri builder: partitions `prim_ids` directly with precomputed
@@ -394,10 +415,131 @@ impl SceneBvh {
             nodes,
             tri4s,
             tris,
+            edge_nodes,
+            edge_segs,
             root,
             bounds: scene_bounds,
             pre_split_added,
         }
+    }
+
+    #[inline]
+    pub fn query_convex_edge_wear(&self, obj_idx: u32, pos: Vec3, radius: f32) -> f32 {
+        if self.edge_nodes.is_empty() || radius <= 1e-6 {
+            return 0.0;
+        }
+        let r_corner = radius * 1.45;
+        let r_corner2 = r_corner * r_corner;
+        let inv_r = 1.0 / radius;
+        let inv_rc = 1.0 / r_corner;
+
+        let mut best1 = 0.0f32;
+        let mut best1_dir = Vec3::X;
+        let mut best2 = 0.0f32;
+
+        let mut stack = [0u32; 48];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp] as usize;
+            let node = &self.edge_nodes[ni];
+            if dist_sq_point_aabb(pos, node.bounds) > r_corner2 {
+                continue;
+            }
+            if (node.right_or_count & LEAF_BIT) != 0 {
+                let off = node.left_or_offset as usize;
+                let cnt = (node.right_or_count & !LEAF_BIT) as usize;
+                for seg in &self.edge_segs[off..off + cnt] {
+                    if seg.obj_idx != obj_idx {
+                        continue;
+                    }
+                    let ab = seg.b - seg.a;
+                    let len2 = ab.len_sq();
+                    let t = if len2 > 1e-12 {
+                        ((pos - seg.a).dot(ab) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let d2 = (pos - (seg.a + ab * t)).len_sq();
+                    if d2 >= r_corner2 {
+                        continue;
+                    }
+                    let d = d2.sqrt();
+                    let dir = if len2 > 1e-12 {
+                        ab * (1.0 / len2.sqrt())
+                    } else {
+                        Vec3::X
+                    };
+                    if d < radius {
+                        let w = (1.0 - d * inv_r) * seg.strength;
+                        if w > best1 {
+                            if best1 > 0.0 && dir.dot(best1_dir).abs() < 0.84 {
+                                best2 = best2.max(best1);
+                            }
+                            best1 = w;
+                            best1_dir = dir;
+                            continue;
+                        }
+                    }
+                    let wc = (1.0 - d * inv_rc) * seg.strength;
+                    if best1 > 0.0 && dir.dot(best1_dir).abs() < 0.84 {
+                        best2 = best2.max(wc);
+                    }
+                }
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = node.right_or_count;
+                stack[sp + 1] = node.left_or_offset;
+                sp += 2;
+            }
+        }
+        (best1 + 0.42 * best2).clamp(0.0, 1.35)
+    }
+
+    #[inline]
+    pub fn query_cross_part_joint(
+        &self,
+        self_obj_idx: u32,
+        pos: Vec3,
+        gn: Vec3,
+        sn: Vec3,
+        radius: f32,
+    ) -> f32 {
+        if self.root == EMPTY_CHILD || radius <= 1e-6 {
+            return 0.0;
+        }
+        const DIRS_2D: [(f32, f32); 8] = [
+            (1.0, 0.0),
+            (0.707_106_77, 0.707_106_77),
+            (0.0, 1.0),
+            (-0.707_106_77, 0.707_106_77),
+            (-1.0, 0.0),
+            (-0.707_106_77, -0.707_106_77),
+            (0.0, -1.0),
+            (0.707_106_77, -0.707_106_77),
+        ];
+        let onb = Onb::from_normal(sn);
+        let eps = (0.025 * radius).max(3e-6);
+        let origin = pos + gn * eps;
+        let inv_r = 1.0 / radius;
+        let mut max_prox = 0.0f32;
+        let mut sum_prox = 0.0f32;
+
+        for &(dx, dy) in &DIRS_2D {
+            let dir_t = onb.t * dx + onb.b * dy;
+            let ray_dir = (dir_t + gn * 0.16).normalize();
+            let ray = Ray::new(origin, ray_dir, eps * 0.5, radius);
+            if let Some(h) = self.intersect_closest(&ray) {
+                let ht = &self.tris[h.tri_idx as usize];
+                if ht.obj_idx != self_obj_idx {
+                    let w = (1.0 - h.t * inv_r).clamp(0.0, 1.0);
+                    max_prox = max_prox.max(w);
+                    sum_prox += w;
+                }
+            }
+        }
+        (0.62 * max_prox + 0.14 * sum_prox).clamp(0.0, 1.0)
     }
 
     #[inline]
@@ -1058,4 +1200,116 @@ fn collapse_to_bvh4(
     }
     nodes[out_idx as usize].octant_perm = octant_perm;
     out_idx
+}
+
+#[inline(always)]
+fn dist_sq_point_aabb(p: Vec3, b: Aabb) -> f32 {
+    let dx = (b.min.x - p.x).max(0.0).max(p.x - b.max.x);
+    let dy = (b.min.y - p.y).max(0.0).max(p.y - b.max.y);
+    let dz = (b.min.z - p.z).max(0.0).max(p.z - b.max.z);
+    dx * dx + dy * dy + dz * dz
+}
+
+fn build_edge_seg_bvh(
+    scene: &Scene,
+    include_hulls: bool,
+    lod_level: u8,
+) -> (Vec<EdgeBvhNode>, Vec<WorldEdgeSeg>) {
+    let mut raw_segs: Vec<WorldEdgeSeg> = Vec::new();
+    for (obj_idx, obj) in scene.objects.iter().enumerate() {
+        if !obj.visible
+            || !obj.is_hero
+            || (obj.is_collision_hull && !include_hulls)
+            || obj.lod_level != lod_level
+        {
+            continue;
+        }
+        let fallback;
+        let local_edges = if let Some(cached) = scene.mesh_convex_edges.get(obj.mesh_idx) {
+            cached.as_slice()
+        } else if let Some(mesh) = scene.meshes.get(obj.mesh_idx) {
+            fallback = mesh.extract_convex_edges();
+            fallback.as_slice()
+        } else {
+            continue;
+        };
+        if local_edges.is_empty() {
+            continue;
+        }
+        let m = obj.transform;
+        raw_segs.reserve(local_edges.len());
+        for e in local_edges {
+            raw_segs.push(WorldEdgeSeg {
+                a: m.transform_point(e.a),
+                b: m.transform_point(e.b),
+                obj_idx: obj_idx as u32,
+                strength: e.strength,
+            });
+        }
+    }
+    if raw_segs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut nodes = Vec::with_capacity(raw_segs.len() / 2 + 8);
+    let mut ordered = Vec::with_capacity(raw_segs.len());
+    let mut indices: Vec<u32> = (0..raw_segs.len() as u32).collect();
+    build_edge_bvh_rec(&raw_segs, &mut indices, &mut nodes, &mut ordered);
+    (nodes, ordered)
+}
+
+fn build_edge_bvh_rec(
+    raw: &[WorldEdgeSeg],
+    ids: &mut [u32],
+    nodes: &mut Vec<EdgeBvhNode>,
+    ordered: &mut Vec<WorldEdgeSeg>,
+) -> u32 {
+    let mut bounds = Aabb::EMPTY;
+    let mut cbounds = Aabb::EMPTY;
+    for &id in ids.iter() {
+        let s = &raw[id as usize];
+        bounds.grow_point(s.a);
+        bounds.grow_point(s.b);
+        cbounds.grow_point((s.a + s.b) * 0.5);
+    }
+    let node_idx = nodes.len() as u32;
+    if ids.len() <= 6 {
+        let off = ordered.len() as u32;
+        for &id in ids.iter() {
+            ordered.push(raw[id as usize]);
+        }
+        nodes.push(EdgeBvhNode {
+            bounds,
+            left_or_offset: off,
+            right_or_count: LEAF_BIT | (ids.len() as u32),
+        });
+        return node_idx;
+    }
+
+    let ext = cbounds.extent();
+    let axis = if ext.x >= ext.y && ext.x >= ext.z {
+        0
+    } else if ext.y >= ext.z {
+        1
+    } else {
+        2
+    };
+    let mid = ids.len() / 2;
+    ids.select_nth_unstable_by(mid, |&ia, &ib| {
+        let ca = (raw[ia as usize].a.axis(axis) + raw[ia as usize].b.axis(axis)) * 0.5;
+        let cb = (raw[ib as usize].a.axis(axis) + raw[ib as usize].b.axis(axis)) * 0.5;
+        ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    nodes.push(EdgeBvhNode {
+        bounds,
+        left_or_offset: 0,
+        right_or_count: 0,
+    });
+    let (left_ids, right_ids) = ids.split_at_mut(mid);
+    let l = build_edge_bvh_rec(raw, left_ids, nodes, ordered);
+    let r = build_edge_bvh_rec(raw, right_ids, nodes, ordered);
+    nodes[node_idx as usize].left_or_offset = l;
+    nodes[node_idx as usize].right_or_count = r;
+    node_idx
 }

@@ -171,10 +171,15 @@ where
     #[cfg(not(target_arch = "wasm32"))]
     {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let threads = std::thread::available_parallelism()
+        let avail = std::thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(1)
-            .min(count);
+            .unwrap_or(1);
+        let cap = std::env::var("JOLTEON_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(avail);
+        let threads = avail.min(cap).min(count);
         if threads <= 1 {
             for i in 0..count { f(i); }
             return;

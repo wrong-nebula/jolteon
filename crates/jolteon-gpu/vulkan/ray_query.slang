@@ -46,7 +46,7 @@ bool hw_occluded(RaytracingAccelerationStructure accel, bool has_alpha_mask,
         return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
     }
     // Two-stage mask-aware reject: solid blockers terminate on first hit without touching alpha-masked instances.
-    uint solid_mask = ray_mask & (MASK_OPAQUE_SHADOW | MASK_TRANS_SHADOW);
+    uint solid_mask = ray_mask & (MASK_OPAQUE_SHADOW | MASK_TRANS_SHADOW | MASK_FLAG_SHADOW);
     if (solid_mask != 0u) {
         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> q_solid;
         q_solid.TraceRayInline(accel, RAY_FLAG_FORCE_OPAQUE, solid_mask, ray);

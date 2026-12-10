@@ -30,8 +30,10 @@ constant uint MASK_ALPHA_SHADOW = 0x04u;
 constant uint MASK_ALPHA_NOSHADOW = 0x08u;
 constant uint MASK_TRANS_SHADOW = 0x10u;
 constant uint MASK_TRANS_NOSHADOW = 0x20u;
+constant uint MASK_FLAG_SHADOW = 0x40u;
 constant uint MASK_ALL_VISIBLE = 0x3Fu;
-constant uint MASK_ALL_SHADOW = 0x15u;
+constant uint MASK_ALL_BOUNCE = 0x7Fu;
+constant uint MASK_ALL_SHADOW = 0x55u;
 
 struct GpuVertex {
     float4 pos_u;
@@ -60,6 +62,24 @@ struct GpuMaterial {
     int4 tex_ids_a;
     float4 tex_ids_b;
     float4 alpha_uv_rot; // opacity, alpha_cutoff, uv_rotation, dispersion
+    float4 det0;         // bevel_radius, grain_kind (0..3), grain_scale, bump_amplitude
+    float4 det1;         // smudge_roughness, smudge_scale, edge_wear, wear_radius
+    float4 det2;         // wear_color.rgb, wear_roughness
+    float4 det3;         // wear_bias.xyz, wear_substrate (0=Auto,1=Metal,2=Dielectric)
+    float4 det4;         // cavity_dirt, joint_grime, joint_radius, dust
+    float4 det5;         // dust_color.rgb, scratches
+    float4 det6;         // scratch_depth, specular_anisotropy, specular_rotation, coat_darkening
+    float4 det7;         // collimated_axis.xyz, eyebox_cos
+    float4 det8;         // laser_speckle, speckle_scale, triplanar_scale, 0
+};
+
+struct GpuDecal {
+    float4 origin_sx; // xyz = world OBB origin, w = size_x
+    float4 right_sy;  // xyz = unit world right, w = size_y
+    float4 up_halfd;  // xyz = unit world up, w = half_depth
+    float4 normal_op; // xyz = unit world normal, w = opacity
+    float4 params0;   // thickness, crinkle, peel, scuff
+    float4 params1;   // roughness, preset (0=Silkscreen,1=FoilSticker), texture_id, bind_oid (-1=any)
 };
 
 struct GpuTexDesc {
@@ -79,6 +99,7 @@ struct GpuLight {
     float4 color_sy;
     float4 extra;
     float4 cdf_info;
+    float4 shape; // x = feather (0..0.98), y = spread_rad, z = 0, w = 0
 };
 
 struct GpuEnvHeader {
@@ -345,6 +366,42 @@ inline float4 sample_tex_bilinear(
     return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
 }
 
+inline float4 sample_tex_clamped_alpha(
+    int tex_id,
+    float2 uv,
+    device const GpuTexDesc* descs,
+    device const uchar* pixels
+) {
+    if (tex_id < 0 || uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) return float4(0.0f);
+    GpuTexDesc d = descs[tex_id];
+    if (d.width == 0u || d.height == 0u) return float4(0.0f);
+    uint is_srgb = d.is_srgb & 1u;
+    uint w = d.width, h = d.height;
+    uint base = d.offset;
+    float fx = clamp(uv.x, 0.0f, 1.0f) * float(w) - 0.5f;
+    float fy = clamp(uv.y, 0.0f, 1.0f) * float(h) - 0.5f;
+    int x0 = clamp(int(floor(fx)), 0, int(w) - 1);
+    int y0 = clamp(int(floor(fy)), 0, int(h) - 1);
+    int x1 = min(x0 + 1, int(w) - 1);
+    int y1 = min(y0 + 1, int(h) - 1);
+    float tx = clamp(fx - float(x0), 0.0f, 1.0f);
+    float ty = clamp(fy - float(y0), 0.0f, 1.0f);
+    float4 c00 = fetch_texel(base, w, uint(x0), uint(y0), is_srgb, pixels);
+    float4 c10 = fetch_texel(base, w, uint(x1), uint(y0), is_srgb, pixels);
+    float4 c01 = fetch_texel(base, w, uint(x0), uint(y1), is_srgb, pixels);
+    float4 c11 = fetch_texel(base, w, uint(x1), uint(y1), is_srgb, pixels);
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+inline float sample_alpha_clamped(
+    int tex_id,
+    float2 uv,
+    device const GpuTexDesc* descs,
+    device const uchar* pixels
+) {
+    return sample_tex_clamped_alpha(tex_id, uv, descs, pixels).w;
+}
+
 inline float4 sample_tex_nearest(
     int tex_id,
     float2 uv,
@@ -499,7 +556,7 @@ inline bool hw_occluded(
         return inter.intersect(r, accel, ray_mask).type != intersection_type::none;
     }
     // Two-stage mask-aware reject: solid blockers terminate on first hit without looping over opaque geometry.
-    uint solid_mask = ray_mask & (MASK_OPAQUE_SHADOW | MASK_TRANS_SHADOW);
+    uint solid_mask = ray_mask & (MASK_OPAQUE_SHADOW | MASK_TRANS_SHADOW | MASK_FLAG_SHADOW);
     if (solid_mask != 0u) {
         inter.accept_any_intersection(true);
         if (inter.intersect(r, accel, solid_mask).type != intersection_type::none) {
@@ -705,13 +762,18 @@ struct Surface {
     float3 pos;
     float3 geom_n;
     float3 n;
+    float3 tangent;
+    float3 bitangent;
     float3 base_color;
     float roughness;
+    float alpha_x;
+    float alpha_y;
     float metalness;
     float ior;
     float spec_w;
     float coat_w;
     float coat_r;
+    float coat_darkening;
     float trans_w;
     float dispersion;
     float transmission_depth;
@@ -722,6 +784,7 @@ struct Surface {
     float3 fuzz_col;
     float3 emission;
     float baked_ao;
+    float micro_ao;
     uint obj_id;
     bool shadow_catcher;
     bool front;
@@ -897,9 +960,36 @@ inline Surface resolve_surface(
     sp.material_flags = as_type<uint>(m.tex_ids_b.w);
     sp.emission = m.emit_coat_fuzz_r.xyz;
     sp.baked_ao = 1.0f;
+    sp.micro_ao = 1.0f;
+    sp.coat_darkening = m.det6.w;
     sp.obj_id = packed_oid & 0x3FFFFFFFu;
     sp.shadow_catcher = (packed_oid & 0x80000000u) != 0u;
     sp.front = front;
+    float3 surf_t, surf_b;
+    make_onb(sp.n, surf_t, surf_b);
+    if ((inst.meta.y & 2u) != 0u) {
+        float3 t0 = decode_oct_u32(v0.attr.z);
+        float3 t1 = decode_oct_u32(v1.attr.z);
+        float3 t2 = decode_oct_u32(v2.attr.z);
+        float3 t_loc = t0 * wb + t1 * hit.u + t2 * hit.v;
+        float3 tw = is_static ? t_loc : inst_xform_dir(inst, t_loc);
+        float twl = length(tw);
+        if (twl > 1e-6f) {
+            tw /= twl;
+            float3 to = tw - sp.n * dot(tw, sp.n);
+            float tol = length(to);
+            if (tol > 1e-4f) {
+                surf_t = to / tol;
+                float tsgn = (v0.attr.w != 0u) ? -1.0f : 1.0f;
+                surf_b = cross(sp.n, surf_t) * tsgn;
+            }
+        }
+    }
+    sp.tangent = surf_t;
+    sp.bitangent = surf_b;
+    float a_init = max(sp.roughness * sp.roughness, 0.004f);
+    sp.alpha_x = a_init;
+    sp.alpha_y = a_init;
 
     bool fast_tex = (bounce >= 2u);
     if (m.tex_ids_a.x >= 0) {
@@ -959,7 +1049,1072 @@ inline Surface resolve_surface(
     if (ndv < 0.02f) {
         sp.n = normalize(sp.n + wo * (0.04f - ndv));
     }
+    float3 t_o = sp.tangent - sp.n * dot(sp.tangent, sp.n);
+    float tl_o = length(t_o);
+    if (tl_o > 1e-4f) {
+        sp.tangent = t_o / tl_o;
+        sp.bitangent = normalize(cross(sp.n, sp.tangent));
+    } else {
+        make_onb(sp.n, sp.tangent, sp.bitangent);
+    }
+    float aniso = clamp(m.det6.y, -0.98f, 0.98f);
+    float a_rot = m.det6.z * TAU;
+    if (abs(a_rot) > 1e-4f) {
+        float ca = cos(a_rot), sa = sin(a_rot);
+        float3 rt = sp.tangent * ca + sp.bitangent * sa;
+        float3 rb = sp.bitangent * ca - sp.tangent * sa;
+        sp.tangent = normalize(rt);
+        sp.bitangent = normalize(rb);
+    }
+    float a_base = max(sp.roughness * sp.roughness, 0.004f);
+    if (abs(aniso) > 1e-3f) {
+        float asp = sqrt(max(1.0f - 0.9f * abs(aniso), 0.05f));
+        sp.alpha_x = (aniso >= 0.0f) ? max(a_base / asp, 0.002f) : max(a_base * asp, 0.002f);
+        sp.alpha_y = (aniso >= 0.0f) ? max(a_base * asp, 0.002f) : max(a_base / asp, 0.002f);
+    } else {
+        sp.alpha_x = a_base;
+        sp.alpha_y = a_base;
+    }
     return sp;
+}
+
+// ── Procedural Surface Detail, Weathering, Hardware-RT Bevel/Joint & OBB Decals ──
+inline uint hash_cell_s(int ix, int iy, int iz, uint seed) {
+    uint h = (uint(ix) * 0x9E3779B1u) ^ (uint(iy) * 0x85EBCA77u) ^ (uint(iz) * 0xC2B2AE3Du) ^ seed;
+    h ^= h >> 16u;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15u;
+    h *= 0x846CA68Bu;
+    return h ^ (h >> 16u);
+}
+
+inline float value_noise3_s(float3 p, uint seed) {
+    int3 i0 = int3(floor(p));
+    float3 f = p - float3(i0);
+    float3 u = f * f * (3.0f - 2.0f * f);
+    float acc = 0.0f;
+    for (int dk = 0; dk <= 1; ++dk) {
+        float wz = (dk == 0) ? (1.0f - u.z) : u.z;
+        for (int dj = 0; dj <= 1; ++dj) {
+            float wy = (dj == 0) ? (1.0f - u.y) : u.y;
+            for (int di = 0; di <= 1; ++di) {
+                float wx = (di == 0) ? (1.0f - u.x) : u.x;
+                float v = float(hash_cell_s(i0.x + di, i0.y + dj, i0.z + dk, seed) >> 8u) * (1.0f / 16777216.0f);
+                acc += v * (wx * wy * wz);
+            }
+        }
+    }
+    return acc;
+}
+
+inline float fbm3_s(float3 p, int oct, uint seed) {
+    float sum = 0.0f;
+    float amp = 0.5f;
+    float norm = 0.0f;
+    float3 q = p;
+    for (int i = 0; i < oct; ++i) {
+        sum += amp * value_noise3_s(q, seed + uint(i) * 0x9E3779B9u);
+        norm += amp;
+        q = q * 2.03f + float3(17.3f, 31.7f, 11.9f);
+        amp *= 0.5f;
+    }
+    return sum / max(norm, 1e-6f);
+}
+
+inline float3 grad_vec3_c2(int ix, int iy, int iz, uint seed) {
+    uint h = hash_cell_s(ix, iy, iz, seed);
+    float z = float(h & 0xFFFFu) * (2.0f / 65535.0f) - 1.0f;
+    float phi = float((h >> 16u) & 0xFFFFu) * (6.28318530718f / 65536.0f);
+    float r = sqrt(max(1.0f - z * z, 0.0f));
+    return float3(r * cos(phi), r * sin(phi), z);
+}
+
+// Continuous C2 quintic 3D gradient (Perlin) noise with exact analytical world gradient.
+inline float4 perlin3_grad_c2(float3 p, uint seed) {
+    float3 pi = floor(p);
+    int3 i0 = int3(pi);
+    float3 f = p - pi;
+
+    float3 u  = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    float3 du = 30.0f * f * f * (f - 1.0f) * (f - 1.0f);
+
+    float3 g000 = grad_vec3_c2(i0.x,     i0.y,     i0.z,     seed);
+    float3 g100 = grad_vec3_c2(i0.x + 1, i0.y,     i0.z,     seed);
+    float3 g010 = grad_vec3_c2(i0.x,     i0.y + 1, i0.z,     seed);
+    float3 g110 = grad_vec3_c2(i0.x + 1, i0.y + 1, i0.z,     seed);
+    float3 g001 = grad_vec3_c2(i0.x,     i0.y,     i0.z + 1, seed);
+    float3 g101 = grad_vec3_c2(i0.x + 1, i0.y,     i0.z + 1, seed);
+    float3 g011 = grad_vec3_c2(i0.x,     i0.y + 1, i0.z + 1, seed);
+    float3 g111 = grad_vec3_c2(i0.x + 1, i0.y + 1, i0.z + 1, seed);
+
+    float v000 = dot(g000, f - float3(0.0f, 0.0f, 0.0f));
+    float v100 = dot(g100, f - float3(1.0f, 0.0f, 0.0f));
+    float v010 = dot(g010, f - float3(0.0f, 1.0f, 0.0f));
+    float v110 = dot(g110, f - float3(1.0f, 1.0f, 0.0f));
+    float v001 = dot(g001, f - float3(0.0f, 0.0f, 1.0f));
+    float v101 = dot(g101, f - float3(1.0f, 0.0f, 1.0f));
+    float v011 = dot(g011, f - float3(0.0f, 1.0f, 1.0f));
+    float v111 = dot(g111, f - float3(1.0f, 1.0f, 1.0f));
+
+    float k0 = v000;
+    float k1 = v100 - v000;
+    float k2 = v010 - v000;
+    float k3 = v001 - v000;
+    float k4 = v000 - v100 - v010 + v110;
+    float k5 = v000 - v010 - v001 + v011;
+    float k6 = v000 - v100 - v001 + v101;
+    float k7 = -v000 + v100 + v010 - v110 + v001 - v101 - v011 + v111;
+
+    float val = k0 + k1 * u.x + k2 * u.y + k3 * u.z
+              + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x
+              + k7 * u.x * u.y * u.z;
+
+    float3 g_interp = g000
+        + (g100 - g000) * u.x
+        + (g010 - g000) * u.y
+        + (g001 - g000) * u.z
+        + (g000 - g100 - g010 + g110) * (u.x * u.y)
+        + (g000 - g010 - g001 + g011) * (u.y * u.z)
+        + (g000 - g100 - g001 + g101) * (u.z * u.x)
+        + (-g000 + g100 + g010 - g110 + g001 - g101 - g011 + g111) * (u.x * u.y * u.z);
+
+    float3 dv_du = float3(
+        k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
+        k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x,
+        k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y
+    );
+
+    float3 grad = g_interp + du * dv_du;
+    return float4(val, grad.x, grad.y, grad.z);
+}
+
+// Exact integer-ninths orthonormal 3D octave rotations (zero axis-aligned grid artifacts on flat CAD planes).
+inline float3 rot_oct1(float3 p) {
+    const float k = 1.0f / 9.0f;
+    return float3(
+        ( 1.0f * p.x + 4.0f * p.y + 8.0f * p.z) * k,
+        ( 4.0f * p.x + 7.0f * p.y - 4.0f * p.z) * k,
+        (-8.0f * p.x + 4.0f * p.y - 1.0f * p.z) * k
+    );
+}
+inline float3 rot_oct1_t(float3 g) {
+    const float k = 1.0f / 9.0f;
+    return float3(
+        ( 1.0f * g.x + 4.0f * g.y - 8.0f * g.z) * k,
+        ( 4.0f * g.x + 7.0f * g.y + 4.0f * g.z) * k,
+        ( 8.0f * g.x - 4.0f * g.y - 1.0f * g.z) * k
+    );
+}
+inline float3 rot_oct2(float3 p) {
+    const float k = 1.0f / 9.0f;
+    return float3(
+        ( 4.0f * p.x + 7.0f * p.y - 4.0f * p.z) * k,
+        (-8.0f * p.x + 4.0f * p.y - 1.0f * p.z) * k,
+        ( 1.0f * p.x + 4.0f * p.y + 8.0f * p.z) * k
+    );
+}
+inline float3 rot_oct2_t(float3 g) {
+    const float k = 1.0f / 9.0f;
+    return float3(
+        ( 4.0f * g.x - 8.0f * g.y + 1.0f * g.z) * k,
+        ( 7.0f * g.x + 4.0f * g.y + 4.0f * g.z) * k,
+        (-4.0f * g.x - 1.0f * g.y + 8.0f * g.z) * k
+    );
+}
+
+inline float nyquist_band_weight(float freq, float eff_px) {
+    if (eff_px <= 1e-8f) return 1.0f;
+    float lambda = 1.0f / max(freq, 1e-4f);
+    float t = clamp((lambda - 2.4f * eff_px) / max(3.2f * eff_px, 1e-8f), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Physically based Nyquist-filtered C2 micro-grain with analytical Toksvig/LEAN unresolved slope variance.
+inline float4 eval_pbr_micro_grain_gpu(
+    int kind,
+    float3 pos,
+    float scale,
+    float amp,
+    float eff_px,
+    thread float& out_unres_var
+) {
+    out_unres_var = 0.0f;
+    if (kind == 0 || abs(amp) <= 1e-8f) return float4(0.0f);
+    float s = max(scale, 1.0f);
+    const float H_NORM = 2.0f;
+    float a_norm = amp * H_NORM;
+
+    if (kind == 1) { // CastStipple: tight VDI-24/27 molded-polymer & fine powder-coat micro-pebble
+        float f0 = s * 0.42f;
+        float f1 = s * 1.08f;
+        float f2 = s * 2.10f;
+        float w0 = 0.14f, w1 = 0.88f, w2 = 0.40f;
+        float ny0 = nyquist_band_weight(f0, eff_px);
+        float ny1 = nyquist_band_weight(f1, eff_px);
+        float ny2 = nyquist_band_weight(f2, eff_px);
+
+        float v = 0.0f;
+        float3 g = float3(0.0f);
+        if (ny0 > 1e-4f) {
+            float4 n0 = perlin3_grad_c2(pos * f0, 0x1B873593u);
+            float c = a_norm * w0 * ny0;
+            v += n0.x * c;
+            g += n0.yzw * (f0 * c);
+        }
+        if (ny1 > 1e-4f) {
+            float4 n1 = perlin3_grad_c2(rot_oct1(pos * f1) + float3(19.3f, -11.7f, 7.9f), 0xCC9E2D51u);
+            // Smooth dome shaping (h = v - 0.42 v^2): rounds pebble tops, softly cups valleys, zero frequency doubling.
+            float h1 = n1.x - 0.42f * n1.x * n1.x;
+            float dh1 = 1.0f - 0.84f * n1.x;
+            float c = a_norm * w1 * ny1;
+            v += h1 * c;
+            g += rot_oct1_t(n1.yzw) * (dh1 * f1 * c);
+        }
+        if (ny2 > 1e-4f) {
+            float4 n2 = perlin3_grad_c2(rot_oct2(pos * f2) + float3(-7.4f, 13.1f, -5.2f), 0x517CC1B7u);
+            float h2 = n2.x - 0.38f * n2.x * n2.x;
+            float dh2 = 1.0f - 0.76f * n2.x;
+            float c = a_norm * w2 * ny2;
+            v += h2 * c;
+            g += rot_oct2_t(n2.yzw) * (dh2 * f2 * c);
+        }
+        float s0 = a_norm * w0 * f0;
+        float s1 = a_norm * w1 * f1;
+        float s2 = a_norm * w2 * f2;
+        float uv = 0.30f * (
+            (1.0f - ny0 * ny0) * s0 * s0 +
+            (1.0f - ny1 * ny1) * s1 * s1 +
+            (1.0f - ny2 * ny2) * s2 * s2
+        );
+        out_unres_var = min(uv, 0.12f);
+        return float4(v, g.x, g.y, g.z);
+    } else if (kind == 2) { // BeadBlast: isotropic fine satin anodized micro-grain
+        float f0 = s * 0.55f;
+        float f1 = s * 1.30f;
+        float f2 = s * 2.55f;
+        float w0 = 0.16f, w1 = 0.82f, w2 = 0.42f;
+        float ny0 = nyquist_band_weight(f0, eff_px);
+        float ny1 = nyquist_band_weight(f1, eff_px);
+        float ny2 = nyquist_band_weight(f2, eff_px);
+
+        float v = 0.0f;
+        float3 g = float3(0.0f);
+        if (ny0 > 1e-4f) {
+            float4 n0 = perlin3_grad_c2(pos * f0, 0x85EBCA6Bu);
+            float c = a_norm * w0 * ny0;
+            v += n0.x * c;
+            g += n0.yzw * (f0 * c);
+        }
+        if (ny1 > 1e-4f) {
+            float4 n1 = perlin3_grad_c2(rot_oct1(pos * f1) + float3(-8.1f, 23.4f, -14.2f), 0xC2B2AE35u);
+            float c = a_norm * w1 * ny1;
+            v += n1.x * c;
+            g += rot_oct1_t(n1.yzw) * (f1 * c);
+        }
+        if (ny2 > 1e-4f) {
+            float4 n2 = perlin3_grad_c2(rot_oct2(pos * f2) + float3(11.3f, -6.7f, 17.9f), 0x94D049BBu);
+            float c = a_norm * w2 * ny2;
+            v += n2.x * c;
+            g += rot_oct2_t(n2.yzw) * (f2 * c);
+        }
+        float s0 = a_norm * w0 * f0;
+        float s1 = a_norm * w1 * f1;
+        float s2 = a_norm * w2 * f2;
+        float uv = 0.30f * (
+            (1.0f - ny0 * ny0) * s0 * s0 +
+            (1.0f - ny1 * ny1) * s1 * s1 +
+            (1.0f - ny2 * ny2) * s2 * s2
+        );
+        out_unres_var = min(uv, 0.10f);
+        return float4(v, g.x, g.y, g.z);
+    } else { // FoilCrinkle: subtle smooth glossy laminate adhesive wave
+        float f0 = s * 0.42f;
+        float f1 = s * 0.95f;
+        float w0 = 0.42f, w1 = 0.16f;
+        float ny0 = nyquist_band_weight(f0, eff_px);
+        float ny1 = nyquist_band_weight(f1, eff_px);
+        float v = 0.0f;
+        float3 g = float3(0.0f);
+        if (ny0 > 1e-4f) {
+            float4 n0 = perlin3_grad_c2(pos * f0, 0x27D4EB2Du);
+            float c = a_norm * w0 * ny0;
+            v += n0.x * c;
+            g += n0.yzw * (f0 * c);
+        }
+        if (ny1 > 1e-4f) {
+            float4 n1 = perlin3_grad_c2(rot_oct1(pos * f1) + float3(5.4f, -9.2f, 3.7f), 0x165667B1u);
+            float c = a_norm * w1 * ny1;
+            v += n1.x * c;
+            g += rot_oct1_t(n1.yzw) * (f1 * c);
+        }
+        return float4(v, g.x, g.y, g.z);
+    }
+}
+
+inline float4 eval_procedural_grain_gpu(int kind, float3 pos, float scale, float amp) {
+    float dummy_var = 0.0f;
+    return eval_pbr_micro_grain_gpu(kind, pos, scale, amp, 0.0f, dummy_var);
+}
+
+inline float4 eval_micro_scratches_gpu(float3 pos, float3 n_macro, float density, float depth) {
+    if (density <= 1e-4f) return float4(0.0f);
+    float d_clamp = clamp(density, 0.0f, 2.5f);
+    float3 grad = float3(0.0f);
+    float mask_max = 0.0f;
+    float3 t0, b0;
+    make_onb(n_macro, t0, b0);
+    // 3-layer Merillou handling scratches:
+    //   layer 0: long 8-15 mm fine handling hairlines across V-trough, hood & deck
+    //   layer 1: medium 3-6 mm pocket/holster scuffs
+    //   layer 2: dense fine 1-2.5 mm micro-scratches everywhere
+    for (int layer = 0; layer < 3; ++layer) {
+        float cell_scale = (layer == 0) ? 72.0f : ((layer == 1) ? 165.0f : 340.0f);
+        float half_w = (layer == 0) ? 0.0046f : ((layer == 1) ? 0.0056f : 0.0052f);
+        float prob = clamp(((layer == 0) ? 0.085f : ((layer == 1) ? 0.105f : 0.115f)) * d_clamp, 0.0f, 0.28f);
+        float l_depth = (layer == 0) ? (depth * 1.15f) : ((layer == 1) ? depth : (depth * 0.65f));
+        float l_gain = (layer == 0) ? 0.85f : ((layer == 1) ? 0.95f : 0.65f);
+        uint seed = (layer == 0) ? 0x243F6A88u : ((layer == 1) ? 0x6A09E667u : 0xBB67AE85u);
+        float3 q = pos * cell_scale;
+        int3 i0 = int3(floor(q - 0.5f));
+        for (int dk = 0; dk <= 1; ++dk) {
+            int kz = i0.z + dk;
+            for (int dj = 0; dj <= 1; ++dj) {
+                int jy = i0.y + dj;
+                for (int di = 0; di <= 1; ++di) {
+                    int ix = i0.x + di;
+                    uint h = hash_cell_s(ix, jy, kz, seed);
+                    float r_spawn = float(h & 0xFFFFu) * (1.0f / 65535.0f);
+                    if (r_spawn > prob) continue;
+                    uint h2 = hash_cell_s(ix, jy, kz, seed ^ 0x9E3779B9u);
+                    float3 c = float3(
+                        float(ix) + 0.15f + 0.70f * float((h >> 16u) & 0xFFu) * (1.0f / 255.0f),
+                        float(jy) + 0.15f + 0.70f * float((h >> 24u) & 0xFFu) * (1.0f / 255.0f),
+                        float(kz) + 0.15f + 0.70f * float(h2 & 0xFFu) * (1.0f / 255.0f)
+                    );
+                    float ang = float((h2 >> 8u) & 0xFFFu) * (TAU / 4095.0f);
+                    float half_len = (layer == 0 ? 0.22f : 0.16f) + 0.32f * float((h2 >> 20u) & 0xFFu) * (1.0f / 255.0f);
+                    float sc_var = 0.30f + 0.70f * float((h2 >> 28u) & 0xFu) * (1.0f / 15.0f);
+                    float3 dir = normalize(t0 * cos(ang) + b0 * sin(ang));
+                    float3 perp = normalize(cross(n_macro, dir));
+                    float3 rel = q - c;
+                    float along = dot(rel, dir);
+                    if (abs(along) >= half_len) continue;
+                    float across = dot(rel, perp);
+                    float u_w = abs(across) / half_w;
+                    if (u_w >= 1.0f) continue;
+                    float end_t = 1.0f - abs(along) / half_len;
+                    float end_fade = clamp(end_t * 3.5f, 0.0f, 1.0f);
+                    float w_prof = (1.0f - u_w * u_w) * end_fade;
+                    mask_max = max(mask_max, w_prof * l_gain * sc_var);
+                    float slope = ((across >= 0.0f) ? 1.0f : -1.0f) * (l_depth * cell_scale / max(half_w, 1e-4f)) * end_fade * sc_var;
+                    grad += perp * slope;
+                }
+            }
+        }
+    }
+    return float4(clamp(mask_max, 0.0f, 1.0f), grad.x, grad.y, grad.z);
+}
+
+// Variance-normalized 3D coherent complex phasor octave (re, im) matching CPU coherent_phasor_octave
+inline float2 coherent_phasor_field_gpu(float3 q, uint seed) {
+    const float R2 = 0.85f * 0.85f;
+    const float INV_R2 = 1.0f / R2;
+    int3 i0 = int3(floor(q - 0.5f));
+    float re = 0.0f, im = 0.0f, w2 = 0.0f;
+    for (int dk = 0; dk <= 1; ++dk) {
+        int kz = i0.z + dk;
+        for (int dj = 0; dj <= 1; ++dj) {
+            int jy = i0.y + dj;
+            for (int di = 0; di <= 1; ++di) {
+                int ix = i0.x + di;
+                uint h = hash_cell_s(ix, jy, kz, seed);
+                float jx = (float(h & 0xFFu) * (1.0f / 255.0f) - 0.5f) * 0.72f;
+                float jy_f = (float((h >> 8u) & 0xFFu) * (1.0f / 255.0f) - 0.5f) * 0.72f;
+                float jz = (float((h >> 16u) & 0xFFu) * (1.0f / 255.0f) - 0.5f) * 0.72f;
+                float3 d = q - float3(float(ix) + 0.5f + jx, float(jy) + 0.5f + jy_f, float(kz) + 0.5f + jz);
+                float r2 = dot(d, d);
+                if (r2 < R2) {
+                    float t = 1.0f - r2 * INV_R2;
+                    float w = t * t;
+                    float phase = float((h >> 24u) & 0xFFu) * (TAU / 256.0f);
+                    re += w * cos(phase);
+                    im += w * sin(phase);
+                    w2 += w * w;
+                }
+            }
+        }
+    }
+    if (w2 <= 1e-6f) return float2(0.7071f, 0.7071f);
+    float inv_s = 1.0f / sqrt(w2);
+    return float2(re * inv_s, im * inv_s);
+}
+
+// High-contrast coherent Rayleigh interference laser speckle (|0.80 E1 + 0.60 E2|^2 + phase-vortex dark voids)
+inline float eval_laser_speckle_gain_gpu(float3 pos, float strength, float scale) {
+    float c = clamp(strength, 0.0f, 1.0f);
+    if (c <= 1e-4f) return 1.0f;
+    float s = max(scale, 50.0f);
+    float2 e1 = coherent_phasor_field_gpu(pos * s, 0x51A7E291u);
+    float3 p2 = float3(
+        pos.x * 0.86f - pos.y * 0.51f,
+        pos.x * 0.51f + pos.y * 0.86f,
+        pos.z
+    ) * (s * 2.13f) + float3(17.3f, -9.7f, 5.1f);
+    float2 e2 = coherent_phasor_field_gpu(p2, 0xB74E1C63u);
+    float re = 0.80f * e1.x + 0.60f * e2.x;
+    float im = 0.80f * e1.y + 0.60f * e2.y;
+    float rayleigh_i = re * re + im * im;
+    // Deep destructive phase-vortex voids (<0.62 -> 0..0.14) + sparkling constructive laser peaks (1.5..3.8x)
+    float shaped;
+    if (rayleigh_i < 0.62f) {
+        float t = rayleigh_i * (1.0f / 0.62f);
+        shaped = (t * t * t) * 0.14f;
+    } else {
+        shaped = 0.14f + (rayleigh_i - 0.62f) * 1.72f;
+    }
+    return clamp(mix(1.0f, shaped, c), 0.04f, 3.8f);
+}
+
+inline float3 multi_bounce_ao_gpu(float3 albedo, float ao) {
+    if (ao >= 0.9999f) return float3(1.0f);
+    float aoc = clamp(ao, 0.0f, 1.0f);
+    float3 r = clamp(albedo, 0.0f, 0.99f);
+    float3 a = 2.0404f * r - 0.3324f;
+    float3 b = -4.7951f * r + 0.6417f;
+    float3 c = 2.7552f * r + 0.6903f;
+    return clamp(((a * aoc + b) * aoc + c) * aoc, float3(0.0f), float3(1.0f));
+}
+
+inline float specular_ao_lagarde_gpu(float nov, float ao, float roughness) {
+    if (ao >= 0.9999f) return 1.0f;
+    float n_v = clamp(nov, 0.001f, 1.0f);
+    float aoc = clamp(ao, 0.0f, 1.0f);
+    float expo = exp2(-16.0f * clamp(roughness, 0.0f, 1.0f) - 1.0f);
+    return clamp(pow(n_v + aoc, expo) - 1.0f + aoc, 0.0f, 1.0f);
+}
+
+inline uint resolve_hit_oid_and_normal(
+    HitInfo h,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    thread float3& out_n
+) {
+    GpuInstance inst = instances[h.inst_id];
+    uint v_off = as_type<uint>(inst.nrm_r0.w);
+    uint t_off = as_type<uint>(inst.nrm_r1.w);
+    bool is_static = (inst.meta.y & 16u) != 0u;
+    uint i0 = v_off + tri_indices[(t_off + h.prim_id) * 3u + 0u];
+    uint i1 = v_off + tri_indices[(t_off + h.prim_id) * 3u + 1u];
+    uint i2 = v_off + tri_indices[(t_off + h.prim_id) * 3u + 2u];
+    GpuVertex v0 = verts[i0], v1 = verts[i1], v2 = verts[i2];
+    float wb = 1.0f - h.u - h.v;
+    if ((inst.meta.y & 1u) != 0u) {
+        float3 n_loc = decode_oct_u32(v0.attr.x) * wb + decode_oct_u32(v1.attr.x) * h.u + decode_oct_u32(v2.attr.x) * h.v;
+        float3 nw = is_static ? n_loc : inst_xform_normal(inst, n_loc);
+        float nl = length(nw);
+        out_n = (nl > 1e-6f) ? (nw / nl) : float3(0.0f, 0.0f, 1.0f);
+    } else {
+        float3 de1 = v1.pos_u.xyz - v0.pos_u.xyz;
+        float3 de2 = v2.pos_u.xyz - v0.pos_u.xyz;
+        float3 e1 = is_static ? de1 : inst_xform_dir(inst, de1);
+        float3 e2 = is_static ? de2 : inst_xform_dir(inst, de2);
+        float3 gn = cross(e1, e2);
+        float gl = length(gn);
+        out_n = (gl > 1e-9f) ? (gn / gl) : float3(0.0f, 0.0f, 1.0f);
+    }
+    uint packed_oid = is_static ? instances[tri_mats[t_off + h.prim_id] >> 16u].meta.x : inst.meta.x;
+    return packed_oid & 0x3FFFFFFFu;
+}
+
+struct GpuProbeCache {
+    bool valid;
+    uint obj_id;
+    float3 pos;
+    float3 gn;
+    float3 beveled_n;
+    float ray_convexity;
+    float concavity;
+    float joint_prox;
+};
+
+inline void apply_surface_detail_and_decals(
+    thread Surface& sp,
+    GpuMaterial m,
+    float3 ray_d,
+    uint bounce,
+    float px_footprint,
+    thread GpuProbeCache& probe_cache,
+    instance_acceleration_structure accel,
+    bool has_mask,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    device const GpuMaterial* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar* tex_pixels,
+    device const GpuDecal* decals,
+    uint num_decals
+) {
+    float bevel_r = m.det0.x;
+    int grain_kind = int(m.det0.y + 0.5f);
+    float grain_scale = m.det0.z;
+    float bump_amp = m.det0.w;
+    float smudge_r = m.det1.x;
+    float smudge_s = m.det1.y;
+    float edge_wear = m.det1.z;
+    float wear_r = m.det1.w;
+    float3 wear_col = m.det2.xyz;
+    float wear_rough = m.det2.w;
+    float3 wear_bias = m.det3.xyz;
+    int wear_sub = int(m.det3.w + 0.5f);
+    float cavity_dirt = m.det4.x;
+    float joint_grime = m.det4.y;
+    float joint_r = m.det4.z;
+    float dust_w = m.det4.w;
+    float3 dust_col = m.det5.xyz;
+    float scratches = m.det5.w;
+    float scratch_depth = m.det6.x;
+
+    bool is_metal_sub = (wear_sub == 1) || (wear_sub == 0 && m.base_color_metal.w >= 0.30f);
+    float chip_mask = 0.0f;
+    float foil_cover = 0.0f;
+    float decal_cover = 0.0f;
+    float concavity_val = 0.0f;
+    float joint_prox = 0.0f;
+    float dust_sheen = 0.0f;
+    float3 gn = sp.geom_n;
+    float3 sn = sp.n;
+
+    // 1. Deterministic 8-direction Hardware-RT bevel, curvature & cross-part joint probe with per-pixel register cache (bounce 0)
+    // Fixed 8 axes (zero sample-to-sample variance!) -> silky smooth bevels & razor-sharp Phase 2 paint-chipping damage!
+    bool needs_probe = (bevel_r > 1e-6f) || (edge_wear > 1e-4f) || (cavity_dirt > 1e-4f) || (joint_grime > 1e-4f) || (dust_w > 1e-4f);
+    if (bounce == 0u && needs_probe) {
+        float r_wear = (edge_wear > 1e-4f || cavity_dirt > 1e-4f || dust_w > 1e-4f) ? max(wear_r, 0.0004f) : 0.0f;
+        float r_macro = max(max(r_wear, joint_r * 0.5f), max(bevel_r, 0.0004f));
+        float r_cache2 = (0.65f * r_macro) * (0.65f * r_macro);
+        float3 d_pos = sp.pos - probe_cache.pos;
+        bool cache_hit = probe_cache.valid
+            && (probe_cache.obj_id == sp.obj_id)
+            && (dot(gn, probe_cache.gn) > 0.96f)
+            && (dot(d_pos, d_pos) <= r_cache2);
+
+        float ray_convexity = 0.0f;
+        if (cache_hit) {
+            sn = probe_cache.beveled_n;
+            ray_convexity = probe_cache.ray_convexity;
+            concavity_val = probe_cache.concavity;
+            joint_prox = probe_cache.joint_prox;
+        } else {
+            float3 t_p, b_p;
+            make_onb(sn, t_p, b_p);
+            float3 bev_n = sn * 2.0f;
+            float conv_sum = 0.0f;
+            float conv_max = 0.0f;
+            float conc_sum = 0.0f;
+            float conc_max = 0.0f;
+
+            if (bevel_r > 1e-6f || r_wear > 1e-6f) {
+                for (int k = 0; k < 8; ++k) {
+                    float ang = float(k) * (PI * 0.25f);
+                    float3 dir_t = normalize(t_p * cos(ang) + b_p * sin(ang));
+                    bool flat_interior = false;
+
+                    if (r_wear > 1e-6f) {
+                        float eps_w = max(0.04f * r_wear, 2e-6f);
+                        bool hit_wall = false;
+                        HitInfo hw;
+                        if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sp.pos + gn * eps_w, dir_t, eps_w * 0.5f, r_wear, hw, false, MASK_ALL_VISIBLE)) {
+                            float3 nh;
+                            uint hoid = resolve_hit_oid_and_normal(hw, verts, tri_indices, tri_mats, instances, nh);
+                            if (hoid == sp.obj_id) {
+                                if (dot(nh, dir_t) > 0.0f) nh = -nh;
+                                float crease = clamp(1.0f - dot(nh, sn), 0.0f, 1.0f);
+                                if (crease > 0.06f) {
+                                    float cw = clamp(1.0f - hw.t / r_wear, 0.0f, 1.0f) * sqrt(crease);
+                                    conc_sum += cw;
+                                    conc_max = max(conc_max, cw);
+                                    hit_wall = true;
+                                }
+                            }
+                        }
+                        if (!hit_wall) {
+                            float3 o_down = sp.pos + dir_t * r_wear + gn * (0.80f * r_wear);
+                            HitInfo hd;
+                            if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_down, -gn, eps_w * 0.5f, 1.75f * r_wear, hd, false, MASK_ALL_VISIBLE)) {
+                                float3 nh;
+                                uint hoid = resolve_hit_oid_and_normal(hd, verts, tri_indices, tri_mats, instances, nh);
+                                if (hoid == sp.obj_id) {
+                                    if (dot(nh, -gn) > 0.0f) nh = -nh;
+                                    float div = dot(dir_t, nh - sn);
+                                    if (div > 0.22f) {
+                                        float cv = clamp((div - 0.14f) * 1.45f, 0.0f, 1.0f);
+                                        conv_sum += cv;
+                                        conv_max = max(conv_max, cv);
+                                    } else if (div < -0.26f) {
+                                        float cc = clamp((-div - 0.18f) * 1.40f, 0.0f, 1.0f);
+                                        conc_sum += cc;
+                                        conc_max = max(conc_max, cc);
+                                    } else if (r_wear >= bevel_r && dot(nh, sn) > 0.985f && abs(hd.t - 0.80f * r_wear) < 0.12f * r_wear) {
+                                        flat_interior = true;
+                                    }
+                                } else {
+                                    conv_sum += 0.65f;
+                                    conv_max = max(conv_max, 0.65f);
+                                }
+                            } else {
+                                float3 o_back = sp.pos + dir_t * r_wear - gn * (0.50f * r_wear);
+                                HitInfo hb;
+                                if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_back, -dir_t, eps_w * 0.5f, 1.15f * r_wear, hb, false, MASK_ALL_VISIBLE)) {
+                                    float3 nh;
+                                    uint hoid = resolve_hit_oid_and_normal(hb, verts, tri_indices, tri_mats, instances, nh);
+                                    if (hoid == sp.obj_id) {
+                                        float d_edge = clamp(r_wear - hb.t, 0.0f, r_wear);
+                                        float cv = clamp(1.0f - d_edge / r_wear, 0.0f, 1.0f);
+                                        conv_sum += cv;
+                                        conv_max = max(conv_max, cv);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (bevel_r > 1e-6f && !flat_interior) {
+                        float eps_b = max(0.05f * bevel_r, 2e-6f);
+                        bool handled_conc = false;
+                        HitInfo hc;
+                        if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sp.pos + gn * eps_b, dir_t, eps_b * 0.5f, bevel_r, hc, false, MASK_ALL_VISIBLE)) {
+                            float3 nh;
+                            uint hoid = resolve_hit_oid_and_normal(hc, verts, tri_indices, tri_mats, instances, nh);
+                            if (hoid == sp.obj_id) {
+                                if (dot(nh, dir_t) > 0.0f) nh = -nh;
+                                if (dot(nh, sn) < 0.985f) {
+                                    float w = clamp(1.0f - hc.t / bevel_r, 0.0f, 1.0f);
+                                    bev_n += nh * (w * w * 0.85f);
+                                    handled_conc = true;
+                                }
+                            }
+                        }
+                        if (!handled_conc) {
+                            bool cliff = true;
+                            float3 o_bd = sp.pos + dir_t * bevel_r + gn * (0.65f * bevel_r);
+                            HitInfo hbd;
+                            if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_bd, -gn, eps_b * 0.5f, 1.35f * bevel_r, hbd, false, MASK_ALL_VISIBLE)) {
+                                float3 nh;
+                                uint hoid = resolve_hit_oid_and_normal(hbd, verts, tri_indices, tri_mats, instances, nh);
+                                if (hoid == sp.obj_id) {
+                                    cliff = false;
+                                    if (dot(nh, -gn) > 0.0f) nh = -nh;
+                                    if (dot(nh, sn) < 0.86f) {
+                                        bev_n += nh * 0.35f;
+                                    }
+                                }
+                            }
+                            if (cliff) {
+                                float3 o_bb = sp.pos + dir_t * bevel_r - gn * (0.45f * bevel_r);
+                                HitInfo hbb;
+                                if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_bb, -dir_t, eps_b * 0.5f, 1.15f * bevel_r, hbb, false, MASK_ALL_VISIBLE)) {
+                                    float3 nh;
+                                    uint hoid = resolve_hit_oid_and_normal(hbb, verts, tri_indices, tri_mats, instances, nh);
+                                    if (hoid == sp.obj_id) {
+                                        if (dot(nh, -dir_t) > 0.0f) nh = -nh;
+                                        float d_edge = clamp(bevel_r - hbb.t, 0.0f, bevel_r);
+                                        float w = clamp(1.0f - d_edge / bevel_r, 0.0f, 1.0f);
+                                        bev_n += nh * (w * w * 0.95f);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (bevel_r > 1e-6f) {
+                    float bnl = length(bev_n);
+                    if (bnl > 1e-5f) {
+                        float3 cand = bev_n / bnl;
+                        if (dot(cand, gn) > 0.03f) sn = cand;
+                    }
+                }
+            }
+            // Straight ridges stay at ~0.48-0.55 so multi-scale breakup cuts irregular jagged islands (matching Phase 2!),
+            // while 3D corners reach ~0.80-1.0 via conv_sum / 2.3 for richer localized corner chipping.
+            ray_convexity = clamp(max(conv_max * 0.58f, conv_sum / 2.3f), 0.0f, 1.0f);
+            concavity_val = clamp(max(conc_max * 0.72f, conc_sum / 2.4f), 0.0f, 1.0f);
+
+            if ((joint_grime > 1e-4f || edge_wear > 1e-4f) && joint_r > 1e-5f) {
+                float j_max = 0.0f;
+                float3 o_j = sp.pos + gn * min(joint_r * 0.16f, 0.0003f);
+                for (int k = 0; k < 8; ++k) {
+                    float ang = float(k) * (PI * 0.25f) + 0.1963495f;
+                    float3 tang = t_p * cos(ang) + b_p * sin(ang);
+                    float3 dj = normalize(tang * 0.90f + gn * 0.435f);
+                    HitInfo jh;
+                    if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_j, dj, 1e-5f, joint_r, jh, false, MASK_ALL_VISIBLE)) {
+                        float3 hn;
+                        uint hoid = resolve_hit_oid_and_normal(jh, verts, tri_indices, tri_mats, instances, hn);
+                        if (hoid != sp.obj_id) {
+                            float w = max(1.0f - jh.t / joint_r, 0.0f);
+                            j_max = max(j_max, w * w);
+                        }
+                    }
+                }
+                joint_prox = j_max;
+            }
+
+            probe_cache.valid = true;
+            probe_cache.obj_id = sp.obj_id;
+            probe_cache.pos = sp.pos;
+            probe_cache.gn = gn;
+            probe_cache.beveled_n = sn;
+            probe_cache.ray_convexity = ray_convexity;
+            probe_cache.concavity = concavity_val;
+            probe_cache.joint_prox = joint_prox;
+        }
+
+        // Phase 2 Irregular Jagged Bare-Aluminum Edge Damage (Non-Uniform Organic Chips + Untouched Dark Spans)
+        if (edge_wear > 1e-4f && ray_convexity > 0.14f) {
+            float exposure = clamp(1.0f - 2.4f * concavity_val, 0.0f, 1.0f)
+                           * clamp(1.0f - 2.0f * joint_prox, 0.0f, 1.0f);
+            if (exposure > 0.03f) {
+                float macro_conv = ray_convexity * exposure;
+                if (macro_conv > 0.12f) {
+                    float blen = length(wear_bias);
+                    float dir_w = 1.0f;
+                    if (blen > 1e-4f) {
+                        float align = clamp(dot(sn, wear_bias / blen) * 0.5f + 0.5f, 0.0f, 1.0f);
+                        float str = clamp(blen, 0.0f, 1.0f);
+                        dir_w = (1.0f - 0.36f * str) + (0.52f * str) * pow(align, 1.25f);
+                    }
+                    // 3-octave jagged paint-chip breakup: 26 mm untouched/worn pockets + 6 mm nicks + 0.5 mm jagged flake edges
+                    float n_pocket = fbm3_s(sp.pos * 38.0f, 2, 0x1F83D9ABu);
+                    float n_nick = fbm3_s(sp.pos * 170.0f, 3, 0x3C6EF372u);
+                    float n_jagged = fbm3_s(sp.pos * 1850.0f, 2, 0xBB67AE85u);
+                    float breakup = n_pocket * 0.32f + n_nick * 0.42f + n_jagged * 0.26f;
+                    float score = macro_conv * dir_w * (0.48f + 0.56f * edge_wear) + (breakup - 0.54f) * 0.92f;
+                    if (is_metal_sub) {
+                        if (score > 0.50f) {
+                            float t = clamp((score - 0.50f) / 0.038f, 0.0f, 1.0f);
+                            chip_mask = t * t * (3.0f - 2.0f * t);
+                            float rim = 4.0f * chip_mask * (1.0f - chip_mask);
+                            float3 alloy = wear_col;
+                            if (max(max(alloy.x, alloy.y), alloy.z) < 0.60f) alloy = max(alloy, float3(0.65f));
+                            sp.base_color = mix(sp.base_color * (1.0f - 0.28f * rim), alloy, chip_mask);
+                            if (chip_mask > 0.08f) sp.metalness = (chip_mask >= 0.5f) ? 0.98f : 0.95f;
+                            sp.roughness += (wear_rough - sp.roughness) * chip_mask;
+                            sp.micro_ao *= 1.0f - 0.18f * rim;
+                        }
+                    } else if (score > 0.50f) {
+                        float t = clamp((score - 0.50f) / 0.14f, 0.0f, 1.0f);
+                        float sc = t * t * (3.0f - 2.0f * t) * 0.55f;
+                        float3 chalk = clamp(sp.base_color + float3(0.032f), 0.0f, 0.30f);
+                        sp.base_color = mix(sp.base_color, chalk, sc);
+                        sp.metalness = 0.0f;
+                        sp.roughness = min(sp.roughness + 0.11f * sc, 0.90f);
+                    }
+                }
+            }
+        }
+
+        if (cavity_dirt > 1e-4f && concavity_val > 0.04f) {
+            float cav = clamp(concavity_val * cavity_dirt, 0.0f, 0.85f);
+            sp.baked_ao *= 1.0f - 0.45f * cav;
+            sp.micro_ao *= 1.0f - 0.20f * cav;
+            sp.base_color *= 1.0f - 0.28f * cav;
+            sp.roughness = min(sp.roughness + 0.22f * cav, 0.95f);
+        }
+
+        if (joint_grime > 1e-4f && joint_prox > 0.03f) {
+            float n_g = 0.72f + 0.28f * fbm3_s(sp.pos * 880.0f, 2, 0x510E527Fu);
+            float grime = clamp(joint_prox * joint_grime * n_g, 0.0f, 0.88f);
+            sp.base_color = mix(sp.base_color, float3(0.010f, 0.009f, 0.009f), 0.58f * grime);
+            sp.metalness *= 1.0f - 0.72f * grime;
+            sp.roughness += (0.66f - sp.roughness) * (0.60f * grime);
+            sp.baked_ao *= 1.0f - 0.52f * grime;
+            sp.micro_ao *= 1.0f - 0.34f * grime;
+        }
+    }
+
+    // 2. OBB Multi-Channel Decal Compositor (Silkscreen & FoilSticker with curled-lip relief, peel & scuff)
+    if (bounce <= 1u && num_decals > 0u) {
+        for (uint di = 0u; di < num_decals; ++di) {
+            GpuDecal dc = decals[di];
+            int bind_oid = int(floor(dc.params1.w + 0.5f));
+            if (bind_oid >= 0 && uint(bind_oid) != sp.obj_id) continue;
+            int tex_id = int(floor(dc.params1.z + 0.5f));
+            if (tex_id < 0) continue;
+
+            float3 an = dc.normal_op.xyz;
+            float facing = dot(gn, an);
+            if (facing <= 0.15f) continue;
+            float face_fade = clamp((facing - 0.15f) * 4.0f, 0.0f, 1.0f);
+
+            float3 rel = sp.pos - dc.origin_sx.xyz;
+            float dz = abs(dot(rel, an));
+            float half_d = dc.up_halfd.w;
+            if (dz > half_d) continue;
+            float z_fade = clamp((half_d - dz) / max(half_d * 0.18f, 1e-5f), 0.0f, 1.0f);
+
+            float sx = max(dc.origin_sx.w, 1e-5f);
+            float sy = max(dc.right_sy.w, 1e-5f);
+            float3 ar = dc.right_sy.xyz;
+            float3 au = dc.up_halfd.xyz;
+            float u = 0.5f + dot(rel, ar) / sx;
+            float v = 0.5f - dot(rel, au) / sy;
+            float op = dc.normal_op.w;
+            float thick = dc.params0.x;
+            float crinkle = dc.params0.y;
+            float peel = dc.params0.z;
+            float scuff = dc.params0.w;
+            float d_rough = dc.params1.x;
+            bool is_foil = (dc.params1.y > 0.5f);
+
+            if (!is_foil) {
+                if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) continue;
+                float4 samp = sample_tex_clamped_alpha(tex_id, float2(u, v), tex_descs, tex_pixels);
+                float a = samp.w * op * face_fade * z_fade * (1.0f - 0.85f * chip_mask);
+                if (scuff > 1e-3f && a > 1e-4f) {
+                    float ns = fbm3_s(sp.pos * 460.0f, 3, 0x5BE0CD19u);
+                    float rub = clamp((ns - (0.76f - 0.22f * scuff)) * 4.5f, 0.0f, 0.88f);
+                    a *= 1.0f - rub;
+                }
+                if (a > 1e-4f) {
+                    decal_cover = max(decal_cover, a);
+                    sp.base_color = mix(sp.base_color, samp.xyz, a);
+                    sp.metalness *= 1.0f - 0.92f * a;
+                    sp.roughness += (d_rough - sp.roughness) * (0.85f * a);
+                }
+            } else {
+                float pad_u = min(0.00045f / sx, 0.12f);
+                float pad_v = min(0.00045f / sy, 0.12f);
+                if (u < -pad_u || u > 1.0f + pad_u || v < -pad_v || v > 1.0f + pad_v) continue;
+                float4 samp = sample_tex_clamped_alpha(tex_id, float2(u, v), tex_descs, tex_pixels);
+                if (bounce == 0u) {
+                    float du_ao = min(0.00036f / sx, 0.10f);
+                    float dv_ao = min(0.00036f / sy, 0.10f);
+                    float a_ring = 0.25f * (
+                        sample_alpha_clamped(tex_id, float2(u + du_ao, v), tex_descs, tex_pixels)
+                      + sample_alpha_clamped(tex_id, float2(u - du_ao, v), tex_descs, tex_pixels)
+                      + sample_alpha_clamped(tex_id, float2(u, v + dv_ao), tex_descs, tex_pixels)
+                      + sample_alpha_clamped(tex_id, float2(u, v - dv_ao), tex_descs, tex_pixels)
+                    );
+                    if (samp.w < 0.55f && a_ring > 0.04f) {
+                        float undercut = clamp((1.0f - samp.w) * a_ring * 2.1f * face_fade * z_fade, 0.0f, 0.78f);
+                        sp.baked_ao *= 1.0f - 0.55f * undercut;
+                        sp.micro_ao *= 1.0f - 0.46f * undercut;
+                        sp.base_color *= 1.0f - 0.25f * undercut;
+                    }
+                }
+                float a = samp.w * op * face_fade * z_fade;
+                if (a > 1e-4f) {
+                    float du_l = min(0.00024f / sx, 0.08f);
+                    float dv_l = min(0.00024f / sy, 0.08f);
+                    float da_dx = (sample_alpha_clamped(tex_id, float2(u + du_l, v), tex_descs, tex_pixels)
+                                 - sample_alpha_clamped(tex_id, float2(u - du_l, v), tex_descs, tex_pixels)) / max(2.0f * du_l * sx, 1e-5f);
+                    float da_dy = -(sample_alpha_clamped(tex_id, float2(u, v + dv_l), tex_descs, tex_pixels)
+                                  - sample_alpha_clamped(tex_id, float2(u, v - dv_l), tex_descs, tex_pixels)) / max(2.0f * dv_l * sy, 1e-5f);
+                    float3 grad_in = ar * da_dx + au * da_dy;
+
+                    float peel_mask = 0.0f;
+                    float corner_scuff = 0.0f;
+                    if (peel > 1e-3f || scuff > 1e-3f) {
+                        float r_p = 0.00042f + 0.00055f * max(peel, scuff);
+                        float du_p = min(r_p / sx, 0.18f);
+                        float dv_p = min(r_p / sy, 0.18f);
+                        float a_er = sample_alpha_clamped(tex_id, float2(u + du_p, v), tex_descs, tex_pixels);
+                        a_er = min(a_er, sample_alpha_clamped(tex_id, float2(u - du_p, v), tex_descs, tex_pixels));
+                        a_er = min(a_er, sample_alpha_clamped(tex_id, float2(u, v + dv_p), tex_descs, tex_pixels));
+                        a_er = min(a_er, sample_alpha_clamped(tex_id, float2(u, v - dv_p), tex_descs, tex_pixels));
+                        a_er = min(a_er, sample_alpha_clamped(tex_id, float2(u + 0.72f * du_p, v + 0.72f * dv_p), tex_descs, tex_pixels));
+                        a_er = min(a_er, sample_alpha_clamped(tex_id, float2(u - 0.72f * du_p, v + 0.72f * dv_p), tex_descs, tex_pixels));
+                        a_er = min(a_er, sample_alpha_clamped(tex_id, float2(u + 0.72f * du_p, v - 0.72f * dv_p), tex_descs, tex_pixels));
+                        a_er = min(a_er, sample_alpha_clamped(tex_id, float2(u - 0.72f * du_p, v - 0.72f * dv_p), tex_descs, tex_pixels));
+                        float rim_band = clamp(samp.w - a_er, 0.0f, 1.0f);
+                        float uxc = clamp(abs(2.0f * u - 1.0f), 0.0f, 1.0f);
+                        float vyc = clamp(abs(2.0f * v - 1.0f), 0.0f, 1.0f);
+                        float corner_w = clamp(uxc * uxc * vyc * vyc, 0.0f, 1.0f);
+                        float edge_zone = clamp(rim_band + 0.75f * corner_w, 0.0f, 1.0f);
+                        if (edge_zone > 0.04f) {
+                            float n_p = 0.68f * fbm3_s(sp.pos * 260.0f, 3, 0xA54FF53Au) + 0.32f * fbm3_s(sp.pos * 1450.0f, 2, 0x3C6EF372u);
+                            if (peel > 1e-3f && rim_band > 0.04f) {
+                                float ps = rim_band * (0.48f + 0.75f * peel) + (n_p - 0.54f) * 0.72f;
+                                if (ps > 0.38f) {
+                                    float pt = clamp((ps - 0.38f) / 0.06f, 0.0f, 1.0f);
+                                    peel_mask = pt * pt * (3.0f - 2.0f * pt);
+                                }
+                            }
+                            if (scuff > 1e-3f) {
+                                float n_s = 0.60f * fbm3_s(sp.pos * 340.0f, 3, 0x5BE0CD19u) + 0.40f * fbm3_s(sp.pos * 1850.0f, 2, 0x1F83D9ABu);
+                                float ss = edge_zone * (0.44f + 0.72f * scuff) + (n_s - 0.56f) * 0.70f;
+                                if (ss > 0.42f) {
+                                    float st = clamp((ss - 0.42f) / 0.08f, 0.0f, 1.0f);
+                                    corner_scuff = st * st * (3.0f - 2.0f * st);
+                                }
+                            }
+                        }
+                    }
+                    if (corner_scuff > 0.10f) {
+                        float bite = clamp((corner_scuff - 0.32f) * 1.45f, 0.0f, 0.92f);
+                        a *= 1.0f - bite;
+                    }
+                    if (a <= 1e-4f) continue;
+
+                    foil_cover = max(foil_cover, a);
+                    decal_cover = max(decal_cover, a);
+                    float3 col = samp.xyz;
+                    if (peel_mask > 1e-3f) {
+                        col = mix(col, float3(0.70f, 0.72f, 0.75f), peel_mask * 0.78f);
+                    }
+                    if (corner_scuff > 1e-3f) {
+                        col = mix(col, float3(0.72f, 0.74f, 0.77f), corner_scuff * 0.58f);
+                    }
+                    // Directional diagonal surface abrasion across foil laminate (Ref 2 CAUTION sticker wear)
+                    float face_scuff = 0.0f;
+                    if (scuff > 1e-3f) {
+                        float3 diag_p = float3(
+                            (sp.pos.x * 0.76f + sp.pos.y * 0.65f) * 820.0f,
+                            (-sp.pos.x * 0.65f + sp.pos.y * 0.76f) * 145.0f,
+                            sp.pos.z * 260.0f
+                        );
+                        float n_ab = fbm3_s(diag_p, 2, 0xA5A55A5Au);
+                        float n_patch = fbm3_s(sp.pos * 135.0f, 2, 0x3C6EF372u);
+                        face_scuff = clamp((n_ab - 0.56f) * 3.8f, 0.0f, 1.0f) * clamp((n_patch - 0.36f) * 2.4f, 0.0f, 1.0f) * scuff;
+                        if (face_scuff > 1e-3f) {
+                            col = mix(col, float3(0.74f, 0.76f, 0.79f), face_scuff * 0.52f);
+                        }
+                    }
+                    sp.base_color = mix(sp.base_color, col, a);
+                    float f_metal = mix(0.22f, 0.90f, max(peel_mask, max(corner_scuff * 0.72f, face_scuff * 0.80f)));
+                    sp.metalness += (f_metal - sp.metalness) * a;
+                    float f_rough = mix(d_rough, 0.14f, peel_mask * 0.65f);
+                    f_rough = min(f_rough + corner_scuff * 0.15f + face_scuff * 0.12f, 0.55f);
+                    sp.roughness += (f_rough - sp.roughness) * a;
+                    float coat_w_d = mix(0.92f, 0.22f, max(peel_mask * 0.7f, max(corner_scuff * 0.6f, face_scuff * 0.5f)));
+                    sp.coat_w = max(sp.coat_w, coat_w_d * a);
+                    sp.coat_r = mix(sp.coat_r, 0.068f, a);
+                    sp.coat_darkening = mix(sp.coat_darkening, 0.85f, a);
+
+                    float lip_scale = max(thick, 0.00008f) * (1.25f + 2.4f * peel_mask);
+                    float3 g_tot = -grad_in * (lip_scale * a);
+                    if (crinkle > 1e-4f) {
+                        float4 cg = eval_procedural_grain_gpu(3, sp.pos, 320.0f, crinkle * 0.000085f);
+                        g_tot += cg.yzw * a;
+                    }
+                    float3 g_tan = g_tot - sn * dot(g_tot, sn);
+                    float gm = length(g_tan);
+                    if (gm > 0.55f) g_tan *= 0.55f / gm;
+                    sn = normalize(sn - g_tan);
+                }
+            }
+        }
+    }
+
+    // 3. Physically based Nyquist-filtered C2 micro-relief grain + analytical Toksvig/LEAN roughness
+    if (bounce == 0u && grain_kind != 0 && abs(bump_amp) > 1e-8f) {
+        float damp = clamp((1.0f - 0.82f * chip_mask) * (1.0f - 0.88f * foil_cover) * (1.0f - 0.22f * decal_cover), 0.08f, 1.0f);
+        float ndv_g = max(abs(dot(gn, -ray_d)), 0.14f);
+        float eff_px = px_footprint / sqrt(ndv_g);
+        float unres_var = 0.0f;
+        float4 gr = eval_pbr_micro_grain_gpu(grain_kind, sp.pos, grain_scale, bump_amp * damp, eff_px, unres_var);
+        float3 gt = gr.yzw - sn * dot(gr.yzw, sn);
+        float gm = length(gt);
+        // Smooth rational slope compression (~12 deg soft ceiling): crisp tactile finish, zero dark bump craters
+        float gm_soft = gm / (1.0f + gm * 4.8f);
+        if (gm > 1e-6f) gt *= (gm_soft / gm);
+        sn = normalize(sn - gt);
+        float tok = clamp(gm_soft * gm_soft * 0.24f + unres_var, 0.0f, 0.14f);
+        sp.roughness = clamp(sqrt(sp.roughness * sp.roughness + tok), 0.02f, 1.0f);
+    }
+
+    // 4. Two-scale mottled handling oils & matte grime smudges (coupled roughness + subtle tonal oil darkening)
+    if (smudge_r > 1e-4f) {
+        float sc_sm = max(smudge_s, 1.0f);
+        float n_broad = fbm3_s(sp.pos * sc_sm, 3, 0x9E3779B9u);
+        float n_oil = fbm3_s(sp.pos * (sc_sm * 2.35f) + float3(7.1f, -4.3f, 2.9f), 2, 0x243F6A88u);
+        float mottle = (n_broad * 0.65f + n_oil * 0.35f - 0.5f) * 2.0f;
+        float w_sm = (1.0f - 0.78f * foil_cover) * (1.0f - 0.75f * chip_mask);
+        // Smooth finger-oil patches (mottle < 0) slightly darken & polish; dry rubbed patches (mottle > 0) lift roughness
+        float delta_r = mottle * smudge_r * 1.25f * w_sm;
+        sp.roughness = clamp(sp.roughness + delta_r, 0.02f, 1.0f);
+        float oil_dark = clamp(-mottle, 0.0f, 1.0f) * min(smudge_r * 1.4f, 0.24f) * w_sm;
+        float dry_lift = clamp(mottle, 0.0f, 1.0f) * min(smudge_r * 0.35f, 0.06f) * w_sm;
+        sp.base_color = sp.base_color * (1.0f - oil_dark) + float3(0.0045f, 0.0044f, 0.0042f) * dry_lift;
+    }
+
+    // 5. Merillou 3-layer crisp handling micro-scratches across housing AND foil decals (uses clean macro normal `gn`)
+    if (bounce == 0u && scratches > 1e-4f) {
+        float4 sc = eval_micro_scratches_gpu(sp.pos, gn, scratches, scratch_depth);
+        if (sc.x > 1e-3f) {
+            float3 gt = sc.yzw - sn * dot(sc.yzw, sn);
+            float gm = length(gt);
+            if (gm > 0.55f) gt *= 0.55f / gm;
+            if (foil_cover > 0.35f) {
+                // Scratches cutting through printed foil sticker ink expose bright metallic aluminum backing
+                float sc_f = sc.x * foil_cover * 0.85f;
+                sn = normalize(sn - gt * 0.55f);
+                sp.base_color = mix(sp.base_color, float3(0.76f, 0.78f, 0.81f), 0.68f * sc_f);
+                sp.metalness = max(sp.metalness, 0.92f * sc_f);
+                sp.roughness = mix(sp.roughness, 0.16f, 0.65f * sc_f);
+            } else {
+                float sc_eff = sc.x * (1.0f - 0.85f * foil_cover);
+                sn = normalize(sn - gt * (1.0f - 0.85f * foil_cover));
+                if (is_metal_sub) {
+                    float3 sc_col = max(wear_col, float3(0.58f)) * 0.52f;
+                    sp.base_color = mix(sp.base_color, sc_col, 0.38f * sc_eff);
+                    sp.metalness = max(sp.metalness, 0.88f * sc_eff);
+                    sp.roughness = mix(sp.roughness, max(wear_rough, 0.15f), 0.75f * sc_eff);
+                } else {
+                    sp.base_color = mix(sp.base_color, clamp(sp.base_color + float3(0.022f), 0.0f, 0.30f), 0.34f * sc_eff);
+                    sp.roughness = min(sp.roughness + 0.09f * sc_eff, 0.92f);
+                }
+            }
+        }
+    }
+
+    // 6. Hsu-Wong sheltered-only upward-facing dust (accumulates in crevices/joints, zero washout on open flats)
+    if (dust_w > 1e-4f && foil_cover < 0.85f) {
+        float up = clamp((sn.z - 0.30f) / 0.70f, 0.0f, 1.0f);
+        float shelter = clamp((1.0f - sp.baked_ao) * 0.80f + 1.25f * concavity_val + 0.90f * joint_prox, 0.0f, 1.15f);
+        float n_d = fbm3_s(sp.pos * 180.0f, 2, 0x7F4A7C15u);
+        float dm = clamp(up * shelter * dust_w * (0.35f + 0.85f * n_d * n_d) * (1.0f - 0.85f * foil_cover) * (1.0f - 0.80f * chip_mask), 0.0f, 0.62f);
+        if (dm > 0.02f) {
+            sp.base_color = mix(sp.base_color, dust_col, 0.62f * dm);
+            sp.metalness *= 1.0f - 0.82f * dm;
+            sp.roughness += (0.88f - sp.roughness) * (0.72f * dm);
+            dust_sheen = dm;
+        }
+    }
+    if (dust_sheen > 0.02f) {
+        sp.fuzz_w = max(sp.fuzz_w, 0.35f * dust_sheen);
+        sp.fuzz_col = mix(sp.fuzz_col, dust_col * 1.4f, dust_sheen);
+        sp.fuzz_r = max(sp.fuzz_r, 0.65f);
+    }
+
+    // Finalize shading normal, view-clamp & anisotropic roughness frame
+    float3 wo = normalize(-ray_d);
+    float ndv = dot(sn, wo);
+    if (ndv < 0.02f) {
+        sn = normalize(sn + wo * (0.04f - ndv));
+    }
+    sp.n = sn;
+    float3 t_o = sp.tangent - sp.n * dot(sp.tangent, sp.n);
+    float tl_o = length(t_o);
+    if (tl_o > 1e-4f) {
+        sp.tangent = t_o / tl_o;
+        sp.bitangent = normalize(cross(sp.n, sp.tangent));
+    } else {
+        make_onb(sp.n, sp.tangent, sp.bitangent);
+    }
+    float aniso = clamp(m.det6.y, -0.98f, 0.98f);
+    float a_base = max(sp.roughness * sp.roughness, 0.004f);
+    if (abs(aniso) > 1e-3f) {
+        float asp = sqrt(max(1.0f - 0.9f * abs(aniso), 0.05f));
+        sp.alpha_x = (aniso >= 0.0f) ? max(a_base / asp, 0.002f) : max(a_base * asp, 0.002f);
+        sp.alpha_y = (aniso >= 0.0f) ? max(a_base * asp, 0.002f) : max(a_base / asp, 0.002f);
+    } else {
+        sp.alpha_x = a_base;
+        sp.alpha_y = a_base;
+    }
 }
 
 inline float fresnel_schlick_s(float cos_t, float f0) {
@@ -1004,6 +2159,38 @@ inline float ggx_g1_iso(float cos_t, float a) {
 
 inline float ggx_g2_iso(float cos_o, float cos_i, float a) {
     return 1.0f / (1.0f + ggx_lambda_iso(cos_o, a) + ggx_lambda_iso(cos_i, a));
+}
+
+inline float ggx_d_aniso(Surface sp, float3 h) {
+    float ndh = dot(sp.n, h);
+    if (ndh <= 0.0f) return 0.0f;
+    if (abs(sp.alpha_x - sp.alpha_y) <= 1e-4f) {
+        return ggx_d_iso(sp.n, h, sp.alpha_x);
+    }
+    float hx = dot(h, sp.tangent) / max(sp.alpha_x, 0.002f);
+    float hy = dot(h, sp.bitangent) / max(sp.alpha_y, 0.002f);
+    float d = hx * hx + hy * hy + ndh * ndh;
+    return 1.0f / max(PI * sp.alpha_x * sp.alpha_y * d * d, 1e-18f);
+}
+
+inline float ggx_lambda_aniso(Surface sp, float3 v) {
+    float ndv = abs(dot(sp.n, v));
+    if (ndv <= 1e-6f) return 0.0f;
+    if (abs(sp.alpha_x - sp.alpha_y) <= 1e-4f) {
+        return ggx_lambda_iso(ndv, sp.alpha_x);
+    }
+    float vx = dot(v, sp.tangent) * sp.alpha_x;
+    float vy = dot(v, sp.bitangent) * sp.alpha_y;
+    return 0.5f * (sqrt(1.0f + (vx * vx + vy * vy) / (ndv * ndv)) - 1.0f);
+}
+
+inline float ggx_vis_aniso(Surface sp, float3 wo, float3 wi, float ndv, float ndl) {
+    if (abs(sp.alpha_x - sp.alpha_y) <= 1e-4f) {
+        float a = sp.alpha_x;
+        return 0.5f / max(ndl * (ndv * (1.0f - a) + a) + ndv * (ndl * (1.0f - a) + a), 1e-5f);
+    }
+    float g2 = 1.0f / (1.0f + ggx_lambda_aniso(sp, wo) + ggx_lambda_aniso(sp, wi));
+    return g2 / max(4.0f * ndv * ndl, 1e-5f);
 }
 
 inline float gpu_trans_pick_prob(Surface sp, float ndv) {
@@ -1082,9 +2269,8 @@ inline void eval_bsdf_pbr_split(Surface sp, float3 wo, float3 wi, thread float3&
     float ndh = max(dot(sp.n, h), 0.0f);
     float voh = clamp(dot(wo, h), 0.0f, 1.0f);
 
-    float a = max(sp.roughness * sp.roughness, 0.004f);
-    float D = ggx_d_iso(sp.n, h, a);
-    float vis = 0.5f / max(ndl * (ndv * (1.0f - a) + a) + ndv * (ndl * (1.0f - a) + a), 1e-5f);
+    float D = ggx_d_aniso(sp, h);
+    float vis = ggx_vis_aniso(sp, wo, wi, ndv, ndl);
     float f0_d = pow((sp.ior - 1.0f) / (sp.ior + 1.0f), 2.0f);
     float om = 1.0f - voh;
     float om5 = om * om * om * om * om;
@@ -1104,16 +2290,21 @@ inline void eval_bsdf_pbr_split(Surface sp, float3 wo, float3 wi, thread float3&
         out_spec = sp.specular_color * (sp.metalness * D * vis);
         return;
     }
-    float3 spec = F * (D * vis);
+    float spec_ao = specular_ao_lagarde_gpu(ndv, sp.micro_ao, sp.roughness);
+    float3 spec = F * (D * vis * spec_ao);
 
     float3 coat = float3(0.0f);
     float coat_atten = 1.0f;
+    float3 coat_darken = float3(1.0f);
     if (sp.coat_w > 1e-3f) {
         float ca = max(sp.coat_r * sp.coat_r, 0.004f);
         float Dc = ggx_d_iso(sp.n, h, ca);
+        float visc = 0.5f / max(ndl * (ndv * (1.0f - ca) + ca) + ndv * (ndl * (1.0f - ca) + ca), 1e-5f);
         float Fc = 0.04f + 0.96f * om5;
-        coat = float3(sp.coat_w * Fc * Dc * vis);
+        coat = float3(sp.coat_w * Fc * Dc * visc);
         coat_atten = 1.0f - sp.coat_w * Fc;
+        float3 dark_target = clamp(sp.base_color * 0.65f + 0.12f, 0.08f, 1.0f);
+        coat_darken = mix(float3(1.0f), dark_target, clamp(sp.coat_w * sp.coat_darkening * (1.0f - sp.metalness), 0.0f, 1.0f));
     }
 
     float3 sheen = float3(0.0f);
@@ -1129,8 +2320,9 @@ inline void eval_bsdf_pbr_split(Surface sp, float3 wo, float3 wi, thread float3&
     }
 
     float3 kd = (1.0f - F) * (1.0f - sp.metalness) * (1.0f - sp.trans_w);
-    float3 diff = sp.base_color * (kd * INV_PI);
-    out_diff = diff * coat_atten + sheen;
+    float3 mb_ao = multi_bounce_ao_gpu(sp.base_color, sp.micro_ao);
+    float3 diff = sp.base_color * (kd * INV_PI) * mb_ao;
+    out_diff = diff * coat_atten * coat_darken + sheen;
     out_spec = spec * coat_atten + coat;
 }
 
@@ -1159,8 +2351,7 @@ inline float eval_bsdf_pdf_pbr(Surface sp, float3 wo, float3 wi) {
     float3 h = normalize(wo + wi);
     float ndh = max(dot(sp.n, h), 0.0f);
     float voh = max(dot(wo, h), 1e-4f);
-    float a = max(sp.roughness * sp.roughness, 0.004f);
-    float D = ggx_d_iso(sp.n, h, a);
+    float D = ggx_d_aniso(sp, h);
     float p_trans = gpu_trans_pick_prob(sp, max(dot(sp.n, wo), 1e-5f));
     float p_refl = 1.0f - p_trans;
     float p_spec = specular_pick_probability(sp);
@@ -1238,6 +2429,35 @@ inline float3 area_radiance(GpuLight light, float3 direction,
     return sample_tex_bilinear(id, float2(u, v), descs, pixels).xyz * light.profile.y;
 }
 
+inline float eval_spread_shaping_gpu(float spread_rad, float cos_l) {
+    if (spread_rad >= PI - 1e-4f) return 1.0f;
+    float ratio = PI / clamp(spread_rad, 0.08f, PI);
+    float p = max((ratio * ratio - 1.0f) * 1.5f, 0.0f);
+    return 0.5f * (p + 2.0f) * pow(clamp(cos_l, 0.0f, 1.0f), p);
+}
+
+inline float eval_rect_shaping_gpu(GpuLight l, float u_norm, float v_norm, float cos_l) {
+    float ang = eval_spread_shaping_gpu(l.shape.y, cos_l);
+    float f = clamp(l.shape.x, 0.0f, 0.98f);
+    if (f <= 1e-4f) return ang;
+    float rx = clamp((1.0f - abs(u_norm)) / f, 0.0f, 1.0f);
+    float ry = clamp((1.0f - abs(v_norm)) / f, 0.0f, 1.0f);
+    float wx = rx * rx * (3.0f - 2.0f * rx);
+    float wy = ry * ry * (3.0f - 2.0f * ry);
+    float mean_1d = max(1.0f - 0.5f * f, 0.05f);
+    return ang * (wx * wy) / (mean_1d * mean_1d);
+}
+
+inline float eval_disk_shaping_gpu(GpuLight l, float r_norm, float cos_l) {
+    float ang = eval_spread_shaping_gpu(l.shape.y, cos_l);
+    float f = clamp(l.shape.x, 0.0f, 0.98f);
+    if (f <= 1e-4f) return ang;
+    float rt = clamp((1.0f - clamp(r_norm, 0.0f, 1.0f)) / f, 0.0f, 1.0f);
+    float wr = rt * rt * (3.0f - 2.0f * rt);
+    float mean_d = max(1.0f - f + 0.3f * f * f, 0.05f);
+    return ang * wr / mean_d;
+}
+
 // BSDF rays can reach a native area light even when it has no mesh in the BVH.
 inline bool intersect_area_lights(device const GpuLight* lights, uint count, float3 o, float3 d,
                                   float t_min, thread float& t_max, thread float3& radiance, thread float& pdf,
@@ -1253,15 +2473,18 @@ inline bool intersect_area_lights(device const GpuLight* lights, uint count, flo
         float3 v = o + t * d - l.pos_kind.xyz;
         float2 uv = float2(dot(v, l.up_sx.xyz), dot(v, l.extra.xyz));
         float area;
+        float shape_mul = 1.0f;
         if (l.pos_kind.w == 3.0f) {
             if (any(abs(uv) > 0.5f * float2(l.up_sx.w, l.color_sy.w))) continue;
             area = l.up_sx.w * l.color_sy.w;
+            shape_mul = eval_rect_shaping_gpu(l, uv.x / max(0.5f * l.up_sx.w, 1e-5f), uv.y / max(0.5f * l.color_sy.w, 1e-5f), cos_l);
         } else {
             if (dot(uv, uv) > l.up_sx.w * l.up_sx.w) continue;
             area = l.color_sy.w;
+            shape_mul = eval_disk_shaping_gpu(l, length(uv) / max(l.up_sx.w, 1e-5f), cos_l);
         }
         t_max = t;
-        radiance = area_radiance(l, -d, descs, pixels);
+        radiance = area_radiance(l, -d, descs, pixels) * shape_mul;
         pdf = (t * t * l.cdf_info.x) / max(area * cos_l, 1e-6f);
         found = true;
     }
@@ -1310,8 +2533,8 @@ inline float3 shadow_transmittance(instance_acceleration_structure accel, uint f
     if ((flags & 1u) == 0u) {
         return hw_occluded(accel, masked, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_ALL_SHADOW) ? 0.0f : 1.0f;
     }
-    // Stage 1: Fast any-hit reject against pure opaque blockers (skips closest-hit traversal on 80-95% of shadow rays).
-    if (hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_OPAQUE_SHADOW)) {
+    // Stage 1: Fast any-hit reject against pure opaque blockers + camera-invisible flag cards.
+    if (hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_OPAQUE_SHADOW | MASK_FLAG_SHADOW)) {
         return float3(0.0f);
     }
     // Stage 2: Only traverse transmissive (and alpha-masked) instances if no opaque blocker hit.
@@ -1400,7 +2623,8 @@ inline bool sample_gpu_light(
         if (cos_l <= 1e-5f) return false;
         float area = max(sx * sy, 1e-6f);
         pdf = max(d2 / (area * cos_l), 1e-6f);
-        rad = area_radiance(l, -wi, descs, pixels) * (d2 / (d2 + l.profile.w));
+        float shape_mul = eval_rect_shaping_gpu(l, 2.0f * u.x - 1.0f, 2.0f * u.y - 1.0f, cos_l);
+        rad = area_radiance(l, -wi, descs, pixels) * (shape_mul * d2 / (d2 + l.profile.w));
         is_delta = false;
         return true;
     } else { // AreaDisk
@@ -1408,7 +2632,8 @@ inline bool sample_gpu_light(
         float3 lu = l.extra.xyz;
         float3 ln = l.dir_power.xyz;
         float rad_d = l.up_sx.w;
-        float r = sqrt(u.x) * rad_d;
+        float r_norm = sqrt(u.x);
+        float r = r_norm * rad_d;
         float phi = u.y * TAU;
         float3 lp = l.pos_kind.xyz + lr * (r * cos(phi)) + lu * (r * sin(phi));
         float3 to_l = lp - pos;
@@ -1419,7 +2644,8 @@ inline bool sample_gpu_light(
         if (cos_l <= 1e-5f) return false;
         float area = max(l.color_sy.w, 1e-6f);
         pdf = max(d2 / (area * cos_l), 1e-6f);
-        rad = l.color_sy.xyz * (d2 / (d2 + l.profile.w));
+        float shape_mul = eval_disk_shaping_gpu(l, r_norm, cos_l);
+        rad = l.color_sy.xyz * (shape_mul * d2 / (d2 + l.profile.w));
         is_delta = false;
         return true;
     }
@@ -2030,6 +3256,7 @@ kernel void kernel_pathtrace(
     device float4* rr_wpos [[buffer(19)]],      // xyz = world hit pos, w = emit_luma_flag
     device half4* rr_emit_out [[buffer(20)]],   // rgb = primary emission, a = 0
     device const uint4* shader_ops [[buffer(21)]],
+    device const GpuDecal* decals [[buffer(22)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     GpuFrameParams fp = *fp_ptr;
@@ -2040,7 +3267,9 @@ kernel void kernel_pathtrace(
 
     uint spp = max(fp.dims_spp_bounces.z, 1u);
     uint max_b = fp.dims_spp_bounces.w;
+    uint num_decals = fp.flags_seed.x;
     uint n_lights = fp.flags_seed.y;
+    float pix_ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y)));
     bool has_mask = (fp.opts.x & 2u) != 0u;
     bool has_area_lights = (fp.opts.x & 4u) != 0u;
     float adaptive_thr = fp.path_clamp.w;
@@ -2080,6 +3309,15 @@ kernel void kernel_pathtrace(
 
     uint n_bands = sizeof(path_spectrum) / sizeof(path_spectrum[0]);
     bool use_hero_cv = (spp >= 4u);
+    GpuProbeCache probe_cache;
+    probe_cache.valid = false;
+    probe_cache.obj_id = 0u;
+    probe_cache.pos = float3(0.0f);
+    probe_cache.gn = float3(0.0f, 0.0f, 1.0f);
+    probe_cache.beveled_n = float3(0.0f, 0.0f, 1.0f);
+    probe_cache.ray_convexity = 0.0f;
+    probe_cache.concavity = 0.0f;
+    probe_cache.joint_prox = 0.0f;
 
     for (uint s = 0u; s < spp; ++s) {
         float2 u_pix = float2(0.5f);
@@ -2124,8 +3362,38 @@ kernel void kernel_pathtrace(
             float s_alpha = 1.0f;
 
             for (uint bounce = 0u; bounce <= max_b; ++bounce) {
+                uint ray_mask = (bounce == 0u) ? MASK_ALL_VISIBLE : MASK_ALL_BOUNCE;
                 HitInfo hit;
-                bool mesh_hit = hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, t_min, t_max, hit);
+                bool mesh_hit = false;
+                for (uint cseg = 0u; cseg < 6u; ++cseg) {
+                    mesh_hit = hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, t_min, t_max, hit, false, ray_mask);
+                    if (!mesh_hit) break;
+                    GpuInstance c_inst = instances[hit.inst_id];
+                    uint c_mid = resolve_mat_idx(c_inst, hit.prim_id, tri_mats);
+                    GpuMaterial c_mat = mats[c_mid];
+                    float3 c_ax = c_mat.det7.xyz;
+                    if (dot(c_ax, c_ax) <= 0.25f) break;
+                    // Volume-Bragg collimated holographic optical element: emit inside eyebox, pass straight through.
+                    float3 hit_p = ray_o + ray_d * hit.t;
+                    float cos_a = dot(-ray_d, c_ax);
+                    float eye_cos = c_mat.det7.w;
+                    if (cos_a > eye_cos) {
+                        float edge = clamp((cos_a - eye_cos) / max(1.0f - eye_cos, 1e-4f), 0.0f, 1.0f);
+                        float gain = edge * edge * (3.0f - 2.0f * edge);
+                        gain *= eval_laser_speckle_gain_gpu(hit_p, c_mat.det8.x, c_mat.det8.y);
+                        float3 em_c = clamp_path(thru * c_mat.emit_coat_fuzz_r.xyz * gain, bounce, fp.path_clamp);
+                        rad += em_c;
+                        if (bounce == 0u && max(max(em_c.x, em_c.y), em_c.z) > 1e-4f) {
+                            prim_bypass = 1u;
+                            if (pass == 0u && s == 0u) prim_emit += em_c;
+                        } else if (bounce > 0u) {
+                            if (first_is_spec) s_spec += em_c; else s_diff += em_c;
+                        }
+                    }
+                    ray_o = hit_p + ray_d * 1e-4f;
+                    t_min = 1e-4f;
+                    mesh_hit = false;
+                }
                 float t_best = mesh_hit ? hit.t : t_max;
                 bool area_hit = false;
                 float3 area_emission = float3(0.0f);
@@ -2297,6 +3565,21 @@ kernel void kernel_pathtrace(
 
                 if (pass == 0u && bounce == 0u) sample_hit_surf = true;
                 Surface sp = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, bounce);
+                if (bounce <= 1u) {
+                    GpuInstance s_inst = instances[hit.inst_id];
+                    GpuMaterial s_mat = mats[resolve_mat_idx(s_inst, hit.prim_id, tri_mats)];
+                    float px_fp = 0.0f;
+                    if (bounce == 0u) {
+                        px_fp = (fp.opts.z != 0u)
+                            ? (as_type<float>(fp.opts.w) / max(float(w), 1.0f))
+                            : ((2.0f * hit.t * fp.cam_up_hh.w) / max(float(h), 1.0f));
+                    }
+                    apply_surface_detail_and_decals(
+                        sp, s_mat, ray_d, bounce, px_fp, probe_cache,
+                        accel, has_mask, verts, tri_indices, tri_mats, instances, mats,
+                        tex_descs, tex_pixels, decals, num_decals
+                    );
+                }
                 if (!sp.front && sp.transmission_depth > 1e-4f && sp.trans_w > 0.01f) {
                     thru *= pow(clamp(sp.trans_col, 0.01f, 1.0f), float3(hit.t / sp.transmission_depth));
                 }
@@ -2319,13 +3602,13 @@ kernel void kernel_pathtrace(
                     prim_z = hit.t;
                     prim_r = sp.roughness;
                     prim_pos = sp.pos;
-                    prim_emit = sp.emission;
+                    prim_emit += sp.emission;
                     prim_valid = 1.0f;
                     prim_oid = sp.obj_id;
                     float f0_d = pow((sp.ior - 1.0f) / (sp.ior + 1.0f), 2.0f) * sp.spec_w;
                     prim_diff_a = max(sp.base_color * ((1.0f - sp.metalness) * (1.0f - sp.trans_w)), float3(0.04f));
                     prim_spec_a = max(mix(float3(f0_d), sp.base_color, sp.metalness), float3(0.04f));
-                    prim_bypass = (sp.roughness < 0.05f || sp.trans_w > 0.5f || max(max(sp.emission.x, sp.emission.y), sp.emission.z) > 1e-4f) ? 1u : 0u;
+                    prim_bypass = (prim_bypass != 0u || sp.roughness < 0.05f || sp.trans_w > 0.5f || max(max(sp.emission.x, sp.emission.y), sp.emission.z) > 1e-4f) ? 1u : 0u;
                 }
 
                 if (max(max(sp.emission.x, sp.emission.y), sp.emission.z) > 0.0f) {
@@ -2539,11 +3822,22 @@ kernel void kernel_pathtrace(
                     }
                 } else if (u_lobe < p_trans + p_spec) {
                     if (bounce == 0u) first_is_spec = true;
-                    float a = max(sp.roughness * sp.roughness, 0.004f);
-                    float phi = u_b.x * TAU;
-                    float cos_t = sqrt((1.0f - u_b.y) / max(1.0f + (a * a - 1.0f) * u_b.y, 1e-6f));
-                    float sin_t = sqrt(max(1.0f - cos_t * cos_t, 0.0f));
-                    float3 H = normalize(t_b * (sin_t * cos(phi)) + b_b * (sin_t * sin(phi)) + sp.n * cos_t);
+                    float3 H;
+                    if (abs(sp.alpha_x - sp.alpha_y) <= 1e-4f) {
+                        float a = sp.alpha_x;
+                        float phi = u_b.x * TAU;
+                        float cos_t = sqrt((1.0f - u_b.y) / max(1.0f + (a * a - 1.0f) * u_b.y, 1e-6f));
+                        float sin_t = sqrt(max(1.0f - cos_t * cos_t, 0.0f));
+                        H = normalize(sp.tangent * (sin_t * cos(phi)) + sp.bitangent * (sin_t * sin(phi)) + sp.n * cos_t);
+                    } else {
+                        float phi = atan2(sp.alpha_y * sin(u_b.x * TAU), sp.alpha_x * cos(u_b.x * TAU));
+                        float cp = cos(phi), sp_i = sin(phi);
+                        float denom_a = (cp * cp) / (sp.alpha_x * sp.alpha_x) + (sp_i * sp_i) / (sp.alpha_y * sp.alpha_y);
+                        float tan2_t = u_b.y / max((1.0f - u_b.y) * denom_a, 1e-6f);
+                        float cos_t = 1.0f / sqrt(1.0f + tan2_t);
+                        float sin_t = sqrt(max(1.0f - cos_t * cos_t, 0.0f));
+                        H = normalize(sp.tangent * (sin_t * cp) + sp.bitangent * (sin_t * sp_i) + sp.n * cos_t);
+                    }
                     wi = normalize(reflect(-wo, H));
                     float ndl = dot(sp.n, wi);
                     if (ndl <= 1e-5f) break;

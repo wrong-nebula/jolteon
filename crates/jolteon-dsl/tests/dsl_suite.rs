@@ -220,3 +220,247 @@ fn test_incident_meter_respects_shadows_and_reports_bounce() {
         out.summary
     );
 }
+
+#[test]
+fn test_phase3_smooth_bloom_obb_decals_and_schuiten_1_to_5_upgrades() {
+    use jolteon_cpu::encode::encode_png_rgba;
+    use jolteon_cpu::postfx::apply_dual_kawase_bloom;
+    use jolteon_ir::{multi_bounce_ao, specular_ao_lagarde, Texture2D, Vec3};
+    use std::collections::HashMap;
+
+    // 1. Sub-texel Jimenez bilinear tent bloom must decay strictly monotonically (zero 2x2 / 16x16 square blocks!)
+    let (bw, bh) = (128usize, 128usize);
+    let mut hdr = vec![Vec3::ZERO; bw * bh];
+    hdr[64 * bw + 64] = Vec3::new(30.0, 8.0, 2.0);
+    apply_dual_kawase_bloom(&mut hdr, bw, bh, 0.35);
+    let mut prev = hdr[64 * bw + 65].luminance();
+    assert!(prev > 0.01, "bloom halo must spread around bright impulse");
+    for dx in 2..20 {
+        let cur = hdr[64 * bw + (64 + dx)].luminance();
+        assert!(
+            cur < prev,
+            "bloom halo had a block plateau/step at dx={dx}: cur={cur} >= prev={prev}"
+        );
+        prev = cur;
+    }
+
+    // 2. Halo-free straight-alpha decal bilinear interpolation check
+    let rgba = vec![
+        255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0,
+    ];
+    let tex = Texture2D::from_rgba8("test_ink", 2, 2, rgba, true);
+    let mid = tex.sample_bilinear_clamped_alpha(0.5, 0.5);
+    assert!(
+        (mid.w - 0.5).abs() < 1e-3 && mid.x > 0.99 && mid.y > 0.99 && mid.z > 0.99,
+        "straight-alpha bilinear sample must preserve pure white ink without dark fringe: {mid:?}"
+    );
+
+    // 3. Jimenez (2016) Multi-Bounce Colored AO & Lagarde Specular Occlusion invariants
+    assert_eq!(multi_bounce_ao(Vec3::new(0.8, 0.5, 0.2), 1.0), Vec3::ONE);
+    let mb = multi_bounce_ao(Vec3::new(0.8, 0.2, 0.1), 0.5);
+    assert!(mb.x > 0.5 && mb.x > mb.y && mb.y > mb.z);
+    assert_eq!(specular_ao_lagarde(0.5, 1.0, 0.2), 1.0);
+    assert!(specular_ao_lagarde(0.9, 0.45, 0.12) > specular_ao_lagarde(0.9, 0.45, 0.75));
+
+    // 4. End-to-end crack-free displace + undisplaced EdgeSegBvh + Schuiten 1-5 + OBB foil_sticker decal
+    let tmp_dir = std::env::temp_dir().join("jolteon_phase3_worktree_test");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let decal_path = tmp_dir.join("caution_test.png");
+    let mut sticker = vec![0u8; 32 * 32 * 4];
+    for y in 4..28 {
+        for x in 4..28 {
+            let o = (y * 32 + x) * 4;
+            sticker[o] = 220;
+            sticker[o + 1] = 195;
+            sticker[o + 2] = 45;
+            sticker[o + 3] = 255;
+        }
+    }
+    std::fs::write(&decal_path, encode_png_rgba(32, 32, &sticker)).expect("write temp sticker png");
+
+    let mut sess = Session::new();
+    sess.base_dir = Some(tmp_dir.clone());
+    let script = r#"
+        stage = studio_cyclorama(size=1.5, color=(0.12, 0.13, 0.15), rough=0.85)
+        deck = box(0.06, 0.06, 0.02, z0=0)
+          | displace("cast_stipple", mm=0.03, grain_mm=0.45, edge_mm=5.0)
+          | mat("anodized", base=(0.03, 0.035, 0.045), metallic=0.15, rough=0.42, substrate="metal", bevel_mm=0.8, finish="cast_stipple", bump_mm=0.03, grain_mm=0.45, edge_wear=0.9, wear_mm=2.2, joint_grime=0.8, joint_mm=2.5, dust=0.45, scratches=0.75, scratch_mm=0.025)
+        boss = box(0.024, 0.032, 0.008, z0=0.02)
+          | mat("polymer_box", base=(0.025, 0.028, 0.032), metallic=0.0, rough=0.46, substrate="polymer", bevel_mm=0.6, edge_wear=0.85, wear_mm=1.8, joint_grime=0.7)
+          | decal("caution_test", map="caution_test.png", preset="foil_sticker", at=(0.0, 0.0, 0.028), size=(0.018, 0.024, 0.004), normal=(0, 0, 1), up=(0, 1, 0), peel=0.55, crinkle=0.5, thickness_mm=0.09)
+        area_light("key", power=8.0, size=(0.25, 0.25)) | aim(deck, az=-125, el=55, dist=0.32)
+        env("product_dark_rim", ev=-1.0)
+        camera(fov=24, fstop=5.6) | frame(deck, fill=0.78, az=-28, el=52) | focus_on(boss)
+        render(engine="pt", res=(80, 80), spp=8, denoise="off", strict=false)
+    "#;
+    let res = sess.eval(script, false);
+    assert!(res.ok && res.rendered, "{}", res.summary);
+
+    let deck_oi = sess.vars["deck"][0];
+    let deck_mid = sess.scene.objects[deck_oi].mesh_idx;
+    let mesh = &sess.scene.meshes[deck_mid];
+    assert!(mesh.indices.len() > 100);
+    assert_eq!(sess.scene.mesh_convex_edges[deck_mid].len(), 12);
+
+    let q = |p: Vec3| -> [i64; 3] {
+        [
+            (p.x as f64 * 1e6).round() as i64,
+            (p.y as f64 * 1e6).round() as i64,
+            (p.z as f64 * 1e6).round() as i64,
+        ]
+    };
+    let mut edge_counts: HashMap<([i64; 3], [i64; 3]), usize> = HashMap::new();
+    for &[i0, i1, i2] in &mesh.indices {
+        let (k0, k1, k2) = (
+            q(mesh.positions[i0 as usize]),
+            q(mesh.positions[i1 as usize]),
+            q(mesh.positions[i2 as usize]),
+        );
+        for (a, b) in [(k0, k1), (k1, k2), (k2, k0)] {
+            let ek = if a <= b { (a, b) } else { (b, a) };
+            *edge_counts.entry(ek).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(edge_counts.values().filter(|&&c| c != 2).count(), 0);
+
+    let rgba_with_decal = sess.last_render.as_ref().expect("decal render").rgba8.clone();
+    sess.scene.decals.clear();
+    sess.last_render = None;
+    let rgba_no_decal = sess.export_png();
+    assert_ne!(rgba_with_decal, rgba_no_decal);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_phase4_collimated_speckle_softbox_flags_and_dark_field_strict_oracle() {
+    use jolteon_ir::{Light, SurfaceDetail, Vec3, PI};
+
+    // 1. Coherent laser-speckle Rayleigh interference + Volume-Bragg eyebox angular cone
+    let det = SurfaceDetail {
+        collimated_axis: [0.0, -1.0, 0.0],
+        eyebox_cos: (14.0_f32 * PI / 180.0).cos(),
+        laser_speckle: 1.0,
+        speckle_scale: 3800.0,
+        ..SurfaceDetail::default()
+    };
+    assert!(det.is_collimated());
+    assert_eq!(det.eval_laser_speckle_gain(Vec3::ZERO, Vec3::Z), 0.0);
+
+    let wo_on = Vec3::new(0.0, -1.0, 0.0);
+    let mut sum = 0.0f64;
+    let mut min_g = f32::INFINITY;
+    let mut max_g = 0.0f32;
+    let n_pts = 64usize;
+    for iz in 0..n_pts {
+        for ix in 0..n_pts {
+            let p = Vec3::new(ix as f32 * 0.00011, 0.0, iz as f32 * 0.00011);
+            let g = det.eval_laser_speckle_gain(p, wo_on);
+            sum += g as f64;
+            min_g = min_g.min(g);
+            max_g = max_g.max(g);
+        }
+    }
+    let mean_g = sum / (n_pts * n_pts) as f64;
+    assert!(
+        min_g < 0.06 && max_g > 2.2 && (0.85..=1.18).contains(&mean_g),
+        "coherent speckle must have dark destructive voids, bright sparkles, and unit mean: min={min_g:.3}, max={max_g:.3}, mean={mean_g:.3}"
+    );
+
+    // 2. Feathered + grid-shaped softbox exact flux conservation
+    let mut sb = Light::area_rect("key", Vec3::Z, Vec3::ZERO, 0.3, 0.3, Vec3::ONE, 10.0);
+    sb.feather = 0.65;
+    let spread_rad = 65.0_f32 * PI / 180.0;
+    assert!(sb.eval_rect_shaping(spread_rad, 0.995, 0.995, 1.0) < 0.01);
+    let mut spatial_acc = 0.0f64;
+    let n_uv = 100usize;
+    for iv in 0..n_uv {
+        let v = -1.0 + 2.0 * (iv as f32 + 0.5) / n_uv as f32;
+        for iu in 0..n_uv {
+            let u = -1.0 + 2.0 * (iu as f32 + 0.5) / n_uv as f32;
+            spatial_acc += sb.eval_rect_shaping(PI, u, v, 1.0) as f64;
+        }
+    }
+    let spatial_mean = spatial_acc / (n_uv * n_uv) as f64;
+    assert!(
+        (spatial_mean - 1.0).abs() < 0.01,
+        "softbox feather must conserve 100% spatial flux: mean={spatial_mean:.4}"
+    );
+
+    let mut hemi_acc = 0.0f64;
+    let n_mu = 500usize;
+    for i in 0..n_mu {
+        let mu = (i as f32 + 0.5) / n_mu as f32;
+        // Hemispherical cosine-weighted average: \int_0^1 S(mu) * 2 * mu dmu == 1
+        hemi_acc += (Light::eval_spread_shaping(spread_rad, mu) * 2.0 * mu) as f64;
+    }
+    let hemi_mean = hemi_acc / n_mu as f64;
+    assert!(
+        (hemi_mean - 1.0).abs() < 0.01,
+        "softbox spread grid must conserve 100% hemispherical flux: mean={hemi_mean:.4}"
+    );
+
+    // 3. End-to-end unified dark-field strict=true render (on-axis eyebox vs off-axis top view, zero scale hack!)
+    let mut sess = Session::new();
+    let base_script = r#"
+        housing = box(0.055, 0.075, 0.032, z0=0)
+          | mat("anodized_gunmetal", base=(0.014, 0.016, 0.020), metallic=0.25, rough=0.40, bevel_mm=0.22)
+        reticle = box(0.018, 0.0004, 0.012, at=(0.0, -0.042, 0.018))
+          | mat("holo_ret", base=(1.0, 0.18, 0.04), emission=18.0, emission_color=(1.0, 0.16, 0.03), collimated=(0, -1, 0), eyebox_deg=14, speckle=0.90, speckle_mm=0.28)
+        flag_card("neg_left", size=(0.30, 0.30)) | aim(housing, az=-92, el=18, dist=0.09)
+        area_light("key", power=8.5, size=(0.24, 0.24), feather=0.65, spread=70) | aim(housing, az=-125, el=52, dist=0.30)
+        area_light("rim", power=6.0, size=(0.16, 0.28), feather=0.55, spread=75) | aim(housing, az=125, el=36, dist=0.30)
+        env("product_dark_rim", ev=-2.5, bg_ev=-20.0)
+        camera(fov=26) | frame(housing, fill=0.72, az=0, el=3)
+        render(engine="pt", res=(56, 56), spp=24, tone="agx_punchy", bloom=0.12, denoise="atrous", dark_field=true, strict=true)
+    "#;
+    let r_on = sess.eval(base_script, true);
+    assert!(r_on.ok && r_on.rendered, "on-axis dark_field strict render failed:\n{}", r_on.summary);
+    let rgba_on = &sess.last_render.as_ref().expect("on-axis output").rgba8;
+    // Void corner has zero TPDF noise floor (only at most 1-2 LSB of 6-mip red bloom tail on a 56x56 frame)
+    assert!(rgba_on[0] <= 2 && rgba_on[2] == 0, "void corner unexpected noise: {:?}", &rgba_on[0..3]);
+    // Center reticle region must show bright AgX red-orange hologram emission
+    let has_red_reticle = rgba_on
+        .chunks_exact(4)
+        .any(|px| px[0] > 180 && px[0] > px[1].saturating_add(25) && px[0] > px[2].saturating_add(45));
+    assert!(has_red_reticle, "on-axis view must reconstruct bright red collimated reticle");
+
+    // Off-axis top view using the EXACT SAME reticle (no scale hack!) must hide reticle and pass strict=true
+    let r_top = sess.eval(
+        r#"
+        camera(fov=22) | frame(housing, fill=0.74, az=0, el=86)
+        render(engine="pt", res=(56, 56), spp=24, tone="agx_punchy", bloom=0.06, denoise="atrous", dark_field=true, strict=true)
+        "#,
+        true,
+    );
+    assert!(r_top.ok && r_top.rendered, "off-axis top dark_field strict render failed:\n{}", r_top.summary);
+    let rgba_top = &sess.last_render.as_ref().expect("top output").rgba8;
+    assert_eq!(&rgba_top[0..3], &[0, 0, 0], "unbloomed dark-field void corner must remain exact #000000");
+    let has_red_leak = rgba_top.chunks_exact(4).any(|px| px[0] > 160 && px[0] > px[1].saturating_mul(3));
+    assert!(!has_red_leak, "off-axis top view must not leak collimated reticle outside eyebox");
+
+    // Genuine underexposure (-10 EV) must STILL fail EXP_OK even when dark_field=true
+    let r_under = sess.eval(
+        r#"
+        render(engine="pt", res=(64, 64), spp=16, ev=-10.0, dark_field=true, strict=true)
+        "#,
+        true,
+    );
+    assert!(
+        !r_under.ok && r_under.summary.contains("EXP_OK"),
+        "dark_field=true must still reject underexposed foreground: {}",
+        r_under.summary
+    );
+
+    // Phase 5: Directional wear_bias=(x,y,z) parses and sets SurfaceDetail::wear_bias cleanly
+    let r_bias = sess.eval(
+        r#"
+        housing | mat("biased", base=(0.01, 0.012, 0.015), metallic=0.3, rough=0.4, edge_wear=0.9, wear_bias=(0.25, -0.75, 0.65))
+        "#,
+        false,
+    );
+    assert!(r_bias.ok, "wear_bias DSL should parse cleanly: {}", r_bias.summary);
+    let biased_mat = sess.scene.materials.iter().find(|m| m.name == "biased").expect("biased mat");
+    assert!((biased_mat.detail.wear_bias[0] - 0.25).abs() < 1e-5);
+    assert!((biased_mat.detail.wear_bias[1] + 0.75).abs() < 1e-5);
+    assert!((biased_mat.detail.wear_bias[2] - 0.65).abs() < 1e-5);
+}

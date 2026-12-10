@@ -508,6 +508,51 @@ pub fn probe_pixel(scene: &Scene, bvh: &SceneBvh, u: f32, v: f32, aspect: f32) -
     }
 }
 
+/// Returns `Some((collimated_axis, eyebox_cos))` if `obj`'s primary material is a Volume-Bragg collimated hologram.
+fn obj_collimated_eyebox(scene: &Scene, obj: &jolteon_ir::SceneObject) -> Option<(Vec3, f32)> {
+    let mid = obj.material_override.or_else(|| {
+        scene.meshes.get(obj.mesh_idx).and_then(|m| m.tri_materials.first().copied())
+    })?;
+    let mat = scene.materials.get(mid as usize)?;
+    if !mat.detail.is_collimated() {
+        return None;
+    }
+    let axis = Vec3::from_array(mat.detail.collimated_axis).try_normalize()?;
+    Some((axis, mat.detail.eyebox_cos))
+}
+
+/// Closest-hit helper for camera/oracle probes that steps past `!obj.visible_camera` studio flags
+/// and optical Volume-Bragg collimated holograms (when viewed outside their eyebox cone or checking solid collision).
+fn intersect_probe_visible(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    ray: &Ray,
+    has_alpha_mask: bool,
+    skip_all_collimated: bool,
+) -> Option<jolteon_bvh::SceneHit> {
+    let mut r = *ray;
+    for _ in 0..16 {
+        let hit = crate::bsdf::intersect_closest_alpha(scene, bvh, &r, has_alpha_mask)?;
+        let tri = &bvh.tris[hit.tri_idx as usize];
+        let obj = &scene.objects[tri.obj_idx as usize];
+        if !obj.visible_camera {
+            r.t_min = hit.t + 1.5e-4;
+            if r.t_min >= r.t_max { return None; }
+            continue;
+        }
+        let mat = &scene.materials[tri.mat_idx as usize];
+        if mat.detail.is_collimated()
+            && (skip_all_collimated || mat.detail.collimated_eyebox_weight(-r.dir) <= 1e-4)
+        {
+            r.t_min = hit.t + 1.5e-4;
+            if r.t_min >= r.t_max { return None; }
+            continue;
+        }
+        return Some(hit);
+    }
+    None
+}
+
 /// Halton radical-inverse helper for deterministic QMC survey rays.
 #[inline]
 fn halton_seq(mut idx: u32, base: u32) -> f32 {
@@ -548,21 +593,26 @@ pub fn probe_audit(
         failures.push(pe.clone());
     }
 
-    // 1. CAM_CLEAR (exact same 7-dir + 8-step parity check as full-frame audit_render)
+    let has_alpha_mask = scene.materials.iter().any(|m| {
+        (m.pbr.flags & jolteon_ir::LOBE_ALPHA_MASK) != 0
+            || (m.pbr.opacity < 0.99 && m.pbr.transmission_weight < 0.1)
+    });
+
+    // 1. CAM_CLEAR (exact same 7-dir + 8-step parity check as full-frame audit_render, ignoring optical holograms & camera-hidden flags)
     let mut cam_clear_m = f32::INFINITY;
     let probe_dirs = [
         Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z,
         (scene.camera.target - scene.camera.pos).normalize(),
     ];
     for &d in &probe_dirs {
-        if let Some(hit) = bvh.intersect_closest(&Ray::new(scene.camera.pos, d, 1e-5, 1e4)) {
+        if let Some(hit) = intersect_probe_visible(scene, bvh, &Ray::new(scene.camera.pos, d, 1e-5, 1e4), has_alpha_mask, true) {
             cam_clear_m = cam_clear_m.min(hit.t);
         }
     }
     let mut parity_hits = 0u32;
     let mut z_origin = scene.camera.pos;
     for _ in 0..8 {
-        if let Some(hit) = bvh.intersect_closest(&Ray::new(z_origin, Vec3::Z, 1e-4, 1e4)) {
+        if let Some(hit) = intersect_probe_visible(scene, bvh, &Ray::new(z_origin, Vec3::Z, 1e-4, 1e4), has_alpha_mask, true) {
             parity_hits += 1;
             z_origin = z_origin + Vec3::Z * (hit.t + 2e-4);
         } else { break; }
@@ -579,10 +629,6 @@ pub fn probe_audit(
         let dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
         Ray::new(scene.camera.pos, dir, scene.camera.z_near, scene.camera.z_far)
     };
-    let has_alpha_mask = scene.materials.iter().any(|m| {
-        (m.pbr.flags & jolteon_ir::LOBE_ALPHA_MASK) != 0
-            || (m.pbr.opacity < 0.99 && m.pbr.transmission_weight < 0.1)
-    });
 
     // 2. 4,096 Halton(2,3)-stratified survey rays in parallel chunks of 256
     const N_SURVEY: usize = 4096;
@@ -617,7 +663,7 @@ pub fn probe_audit(
             let u = halton_seq(i, 2);
             let v = halton_seq(i, 3);
             let ray = make_ray(u, v);
-            let (rad, oid) = if let Some(hit) = crate::bsdf::intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask) {
+            let (rad, oid) = if let Some(hit) = intersect_probe_visible(scene, bvh, &ray, has_alpha_mask, false) {
                 let (c, oid, _, _, _) = crate::realtime::shade_bvh_hit_fast(
                     scene, bvh, env, &ray, hit, 0, 0.5, i,
                     &mut l_e, &mut e_e, &mut sh_h, &mut sh_t,
@@ -655,8 +701,11 @@ pub fn probe_audit(
     // 3. Aggregate photometry + object visibility + deterministic probe hash
     let mut nan_count = 0u32;
     let mut lums = Vec::with_capacity(N_SURVEY);
+    let mut fg_lums = Vec::new();
     let mut black_cnt = 0u32;
     let mut blown_cnt = 0u32;
+    let mut fg_black_cnt = 0u32;
+    let mut fg_blown_cnt = 0u32;
     let mut sum_y = 0.0f64;
     let mut sum_y2 = 0.0f64;
     let mut px_count: HashMap<u32, u32> = HashMap::new();
@@ -673,6 +722,9 @@ pub fn probe_audit(
         sum_y2 += (s.y * s.y) as f64;
         hash_bytes.extend_from_slice(&s.rgb8);
         if s.oid != 0 {
+            fg_lums.push(s.y);
+            if s.y < 0.02 { fg_black_cnt += 1; }
+            if s.y > 0.98 { fg_blown_cnt += 1; }
             *px_count.entry(s.oid).or_insert(0) += 1;
             let mm = uv_minmax.entry(s.oid).or_insert([1.0, 1.0, 0.0, 0.0]);
             mm[0] = mm[0].min(s.u); mm[1] = mm[1].min(s.v);
@@ -691,7 +743,7 @@ pub fn probe_audit(
         let t = (k as f32 + 0.5) / PER_EDGE as f32;
         for &(bu, bv) in &[(t, 0.001), (t, 0.999), (0.001, t), (0.999, t)] {
             let ray = make_ray(bu, bv);
-            if let Some(hit) = crate::bsdf::intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask) {
+            if let Some(hit) = intersect_probe_visible(scene, bvh, &ray, has_alpha_mask, false) {
                 let oid = scene.objects[bvh.tris[hit.tri_idx as usize].obj_idx as usize].id;
                 *border_count.entry(oid).or_insert(0) += 1;
             }
@@ -716,7 +768,21 @@ pub fn probe_audit(
     if stdev <= 0.01 || (y_p99 - y_p01) <= 0.05 {
         failures.push(format!("VAR_OK: flat/blank frame (stdev={stdev:.4}, dynamic_range={:.3})", y_p99 - y_p01));
     }
-    if y_p50 < 0.04 || y_p50 > 0.85 || black_pct > 55.0 || blown_pct > 25.0 {
+    if cfg.dark_field {
+        fg_lums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let fg_n = fg_lums.len().max(1) as f32;
+        let fg_p50 = fg_lums.get(((fg_lums.len().saturating_sub(1)) as f32 * 0.50) as usize).copied().unwrap_or(0.0);
+        let fg_p75 = fg_lums.get(((fg_lums.len().saturating_sub(1)) as f32 * 0.75) as usize).copied().unwrap_or(0.0);
+        let fg_p95 = fg_lums.get(((fg_lums.len().saturating_sub(1)) as f32 * 0.95) as usize).copied().unwrap_or(0.0);
+        let fg_black = 100.0 * fg_black_cnt as f32 / fg_n;
+        let fg_blown = 100.0 * fg_blown_cnt as f32 / fg_n;
+        if fg_lums.is_empty() || fg_p95 < 0.08 || fg_p75 < 0.02 || fg_p50 > 0.85 || fg_black > 90.0 || fg_blown > 25.0 {
+            let delta_ev = (0.20 / fg_p75.max(0.005)).log2().clamp(-6.0, 6.0);
+            failures.push(format!(
+                "EXP_OK: dark_field foreground exposure out of range (fg_Y_p50={fg_p50:.2}, fg_Y_p75={fg_p75:.2}, fg_Y_p95={fg_p95:.2}, fg_black={fg_black:.1}%, fg_blown={fg_blown:.1}%, hint: ev {delta_ev:+.2})"
+            ));
+        }
+    } else if y_p50 < 0.04 || y_p50 > 0.85 || black_pct > 55.0 || blown_pct > 25.0 {
         // Closed-form exposure correction hint so agents converge in 1 turn
         let delta_ev = (0.35 / y_p50.max(0.005)).log2().clamp(-6.0, 6.0);
         failures.push(format!(
@@ -745,10 +811,14 @@ pub fn probe_audit(
     let mut pending_occluded: Vec<(String, String, bool, f32)> = Vec::new();
 
     for (oi, obj) in scene.objects.iter().enumerate() {
-        if !obj.visible || (obj.is_collision_hull && !cfg.include_collision_hulls) || obj.lod_level != cfg.lod_level {
+        if !obj.visible || (!obj.visible_camera && !obj.is_hero) || (obj.is_collision_hull && !cfg.include_collision_hulls) || obj.lod_level != cfg.lod_level {
             continue;
         }
         let b = scene.object_bounds(oi);
+        let collimated_off_axis = obj_collimated_eyebox(scene, obj).is_some_and(|(axis, eb_cos)| {
+            let to_cam = (scene.camera.pos - b.center()).try_normalize().unwrap_or(Vec3::ZERO);
+            to_cam.dot(axis) < eb_cos + 0.03
+        });
         let mut vis_hits = px_count.get(&obj.id).copied().unwrap_or(0);
         let b_hits = border_count.get(&obj.id).copied().unwrap_or(0);
         let mut mm = uv_minmax.get(&obj.id).copied().unwrap_or([0.0, 0.0, 0.0, 0.0]);
@@ -776,7 +846,7 @@ pub fn probe_audit(
                 if dist <= 1e-4 { continue; }
                 let Some((cu, cv, _)) = scene.camera.project_point(pt, aspect) else { continue };
                 if !(0.0..=1.0).contains(&cu) || !(0.0..=1.0).contains(&cv) { continue; }
-                if let Some(hit) = bvh.intersect_closest(&Ray::new(scene.camera.pos, to_p * (1.0 / dist), 1e-4, dist + 0.05)) {
+                if let Some(hit) = intersect_probe_visible(scene, bvh, &Ray::new(scene.camera.pos, to_p * (1.0 / dist), 1e-4, dist + 0.05), has_alpha_mask, false) {
                     let hit_obj = &scene.objects[bvh.tris[hit.tri_idx as usize].obj_idx as usize];
                     if hit_obj.id == obj.id {
                         vis_hits += 1;
@@ -807,6 +877,10 @@ pub fn probe_audit(
             } else { "#808080".into() }
         } else { "#000000".into() };
 
+        if collimated_off_axis && vis_hits == 0 {
+            occluder = None;
+        }
+
         if obj.is_hero {
             any_hero = true;
             total_hero_border += b_hits;
@@ -816,7 +890,7 @@ pub fn probe_audit(
                 hero_uv_min[1] = hero_uv_min[1].min(mm[1]);
                 hero_uv_max[0] = hero_uv_max[0].max(mm[2]);
                 hero_uv_max[1] = hero_uv_max[1].max(mm[3]);
-            } else {
+            } else if !collimated_off_axis {
                 let reason = occluder.as_deref().map(|o| format!("occluded behind '{o}'")).unwrap_or_else(|| "outside frustum".into());
                 let vol_frac = if b.is_valid() {
                     let e = b.extent();
@@ -850,8 +924,11 @@ pub fn probe_audit(
                 failures.push("VIS_OK: scene has 0 visible rays".into());
             }
         } else {
+            let max_sub_vol = if cfg.dark_field || cfg.allow_crop { 0.35 } else { 0.015 };
             for (name, reason, occ_is_hero, vol_frac) in pending_occluded {
-                if !(total_hero_vis > 0 && occ_is_hero && vol_frac < 0.015) {
+                let exempt_sub = total_hero_vis > 0 && occ_is_hero && vol_frac < max_sub_vol;
+                let exempt_crop = cfg.allow_crop && total_hero_vis > 0 && reason == "outside frustum" && vol_frac < 0.15;
+                if !(exempt_sub || exempt_crop) {
                     failures.push(format!("VIS_OK: hero '{name}' has 0 visible rays ({reason})"));
                 }
             }
@@ -861,7 +938,7 @@ pub fn probe_audit(
         if h_fill_u.max(h_fill_v) < 0.08 {
             failures.push(format!("FRAME_OK: hero too small in frame (fill={:.0}x{:.0}%)", h_fill_u * 100.0, h_fill_v * 100.0));
         }
-        if !is_composed && total_hero_border > 0 {
+        if !is_composed && !cfg.allow_crop && total_hero_border > 0 {
             failures.push(format!("CLIP=0: hero clipped by frame edge ({total_hero_border} border rays, hint: fill 0.65)"));
         }
     }
@@ -966,10 +1043,14 @@ pub struct StreamingAuditAccum {
     w: usize,
     h: usize,
     total_px: u64,
+    fg_px: u64,
     nan_count: u32,
     lum_hist: [u32; 1024],
+    fg_lum_hist: [u32; 1024],
     black_cnt: u64,
     blown_cnt: u64,
+    fg_black_cnt: u64,
+    fg_blown_cnt: u64,
     sum_y: f64,
     sum_y2: f64,
     hash: u64,
@@ -989,10 +1070,14 @@ impl StreamingAuditAccum {
             w: width as usize,
             h: height as usize,
             total_px: 0,
+            fg_px: 0,
             nan_count: 0,
             lum_hist: [0u32; 1024],
+            fg_lum_hist: [0u32; 1024],
             black_cnt: 0,
             blown_cnt: 0,
+            fg_black_cnt: 0,
+            fg_blown_cnt: 0,
             sum_y: 0.0,
             sum_y2: 0.0,
             hash: 0xcbf2_9ce4_8422_2325,
@@ -1032,12 +1117,18 @@ impl StreamingAuditAccum {
 
     fn merge_from(&mut self, other: Self) {
         self.total_px += other.total_px;
+        self.fg_px += other.fg_px;
         self.nan_count += other.nan_count;
         for (d, s) in self.lum_hist.iter_mut().zip(other.lum_hist.iter()) {
             *d += *s;
         }
+        for (d, s) in self.fg_lum_hist.iter_mut().zip(other.fg_lum_hist.iter()) {
+            *d += *s;
+        }
         self.black_cnt += other.black_cnt;
         self.blown_cnt += other.blown_cnt;
+        self.fg_black_cnt += other.fg_black_cnt;
+        self.fg_blown_cnt += other.fg_blown_cnt;
         self.sum_y += other.sum_y;
         self.sum_y2 += other.sum_y2;
         if other.obj_dense.len() > self.obj_dense.len() {
@@ -1093,6 +1184,10 @@ impl StreamingAuditAccum {
 
             let oid = obj_id_row[x];
             if oid != 0 {
+                self.fg_px += 1;
+                self.fg_lum_hist[bin] += 1;
+                if yl < 0.02 { self.fg_black_cnt += 1; }
+                if yl > 0.98 { self.fg_blown_cnt += 1; }
                 let on_border = on_border_y || x == 0 || x + 1 == w;
                 let u = x as f32 * inv_w;
                 self.obj_slot_mut(oid).add_px(u, v, on_border, r8, g8, b8);
@@ -1114,10 +1209,36 @@ impl StreamingAuditAccum {
         1.0
     }
 
+    fn fg_hist_percentile(&self, p: f32) -> f32 {
+        if self.fg_px == 0 { return 0.0; }
+        let target = ((self.fg_px - 1) as f64 * p as f64) as u64;
+        let mut acc = 0u64;
+        for (i, &c) in self.fg_lum_hist.iter().enumerate() {
+            acc += c as u64;
+            if acc > target {
+                return i as f32 / 1023.0;
+            }
+        }
+        1.0
+    }
+
     pub fn finalize(self, scene: &Scene, bvh: &SceneBvh, cfg: &RenderConfig, elapsed_ms: f64) -> RenderAudit {
         self.finalize_with_raycast(scene, cfg, elapsed_ms, |ray| {
-            bvh.intersect_closest(ray)
-                .map(|hit| (hit.t, bvh.tris[hit.tri_idx as usize].obj_idx as usize))
+            let mut r = *ray;
+            for _ in 0..16 {
+                let hit = bvh.intersect_closest(&r)?;
+                let tri = &bvh.tris[hit.tri_idx as usize];
+                let oi = tri.obj_idx as usize;
+                let obj = &scene.objects[oi];
+                let mat = &scene.materials[tri.mat_idx as usize];
+                if !obj.visible_camera || mat.detail.is_collimated() {
+                    r.t_min = hit.t + 1.5e-4;
+                    if r.t_min >= r.t_max { return None; }
+                    continue;
+                }
+                return Some((hit.t, oi));
+            }
+            None
         })
     }
 
@@ -1197,7 +1318,19 @@ impl StreamingAuditAccum {
         if stdev <= 0.01 || (y_p99 - y_p01) <= 0.05 {
             failures.push(format!("VAR_OK: flat/blank frame (stdev={stdev:.4}, dynamic_range={:.3})", y_p99 - y_p01));
         }
-        if y_p50 < 0.04 || y_p50 > 0.85 || black_pct > 55.0 || blown_pct > 25.0 {
+        if cfg.dark_field {
+            let fg_n = self.fg_px.max(1) as f32;
+            let fg_p50 = self.fg_hist_percentile(0.50);
+            let fg_p75 = self.fg_hist_percentile(0.75);
+            let fg_p95 = self.fg_hist_percentile(0.95);
+            let fg_black = 100.0 * self.fg_black_cnt as f32 / fg_n;
+            let fg_blown = 100.0 * self.fg_blown_cnt as f32 / fg_n;
+            if self.fg_px == 0 || fg_p95 < 0.08 || fg_p75 < 0.02 || fg_p50 > 0.85 || fg_black > 90.0 || fg_blown > 25.0 {
+                failures.push(format!(
+                    "EXP_OK: dark_field foreground exposure out of range (fg_Y_p50={fg_p50:.2}, fg_Y_p75={fg_p75:.2}, fg_Y_p95={fg_p95:.2}, fg_black={fg_black:.1}%, fg_blown={fg_blown:.1}%)"
+                ));
+            }
+        } else if y_p50 < 0.04 || y_p50 > 0.85 || black_pct > 55.0 || blown_pct > 25.0 {
             failures.push(format!("EXP_OK: exposure out of range (Y_p50={y_p50:.2}, black={black_pct:.1}%, blown={blown_pct:.1}%)"));
         }
 
@@ -1230,13 +1363,17 @@ impl StreamingAuditAccum {
         let mut pending_occluded: Vec<(String, String, bool, f32)> = Vec::new();
 
         for obj in &scene.objects {
-            if !obj.visible || (obj.is_collision_hull && !cfg.include_collision_hulls) || obj.lod_level != cfg.lod_level {
+            if !obj.visible || (!obj.visible_camera && !obj.is_hero) || (obj.is_collision_hull && !cfg.include_collision_hulls) || obj.lod_level != cfg.lod_level {
                 continue;
             }
             let b = mesh_aabbs
                 .get(obj.mesh_idx)
                 .map(|&lb| transform_local_aabb(lb, obj.transform))
                 .unwrap_or(jolteon_ir::Aabb::EMPTY);
+            let collimated_off_axis = obj_collimated_eyebox(scene, obj).is_some_and(|(axis, eb_cos)| {
+                let to_cam = (scene.camera.pos - b.center()).try_normalize().unwrap_or(Vec3::ZERO);
+                to_cam.dot(axis) < eb_cos + 0.03
+            });
             let mut p_min = [1.0f32, 1.0];
             let mut p_max = [0.0f32, 0.0];
             let mut any_proj = false;
@@ -1282,7 +1419,7 @@ impl StreamingAuditAccum {
 
             let mut occluder = None;
             let mut occluder_is_hero = false;
-            if vis_px == 0 && b.is_valid() {
+            if vis_px == 0 && b.is_valid() && !collimated_off_axis {
                 let to_c = b.center() - scene.camera.pos;
                 let dist = to_c.len();
                 if dist > 1e-4 {
@@ -1305,7 +1442,7 @@ impl StreamingAuditAccum {
                     hero_uv_min[1] = hero_uv_min[1].min(mm[1]);
                     hero_uv_max[0] = hero_uv_max[0].max(mm[2]);
                     hero_uv_max[1] = hero_uv_max[1].max(mm[3]);
-                } else {
+                } else if !collimated_off_axis {
                     let reason = occluder.as_deref().map(|o| format!("occluded behind '{o}'")).unwrap_or_else(|| "outside frustum".into());
                     let vol_frac = if b.is_valid() {
                         let e = b.extent();
@@ -1339,8 +1476,11 @@ impl StreamingAuditAccum {
                     failures.push("VIS_OK: scene has 0 visible hero pixels".into());
                 }
             } else {
+                let max_sub_vol = if cfg.dark_field || cfg.allow_crop { 0.35 } else { 0.015 };
                 for (name, reason, occ_is_hero, vol_frac) in pending_occluded {
-                    if !(total_hero_vis_px > 0 && occ_is_hero && vol_frac < 0.015) {
+                    let exempt_sub = total_hero_vis_px > 0 && occ_is_hero && vol_frac < max_sub_vol;
+                    let exempt_crop = cfg.allow_crop && total_hero_vis_px > 0 && reason == "outside frustum" && vol_frac < 0.15;
+                    if !(exempt_sub || exempt_crop) {
                         failures.push(format!("VIS_OK: hero '{name}' has 0 visible pixels ({reason})"));
                     }
                 }
@@ -1350,7 +1490,7 @@ impl StreamingAuditAccum {
             if h_fill_u.max(h_fill_v) < 0.08 {
                 failures.push(format!("FRAME_OK: hero too small in frame (fill={:.0}x{:.0}%)", h_fill_u * 100.0, h_fill_v * 100.0));
             }
-            if !is_composed && total_hero_border > 0 {
+            if !is_composed && !cfg.allow_crop && total_hero_border > 0 {
                 failures.push(format!("CLIP=0: hero clipped by frame edge ({total_hero_border} border px)"));
             }
         }
@@ -1362,8 +1502,9 @@ impl StreamingAuditAccum {
         }
 
         // 8. NOISE_OK
-        if cfg.engine == RenderEngineKind::Path && cfg.spp >= 16 && cfg.adaptive_threshold > 0.0 && self.noise_p95 > cfg.adaptive_threshold * 5.0 {
-            failures.push(format!("NOISE_OK: unconverged frame (noise_p95={:.3} > {:.3})", self.noise_p95, cfg.adaptive_threshold * 5.0));
+        let noise_mult = if cfg.dark_field { 12.0 } else { 5.0 };
+        if cfg.engine == RenderEngineKind::Path && cfg.spp >= 16 && cfg.adaptive_threshold > 0.0 && self.noise_p95 > cfg.adaptive_threshold * noise_mult {
+            failures.push(format!("NOISE_OK: unconverged frame (noise_p95={:.3} > {:.3})", self.noise_p95, cfg.adaptive_threshold * noise_mult));
         }
 
         let total_e: f64 = self.light_energy.iter().sum::<f64>() + self.env_energy;
