@@ -132,7 +132,18 @@ pub fn render_scene_with_cache(
     } else {
         oracle::audit_render(scene, bvh, &buffers, &rgba8, &audit_cfg, elapsed_ms)
     };
-    let summary = audit.format_summary(scene, cfg);
+    let mut summary = audit.format_summary(scene, cfg);
+    if let Some(f) = buffers.focus {
+        summary.push_str(&format!(
+            "\nfocus: tris={} touched={}px full_spp={}px ({:.1}%) samples={} ({:.1}% of uniform)",
+            f.focus_tris,
+            f.touched_pixels,
+            f.focus_pixels,
+            100.0 * f.focus_pixels as f64 / f.total_pixels.max(1) as f64,
+            f.samples,
+            100.0 * f.samples as f64 / f.uniform_samples.max(1) as f64,
+        ));
+    }
 
     RenderOutput { buffers, rgba8, audit, summary }
 }

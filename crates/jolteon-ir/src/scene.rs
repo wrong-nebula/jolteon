@@ -13,6 +13,58 @@ pub struct Mesh {
     /// Per-triangle material index into `Scene::materials`.
     pub tri_materials: Vec<u32>,
     pub bounds: Aabb,
+    /// Source-face provenance records from a modeling kernel (glTF `SCULTA_provenance`).
+    pub provenance: Vec<ProvenanceRecord>,
+    /// Per-triangle index into `provenance` (`u32::MAX` = no record). Empty when the mesh has none.
+    pub tri_provenance: Vec<u32>,
+}
+
+/// One source face group as written by Sculta: persistent lineage (unique within its part),
+/// creating operation id, and semantic face tags.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProvenanceRecord {
+    pub lineage: u64,
+    pub op: u32,
+    pub tags: Vec<String>,
+}
+
+/// The geometry a critique question is about, and how to sample the rest of the image.
+/// A triangle is in focus when it passes every non-empty filter. See `focus(...)` in Jolteon-Pipe.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FocusSpec {
+    /// Object (glTF node / part) names.
+    pub parts: Vec<String>,
+    /// Face tags; a triangle passes when its record has any of them.
+    pub tags: Vec<String>,
+    /// Face lineage ids.
+    pub lineages: Vec<u64>,
+    /// Samples every pixel takes; pixels whose paths touched the focus continue to the full `spp`.
+    pub context_spp: u32,
+    /// Pixel radius by which the touched set is grown before the remaining samples.
+    pub dilate: u32,
+}
+
+impl Default for FocusSpec {
+    fn default() -> Self {
+        Self { parts: Vec::new(), tags: Vec::new(), lineages: Vec::new(), context_spp: 4, dilate: 1 }
+    }
+}
+
+impl FocusSpec {
+    /// Whether triangle `tri` of `mesh`, drawn as object `obj_name`, is in focus.
+    pub fn selects(&self, obj_name: &str, mesh: &Mesh, tri: usize) -> bool {
+        if !self.parts.is_empty() && !self.parts.iter().any(|p| p == obj_name) {
+            return false;
+        }
+        if self.tags.is_empty() && self.lineages.is_empty() {
+            return true;
+        }
+        let Some(rec) = mesh.tri_provenance.get(tri).and_then(|&r| mesh.provenance.get(r as usize)) else {
+            return false;
+        };
+        (self.tags.is_empty() || rec.tags.iter().any(|t| self.tags.contains(t)))
+            && (self.lineages.is_empty() || self.lineages.contains(&rec.lineage))
+    }
 }
 
 impl Mesh {
@@ -899,6 +951,8 @@ pub struct Scene {
     pub warnings: Vec<String>,
     /// Fatal preflight issues when `--strict` is active (e.g. `.blend` unapplied modifiers/GeoNodes).
     pub preflight_errors: Vec<String>,
+    /// Question-focused path tracing (`focus(...)`); `None` renders every pixel uniformly.
+    pub focus: Option<FocusSpec>,
 }
 
 impl Default for Scene {
@@ -918,6 +972,7 @@ impl Default for Scene {
             volume: WorldVolume::default(),
             warnings: Vec::new(),
             preflight_errors: Vec::new(),
+            focus: None,
         }
     }
 }
