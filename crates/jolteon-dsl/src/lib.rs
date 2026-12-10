@@ -48,8 +48,9 @@ Meter:
   incident("name", pos=(x,y,z) | obj, normal=(nx,ny,nz) | facing="light"|"camera"|(x,y,z), bounce=false|true|rays, strata=64)
   -> lux per light + env (+ bounce), EV100 (ISO 2720 flat, C=250), ev_hint (render ev putting 18% grey at 0.18)
 Camera & Render:
+  focus(parts="a,b", tags="top,side", lineage=(3,7), context_spp=4, dilate=1) | focus(off)  # pt only: full spp where paths touch the focus (Sculta --provenance .glb)
   camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22) | focus_on(part)
-  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, strict=true)"#
+  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, strict=true)"#
 }
 
 /// GBNF grammar for constrained decoding (`jolteon spec --gbnf`).
@@ -484,7 +485,8 @@ impl Session {
         let px = self.config.width as u64 * self.config.height as u64;
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
-        if px > 2_000_000 {
+        // Focused path tracing needs the whole frame (dilation, second pass), so it skips streaming.
+        if px > 2_000_000 && self.scene.focus.is_none() {
             let f = std::fs::File::create(out_path)
                 .map_err(|e| format!("create '{}': {e}", out_path.display()))?;
             let writer = std::io::BufWriter::with_capacity(65_536, f);
@@ -985,6 +987,30 @@ impl Session {
                 self.apply_decal_call(&args, None)?;
                 Ok(PipeTarget::None)
             }
+            "focus" => {
+                if matches!(args.pos.first(), Some(ArgVal::Bool(false))) || args.ident_pos(0) == Some("off") {
+                    self.scene.focus = None;
+                    return Ok(PipeTarget::None);
+                }
+                let list = |k: &str| -> Vec<String> {
+                    args.str_kw(k)
+                        .map(|s| s.split([',', ' ']).map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect())
+                        .unwrap_or_default()
+                };
+                let mut spec = jolteon_ir::FocusSpec { parts: list("parts"), tags: list("tags"), ..Default::default() };
+                spec.lineages = match args.kw.get("lineage") {
+                    Some(ArgVal::Tuple(v)) => v.iter().map(|&x| x.max(0.0) as u64).collect(),
+                    Some(ArgVal::Num(x)) => vec![x.max(0.0) as u64],
+                    _ => Vec::new(),
+                };
+                if spec.parts.is_empty() && spec.tags.is_empty() && spec.lineages.is_empty() {
+                    return Err("focus() needs parts=, tags= or lineage= (or focus(off))".into());
+                }
+                if let Some(c) = args.f32_kw("context_spp") { spec.context_spp = (c as u32).clamp(1, 4096); }
+                if let Some(d) = args.f32_kw("dilate") { spec.dilate = (d as u32).min(16); }
+                self.scene.focus = Some(spec);
+                Ok(PipeTarget::None)
+            }
             "camera" => {
                 if let Some(fov) = args.f32_kw("fov") {
                     let clamped = fov.clamp(5.0, 140.0);
@@ -1019,6 +1045,7 @@ impl Session {
                 if let Some(w) = args.f32_kw("w") { self.config.width = (w as u32).clamp(32, 4096); }
                 if let Some(h) = args.f32_kw("h") { self.config.height = (h as u32).clamp(32, 4096); }
                 if let Some(spp) = args.f32_kw("spp") { self.config.spp = (spp as u32).clamp(1, 4096); }
+                if let Some(a) = args.f32_kw("adaptive") { self.config.adaptive_threshold = a.max(0.0); }
                 if let Some(taa) = args.f32_kw("taa") { self.config.taa_frames = (taa as u32).clamp(1, 32); }
                 if let Some(ss) = args.f32_kw("shadow_samples") { self.config.shadow_samples = (ss as u32).clamp(1, 16); }
                 if let Some(csm) = args.f32_kw("csm") { self.config.csm_cascades = (csm as u32).clamp(1, 4); }

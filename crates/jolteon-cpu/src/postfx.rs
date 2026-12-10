@@ -55,6 +55,32 @@ pub struct RenderBuffers {
     pub env_energy: f32,
     pub shadow_hits: u64,
     pub shadow_tests: u64,
+    /// Set when a question-focused path trace (`focus(...)`) produced this buffer.
+    pub focus: Option<FocusReport>,
+    /// Per-pixel focus flags from a focused path trace (empty otherwise): `FOCUS_SEEN` when the
+    /// camera saw the focus, `FOCUS_LIT` when it lit or shadowed the pixel, `FOCUS_GROWN` when
+    /// dilation added it. Any non-zero pixel received the full `spp`.
+    pub focus_mask: Vec<u8>,
+}
+
+pub const FOCUS_SEEN: u8 = 1;
+pub const FOCUS_LIT: u8 = 2;
+pub const FOCUS_GROWN: u8 = 4;
+
+/// Where a focused path trace spent its samples.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FocusReport {
+    /// Triangles selected by the focus.
+    pub focus_tris: u32,
+    /// Pixels whose first `context_spp` paths touched a focus triangle, before dilation.
+    pub touched_pixels: u32,
+    /// Pixels that received the full `spp` (after dilation).
+    pub focus_pixels: u32,
+    pub total_pixels: u32,
+    /// Camera samples actually traced.
+    pub samples: u64,
+    /// Camera samples a uniform render at the same `spp` would trace without early stopping.
+    pub uniform_samples: u64,
 }
 
 impl RenderBuffers {
@@ -78,6 +104,8 @@ impl RenderBuffers {
             env_energy: 0.0,
             shadow_hits: 0,
             shadow_tests: 0,
+            focus: None,
+            focus_mask: Vec::new(),
         }
     }
 
@@ -102,6 +130,8 @@ impl RenderBuffers {
             env_energy: 0.0,
             shadow_hits: 0,
             shadow_tests: 0,
+            focus: None,
+            focus_mask: Vec::new(),
         }
     }
 
@@ -130,6 +160,13 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
     let n = w * h;
     if n == 0 { return; }
 
+    // Focus guard: after a focused path trace, a full-spp focus pixel only gathers from other
+    // focus pixels, so the noisy context samples around it cannot drag it down. Context pixels
+    // may still gather from focus pixels. Without a focus mask this never blocks anything.
+    let focus = std::mem::take(&mut buf.focus_mask);
+    let guarded = focus.len() == n;
+    let blocked = |p: usize, q: usize| guarded && focus[p] != 0 && focus[q] == 0;
+
     // 1. Pre-denoise 3×3 cross-bilateral firefly luminance clamp (also catches dark/glossy speckles)
     let mut clamped = buf.beauty.clone();
     for y in 0..h {
@@ -143,7 +180,7 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
                 for dx in -1i32..=1 {
                     let nx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
                     let ni = ny * w + nx;
-                    if buf.obj_id[ni] == buf.obj_id[idx] {
+                    if buf.obj_id[ni] == buf.obj_id[idx] && !blocked(idx, ni) {
                         lums[cnt] = buf.beauty[ni].luminance();
                         cnt += 1;
                     }
@@ -211,7 +248,7 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
                     for dx in -1i32..=1 {
                         let nx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
                         let ni = ny * w + nx;
-                        if buf.obj_id[ni] == id_p {
+                        if buf.obj_id[ni] == id_p && !blocked(idx, ni) {
                             let kw = H3[(dx + 1) as usize] * H3[(dy + 1) as usize];
                             v_est += var_ping[ni] * kw;
                             v_w += kw;
@@ -238,7 +275,7 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
                         if nx < 0 || nx >= w as i32 { continue; }
                         let ni = ny as usize * w + nx as usize;
                         // CAD/Forma part-ID guard: zero color bleed across parts!
-                        if buf.obj_id[ni] != id_p || buf.bypass_denoise[ni] { continue; }
+                        if buf.obj_id[ni] != id_p || buf.bypass_denoise[ni] || blocked(idx, ni) { continue; }
 
                         let hx = if is_3x3 { H3[(kx + 1) as usize] } else { H5[(kx + 2) as usize] };
                         let cq = ping[ni];
@@ -277,6 +314,7 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
             buf.beauty[i] = ping[i] * alb;
         }
     }
+    buf.focus_mask = focus;
 }
 
 /// Sub-texel clamped bilinear RGB fetch at normalized UV `(u, v)` in `[0, 1]^2`.

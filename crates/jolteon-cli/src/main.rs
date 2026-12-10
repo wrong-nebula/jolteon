@@ -625,6 +625,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
         && out_exr.is_none()
         && sheet_kind.is_none()
         && (session.config.width as u64 * session.config.height as u64) > 2_000_000
+        && session.scene.focus.is_none()
     {
         let p = out_png.as_ref().unwrap();
         let bvh = jolteon_bvh::SceneBvh::build(

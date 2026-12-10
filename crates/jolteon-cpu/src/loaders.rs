@@ -851,6 +851,21 @@ fn load_gltf_core<'a>(
         mesh.tri_materials.reserve_exact(est_t);
 
         let mut any_uv = false;
+        // Sculta face provenance (`SCULTA_provenance`): mesh-level records + per-primitive triangle ids.
+        let prov_records: Vec<jolteon_ir::ProvenanceRecord> = mj
+            .get("extensions")
+            .and_then(|e| e.get("SCULTA_provenance"))
+            .and_then(|p| p.get("records"))
+            .and_then(JVal::as_arr)
+            .unwrap_or(&[])
+            .iter()
+            .map(|r| jolteon_ir::ProvenanceRecord {
+                lineage: r.get("lineage").and_then(|v| if let JVal::Num(n) = v { Some(*n as u64) } else { None }).unwrap_or(0),
+                op: r.get("op").and_then(JVal::as_usize).unwrap_or(0) as u32,
+                tags: r.get("tags").and_then(JVal::as_arr).unwrap_or(&[]).iter().filter_map(|t| t.as_str().map(String::from)).collect(),
+            })
+            .collect();
+        let mut tri_prov: Vec<u32> = Vec::new();
         #[inline(always)]
         fn f32_le(s: &[u8], o: usize) -> f32 {
             f32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]])
@@ -922,6 +937,7 @@ fn load_gltf_core<'a>(
                 .and_then(|i| mat_map.get(i).copied())
                 .unwrap_or(0);
 
+            let tri_start = mesh.indices.len();
             if let Some(ia) = prim.get("indices").and_then(|v| v.as_usize()) {
                 if let Some(acc) = accessors.get(ia) {
                     let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
@@ -972,6 +988,34 @@ fn load_gltf_core<'a>(
                     mesh.tri_materials.push(mat_idx);
                 }
             }
+            if !prov_records.is_empty() {
+                let added_t = mesh.indices.len() - tri_start;
+                tri_prov.resize(tri_start, u32::MAX);
+                let ids_acc = prim.get("extensions")
+                    .and_then(|e| e.get("SCULTA_provenance"))
+                    .and_then(|p| p.get("triangles"))
+                    .and_then(JVal::as_usize);
+                let ct = ids_acc.and_then(|a| accessors.get(a)).and_then(|a| a.get("componentType")).and_then(JVal::as_usize);
+                let eb = if ct == Some(5123) { 2 } else { 4 };
+                if let Some((raw, n, stride, _)) = ids_acc.and_then(|a| fetch_accessor_raw(a, eb)) {
+                    let bs: &[u8] = &raw;
+                    for t in 0..n.min(added_t) {
+                        let o = t * stride;
+                        if o + eb > bs.len() { break; }
+                        tri_prov.push(if eb == 2 {
+                            u16::from_le_bytes([bs[o], bs[o + 1]]) as u32
+                        } else {
+                            u32::from_le_bytes([bs[o], bs[o + 1], bs[o + 2], bs[o + 3]])
+                        });
+                    }
+                }
+                tri_prov.resize(mesh.indices.len(), u32::MAX);
+            }
+        }
+        if !prov_records.is_empty() {
+            tri_prov.resize(mesh.indices.len(), u32::MAX);
+            mesh.tri_provenance = tri_prov;
+            mesh.provenance = prov_records;
         }
         if mesh.normals.len() != mesh.positions.len() { mesh.normals.clear(); }
         if mesh.tangents.len() != mesh.positions.len() { mesh.tangents.clear(); }

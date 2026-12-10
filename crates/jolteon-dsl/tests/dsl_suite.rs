@@ -464,3 +464,29 @@ fn test_phase4_collimated_speckle_softbox_flags_and_dark_field_strict_oracle() {
     assert!((biased_mat.detail.wear_bias[1] + 0.75).abs() < 1e-5);
     assert!((biased_mat.detail.wear_bias[2] - 0.65).abs() < 1e-5);
 }
+
+#[test]
+fn focus_sets_and_clears_the_question_focus() {
+    let mut sess = Session::new();
+    let ok = |sess: &mut Session, code: &str| {
+        let r = sess.eval(code, false);
+        assert!(r.ok, "{code}: {}", r.summary);
+    };
+    ok(&mut sess, r#"focus(parts="base, pin", tags="top", lineage=(3, 7), context_spp=2, dilate=0)"#);
+    let f = sess.scene.focus.clone().expect("focus set");
+    assert_eq!(f.parts, vec!["base".to_string(), "pin".to_string()]);
+    assert_eq!(f.tags, vec!["top".to_string()]);
+    assert_eq!(f.lineages, vec![3, 7]);
+    assert_eq!((f.context_spp, f.dilate), (2, 0));
+
+    ok(&mut sess, r#"focus(parts="pin")"#);
+    let f = sess.scene.focus.clone().expect("focus set");
+    assert_eq!((f.context_spp, f.dilate), (4, 1), "defaults");
+
+    ok(&mut sess, "focus(off)");
+    assert!(sess.scene.focus.is_none());
+
+    assert!(!sess.eval("focus(context_spp=2)", false).ok, "a focus needs a selector");
+    ok(&mut sess, r#"render(engine="pt", spp=8, adaptive=0)"#);
+    assert_eq!(sess.config.adaptive_threshold, 0.0);
+}
