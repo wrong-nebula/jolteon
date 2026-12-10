@@ -1985,6 +1985,192 @@ mod tests {
     }
 
     #[test]
+    fn gpu_surface_program_matches_cpu_veined_ceramic() {
+        use jolteon_ir::DenoiseMode;
+        let Some(ctx) = test_gpu_context() else {
+            return;
+        };
+        let veined_src = include_str!("../../../examples/veined_ceramic.surface");
+        let checker_src = "\
+            cell = floor(x(uv) * 4) + floor(y(uv) * 4);\n\
+            checker = abs(fract(cell * 0.5) * 2);\n\
+            base = mix(rgb(0.18, 0.20, 0.24), rgb(0.72, 0.68, 0.60), checker);\n\
+            metallic = 0.1 + 0.6 * checker;\n\
+            emission = rgb(0.02, 0.04, 0.06) * checker;\n";
+
+        let mut scene = make_test_scene();
+        let floor_mat = scene.objects[0].material_override.unwrap() as usize;
+        let ceramic_mat = scene.objects[1].material_override.unwrap() as usize;
+        let ceramic_id = scene.objects[1].id;
+        scene.materials[ceramic_mat] = Material::preset("ceramic");
+        scene.materials[floor_mat].svm =
+            jolteon_ir::shader::compile(checker_src).expect("compile checker surface");
+        scene.materials[ceramic_mat].svm =
+            jolteon_ir::shader::compile(veined_src).expect("compile veined_ceramic.surface");
+
+        let cfg = RenderConfig {
+            width: 128,
+            height: 128,
+            engine: RenderEngineKind::Path,
+            spp: 32,
+            max_bounces: 6,
+            denoise: DenoiseMode::Off,
+            bloom_strength: 0.0,
+            adaptive_threshold: 0.0,
+            ..RenderConfig::default()
+        };
+        let gpu_pt = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU path render");
+        assert!(
+            gpu_pt.audit.strict_pass,
+            "GPU path strict failed: {:?}",
+            gpu_pt.audit.failures
+        );
+        let cpu_pt = jolteon_cpu::render_scene(&scene, &cfg);
+
+        // Compare GPU vs CPU over pixels hitting the procedural ceramic sphere.
+        let mut count = 0usize;
+        let mut gpu_alb_sum = Vec3::ZERO;
+        let mut cpu_alb_sum = Vec3::ZERO;
+        let mut alb_l1_sum = 0.0f64;
+        let mut gpu_lum_sum = 0.0f64;
+        let mut cpu_lum_sum = 0.0f64;
+        let mut gpu_alb_min = f32::INFINITY;
+        let mut gpu_alb_max = f32::NEG_INFINITY;
+        for i in 0..gpu_pt.buffers.obj_id.len() {
+            if gpu_pt.buffers.obj_id[i] == ceramic_id && cpu_pt.buffers.obj_id[i] == ceramic_id {
+                count += 1;
+                let ga = gpu_pt.buffers.albedo[i];
+                let ca = cpu_pt.buffers.albedo[i];
+                gpu_alb_sum += ga;
+                cpu_alb_sum += ca;
+                let d = (ga - ca).abs();
+                alb_l1_sum += (d.x + d.y + d.z) as f64 / 3.0;
+                gpu_alb_min = gpu_alb_min.min(ga.x);
+                gpu_alb_max = gpu_alb_max.max(ga.x);
+                gpu_lum_sum += gpu_pt.buffers.beauty[i].luminance() as f64;
+                cpu_lum_sum += cpu_pt.buffers.beauty[i].luminance() as f64;
+            }
+        }
+        assert!(
+            count > 500,
+            "ceramic sphere must cover >500 px, got {count}"
+        );
+        let n = count as f32;
+        let gpu_alb_mean = gpu_alb_sum * (1.0 / n);
+        let cpu_alb_mean = cpu_alb_sum * (1.0 / n);
+        let alb_diff = (gpu_alb_mean - cpu_alb_mean).abs().max_elem();
+        let alb_px_l1 = alb_l1_sum / count as f64;
+        let gpu_lum = gpu_lum_sum / count as f64;
+        let cpu_lum = cpu_lum_sum / count as f64;
+        let lum_rel = (gpu_lum - cpu_lum).abs() / cpu_lum.max(1e-6);
+
+        let mut l1_sum = 0.0f64;
+        let px_n = (cfg.width * cfg.height) as usize;
+        for i in 0..px_n {
+            for c in 0..3 {
+                let a = gpu_pt.rgba8[i * 4 + c] as f64 / 255.0;
+                let b = cpu_pt.rgba8[i * 4 + c] as f64 / 255.0;
+                l1_sum += (a - b).abs();
+            }
+        }
+        let mean_l1 = l1_sum / (px_n * 3) as f64;
+        eprintln!(
+            "GPU surface program [{}]: ceramic px={count}, alb_range=[{gpu_alb_min:.3},{gpu_alb_max:.3}], \
+             alb_diff={alb_diff:.5}, alb_px_L1={alb_px_l1:.5}, lum gpu={gpu_lum:.4} vs cpu={cpu_lum:.4} ({:.2}%), mean_L1={mean_l1:.4}",
+            ctx.device_name(),
+            lum_rel * 100.0
+        );
+        assert!(
+            gpu_alb_max - gpu_alb_min > 0.4,
+            "veined ceramic program must produce strong procedural contrast, got [{gpu_alb_min:.3}, {gpu_alb_max:.3}]"
+        );
+        assert!(
+            alb_diff < 0.002 && alb_px_l1 < 0.002,
+            "GPU ceramic albedo disagrees with CPU (mean diff={alb_diff:.5}, px_L1={alb_px_l1:.5})"
+        );
+        assert!(
+            mean_l1 < 0.06,
+            "GPU vs CPU surface-program frame mean_L1={mean_l1:.4} exceeds 0.06"
+        );
+
+        // Also confirm a coat-free dielectric procedural program (noise + rough + emission)
+        // matches CPU beauty luminance tightly (< 5%), proving non-albedo outputs drive GPU BSDF.
+        let mut no_coat = scene.clone();
+        no_coat.materials[floor_mat].svm.clear();
+        no_coat.materials[ceramic_mat] = Material::from_pbr("dielectric", OpenPbrParams::default());
+        no_coat.materials[ceramic_mat].svm = jolteon_ir::shader::compile(
+            "g = noise(pos * 6);\n\
+             v = abs(sin(x(pos) * 20 + g * 8));\n\
+             base = mix(rgb(0.08, 0.14, 0.20), rgb(0.75, 0.80, 0.70), v * v);\n\
+             rough = 0.25 + g * 0.45;\n\
+             emission = rgb(0.05, 0.03, 0.01) * v;\n",
+        )
+        .expect("compile coat-free surface");
+        let gpu_nc = render_scene_gpu(&ctx, &no_coat, &cfg).expect("GPU no-coat path render");
+        let cpu_nc = jolteon_cpu::render_scene(&no_coat, &cfg);
+        let (mut nc_g, mut nc_c, mut nc_n) = (0.0f64, 0.0f64, 0usize);
+        for i in 0..gpu_nc.buffers.obj_id.len() {
+            if gpu_nc.buffers.obj_id[i] == ceramic_id && cpu_nc.buffers.obj_id[i] == ceramic_id {
+                nc_g += gpu_nc.buffers.beauty[i].luminance() as f64;
+                nc_c += cpu_nc.buffers.beauty[i].luminance() as f64;
+                nc_n += 1;
+            }
+        }
+        assert!(nc_n > 500);
+        let nc_rel = ((nc_g - nc_c) / nc_c.max(1e-6)).abs();
+        eprintln!(
+            "GPU coat-free surface program [{}]: lum gpu={:.4} vs cpu={:.4} ({:.2}%)",
+            ctx.device_name(),
+            nc_g / nc_n as f64,
+            nc_c / nc_n as f64,
+            nc_rel * 100.0
+        );
+        assert!(
+            nc_rel < 0.05,
+            "GPU coat-free procedural luminance disagrees with CPU by {:.2}%",
+            nc_rel * 100.0
+        );
+
+        // Also confirm kernel_realtime executes shade_program identically per pixel
+        // (compare against spp=1 CPU which shoots the same (0.5, 0.5) pixel-center ray).
+        let rt_cfg = RenderConfig {
+            engine: RenderEngineKind::Realtime,
+            spp: 1,
+            ..cfg
+        };
+        let cpu_1spp = jolteon_cpu::render_scene(&scene, &RenderConfig { spp: 1, ..cfg });
+        let gpu_rt = render_scene_gpu(&ctx, &scene, &rt_cfg).expect("GPU realtime render");
+        let mut rt_count = 0usize;
+        let mut rt_alb_l1 = 0.0f64;
+        let mut rt_min = f32::INFINITY;
+        let mut rt_max = f32::NEG_INFINITY;
+        for i in 0..gpu_rt.buffers.obj_id.len() {
+            if gpu_rt.buffers.obj_id[i] == ceramic_id && cpu_1spp.buffers.obj_id[i] == ceramic_id {
+                rt_count += 1;
+                let a = gpu_rt.buffers.albedo[i];
+                let d = (a - cpu_1spp.buffers.albedo[i]).abs();
+                rt_alb_l1 += (d.x + d.y + d.z) as f64 / 3.0;
+                rt_min = rt_min.min(a.x);
+                rt_max = rt_max.max(a.x);
+            }
+        }
+        assert!(rt_count > 500);
+        rt_alb_l1 /= rt_count as f64;
+        eprintln!(
+            "GPU realtime surface program [{}]: ceramic px={rt_count}, alb_range=[{rt_min:.3},{rt_max:.3}], alb_px_L1={rt_alb_l1:.5}",
+            ctx.device_name()
+        );
+        assert!(
+            rt_max - rt_min > 0.4,
+            "realtime veined ceramic must show procedural contrast, got [{rt_min:.3}, {rt_max:.3}]"
+        );
+        assert!(
+            rt_alb_l1 < 0.002,
+            "realtime ceramic albedo px_L1={rt_alb_l1:.5} disagrees with CPU"
+        );
+    }
+
+    #[test]
     fn gpu_scene_packing_and_render_parity() {
         let scene = make_test_scene();
         let env = BakedEnv::build(&scene.env);
