@@ -10,11 +10,11 @@ use crate::bsdf::{
     eval_bsdf, eval_bsdf_pdf, intersect_closest_alpha, passes_alpha_mask, sample_bsdf, SurfacePoint,
 };
 use crate::env::BakedEnv;
-use crate::postfx::RenderBuffers;
+use crate::postfx::{FocusReport, RenderBuffers};
 use crate::sampler::{concentric_disk, morton2d, parallel_for_chunks, ZSobolSampler};
 use jolteon_bvh::SceneBvh;
 use jolteon_ir::{
-    Camera, CameraProjection, Light, LightKind, Ray, RenderConfig, Scene, Vec2, Vec3,
+    Camera, CameraProjection, FocusSpec, Light, LightKind, Ray, RenderConfig, Scene, Vec2, Vec3,
     LOBE_ALPHA_MASK, LOBE_EMISSION, LOBE_TRANSMISSION, PI, TAU,
 };
 
@@ -310,13 +310,23 @@ pub(crate) fn trace_shadow_transmittance(
     bvh: &SceneBvh,
     has_transmissive: bool,
     has_alpha_mask: bool,
+    probe: Option<&FocusProbe>,
     origin: Vec3,
     dir: Vec3,
     max_t: f32,
 ) -> Vec3 {
     if !has_transmissive && !has_alpha_mask {
         let ray = Ray::new(origin, dir, 1e-4, max_t - 1e-4);
-        return if bvh.intersect_occluded(&ray) { Vec3::ZERO } else { Vec3::ONE };
+        let occluded = bvh.intersect_occluded(&ray);
+        if occluded {
+            // Only the probe asks which triangle blocked the light; the result is unchanged.
+            if let Some(p) = probe.filter(|p| !p.lit.get()) {
+                if let Some(h) = bvh.intersect_closest(&ray) {
+                    p.note(h.tri_idx, 1);
+                }
+            }
+        }
+        return if occluded { Vec3::ZERO } else { Vec3::ONE };
     }
     let mut o = origin;
     let mut rem = max_t;
@@ -326,6 +336,9 @@ pub(crate) fn trace_shadow_transmittance(
         let Some(hit) = bvh.intersect_closest(&ray) else {
             return trans;
         };
+        if let Some(p) = probe {
+            p.note(hit.tri_idx, 1);
+        }
         let tri = &bvh.tris[hit.tri_idx as usize];
         if !scene.objects[tri.obj_idx as usize].casts_shadow || (has_alpha_mask && !passes_alpha_mask(scene, tri, hit.u, hit.v)) {
             o = ray.at(hit.t) + dir * 2e-4;
@@ -442,7 +455,7 @@ impl<'a> RadianceProbe<'a> {
         let (mut e_energy, mut sh_hits, mut sh_tests) = (0.0f64, 0u64, 0u64);
         let (rad, _, _) = trace_path(
             self.scene, self.bvh, self.env, &self.light_sampler, self.has_transmissive, self.has_alpha_mask,
-            ray, &mut sampler, self.cfg, MisMode::FullMis, &mut l_energy, &mut e_energy, &mut sh_hits, &mut sh_tests,
+            ray, &mut sampler, self.cfg, MisMode::FullMis, &mut l_energy, &mut e_energy, &mut sh_hits, &mut sh_tests, None,
         );
         if rad.is_finite() { rad.max(Vec3::ZERO) } else { Vec3::ZERO }
     }
@@ -456,6 +469,9 @@ pub fn render_path_cycles_with_mode(
     cfg: &RenderConfig,
     mis_mode: MisMode,
 ) -> RenderBuffers {
+    if let Some(spec) = scene.focus.as_ref().filter(|f| f.context_spp < cfg.spp.max(1)) {
+        return render_path_cycles_focused(scene, bvh, env, cfg, mis_mode, spec);
+    }
     let w = cfg.width as usize;
     let h = cfg.height as usize;
     let aspect = w as f32 / h.max(1) as f32;
@@ -546,7 +562,7 @@ pub fn render_path_cycles_with_mode(
 
                     let (rad, alpha, primary_info) = trace_path(
                         scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, ray, &mut sampler, cfg, mis_mode,
-                        &mut l_energy, &mut e_energy, &mut sh_hits, &mut sh_tests,
+                        &mut l_energy, &mut e_energy, &mut sh_hits, &mut sh_tests, None,
                     );
 
                     if s == 0 {
@@ -597,6 +613,255 @@ pub fn render_path_cycles_with_mode(
         buf.converged_pct = 100.0 * (total_conv as f32 / all_errs.len() as f32);
     }
 
+    buf
+}
+
+/// Records whether a path touched a focus triangle. Tracing reads the mask but never changes a
+/// sample because of it, so a probed sample is bit-identical to an unprobed one.
+///
+/// `seen` is set when the camera ray hits the focus; `lit` when the first bounce hits it or it
+/// blocks a direct-light shadow ray (reflections, colour bleeding and cast shadows). Deeper bounces
+/// are ignored: they rarely change what a critic sees, and they would flag scattered pixels.
+pub(crate) struct FocusProbe<'a> {
+    mask: &'a [bool],
+    seen: std::cell::Cell<bool>,
+    lit: std::cell::Cell<bool>,
+}
+
+impl FocusProbe<'_> {
+    #[inline(always)]
+    fn hits(&self, tri_idx: u32) -> bool {
+        self.mask.get(tri_idx as usize).copied().unwrap_or(false)
+    }
+
+    #[inline(always)]
+    fn note(&self, tri_idx: u32, bounce: u32) {
+        if self.hits(tri_idx) {
+            if bounce == 0 { self.seen.set(true) } else { self.lit.set(true) }
+        }
+    }
+
+    #[inline(always)]
+    fn done(&self) -> bool {
+        self.seen.get() && self.lit.get()
+    }
+}
+
+/// Per-BVH-triangle focus mask for `spec`.
+pub fn build_focus_mask(scene: &Scene, bvh: &SceneBvh, spec: &FocusSpec) -> Vec<bool> {
+    bvh.tris
+        .iter()
+        .map(|t| {
+            let obj = &scene.objects[t.obj_idx as usize];
+            spec.selects(&obj.name, &scene.meshes[obj.mesh_idx], t.local_tri_idx as usize)
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct FocusPixel {
+    samples: PixelSamples,
+    alpha_acc: f32,
+    stopped: bool,
+    seen: bool,
+    lit: bool,
+}
+
+/// Question-focused Cycles-Lite path tracing.
+///
+/// Every pixel takes samples `0..context_spp` with a [`FocusProbe`]. Pixels that saw the focus are
+/// dilated by `spec.dilate` (silhouette edges); pixels it lit or shadowed are added as they are.
+/// Only those pixels continue with samples `context_spp..spp`. Samples are seeded by (pixel,
+/// sample index, seed, total spp), so focus pixels match a uniform `spp` render bit for bit (before
+/// denoising) and the rest hold the first `context_spp` samples of the same sequence.
+fn render_path_cycles_focused(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    env: &BakedEnv,
+    cfg: &RenderConfig,
+    mis_mode: MisMode,
+    spec: &FocusSpec,
+) -> RenderBuffers {
+    use std::sync::Mutex;
+    let w = cfg.width as usize;
+    let h = cfg.height as usize;
+    let n = w * h;
+    let aspect = w as f32 / h.max(1) as f32;
+    let mut buf = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
+    let (cam_r, cam_u, cam_f) = scene.camera.basis();
+    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
+    let half_w = half_h * aspect;
+
+    let spp = cfg.spp.max(1);
+    let context_spp = spec.context_spp.clamp(1, spp);
+    let log2_spp = (spp.next_power_of_two().trailing_zeros()).min(12);
+    let has_aperture = scene.camera.aperture_radius() > 0.0;
+    let first_checkpoint = if has_aperture { 16 } else { 8 };
+    let light_sampler = LightSampler::build(&scene.lights);
+    let has_transmissive = scene
+        .materials
+        .iter()
+        .any(|m| (m.pbr.flags & LOBE_TRANSMISSION) != 0 && m.pbr.transmission_weight > 0.3);
+    let has_alpha_mask = scene
+        .materials
+        .iter()
+        .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0) || scene.objects.iter().any(|o| !o.casts_shadow);
+    let mask = build_focus_mask(scene, bvh, spec);
+    let focus_tris = mask.iter().filter(|&&m| m).count() as u32;
+
+    let mut pixels: Vec<FocusPixel> = (0..n).map(|_| FocusPixel::default()).collect();
+    let px_ptr = pixels.as_mut_ptr() as usize;
+    let albedo_ptr = buf.albedo.as_mut_ptr() as usize;
+    let normal_ptr = buf.normal.as_mut_ptr() as usize;
+    let depth_ptr = buf.depth.as_mut_ptr() as usize;
+    let obj_ptr = buf.obj_id.as_mut_ptr() as usize;
+    let rough_ptr = buf.roughness.as_mut_ptr() as usize;
+    let bypass_ptr = buf.bypass_denoise.as_mut_ptr() as usize;
+    let stats = Mutex::new((vec![0.0f64; scene.lights.len()], 0.0f64, 0u64, 0u64));
+
+    // Run samples `range` for pixel `i`; the probe is only passed while it can still learn something.
+    let run = |i: usize, range: std::ops::Range<u32>, probing: bool, l_e: &mut [f64], e_e: &mut f64, sh_h: &mut u64, sh_t: &mut u64| {
+        // SAFETY: every pixel index is visited by exactly one worker per pass.
+        let px_state = unsafe { &mut *(px_ptr as *mut FocusPixel).add(i) };
+        let (px, py) = (i % w, i / w);
+        let probe = FocusProbe { mask: &mask, seen: std::cell::Cell::new(false), lit: std::cell::Cell::new(false) };
+        for s in range {
+            let mut sampler = ZSobolSampler::new(px as u32, py as u32, s, log2_spp, cfg.seed);
+            let u_pix = if spp == 1 { Vec2::new(0.5, 0.5) } else { sampler.next_2d() };
+            let u_lens = sampler.lens_sample(has_aperture);
+            let ray = generate_camera_ray(
+                &scene.camera, px as u32, py as u32, cfg.width, cfg.height,
+                u_pix, u_lens, cam_r, cam_u, cam_f, half_w, half_h,
+            );
+            let probe_ref = (probing && !probe.done()).then_some(&probe);
+            let (rad, alpha, primary_info) = trace_path(
+                scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, ray, &mut sampler, cfg, mis_mode,
+                l_e, e_e, sh_h, sh_t, probe_ref,
+            );
+            if s == 0 {
+                if let Some((alb, nrm, dep, oid, rgh, bypass)) = primary_info {
+                    // SAFETY: as above, pixel `i` belongs to this worker.
+                    unsafe {
+                        *(albedo_ptr as *mut Vec3).add(i) = alb;
+                        *(normal_ptr as *mut Vec3).add(i) = nrm;
+                        *(depth_ptr as *mut f32).add(i) = dep;
+                        *(obj_ptr as *mut u32).add(i) = oid;
+                        *(rough_ptr as *mut f32).add(i) = rgh;
+                        *(bypass_ptr as *mut bool).add(i) = bypass;
+                    }
+                }
+            }
+            let clean_rad = if rad.is_finite() { rad.max(Vec3::ZERO) } else { Vec3::ZERO };
+            px_state.samples.add(clean_rad, primary_info.is_some());
+            px_state.alpha_acc += alpha;
+            if px_state.samples.can_stop(cfg.adaptive_threshold, first_checkpoint) {
+                px_state.stopped = true;
+                break;
+            }
+        }
+        px_state.seen |= probe.seen.get();
+        px_state.lit |= probe.lit.get();
+    };
+
+    // Pass 1: context samples everywhere, with the probe.
+    const ROWS_PER_JOB: usize = 1;
+    parallel_for_chunks(h.div_ceil(ROWS_PER_JOB), |job| {
+        let (mut l_e, mut e_e, mut sh_h, mut sh_t) = (vec![0.0f64; scene.lights.len()], 0.0f64, 0u64, 0u64);
+        for py in job * ROWS_PER_JOB..((job + 1) * ROWS_PER_JOB).min(h) {
+            for px in 0..w {
+                run(py * w + px, 0..context_spp, true, &mut l_e, &mut e_e, &mut sh_h, &mut sh_t);
+            }
+        }
+        let mut st = stats.lock().unwrap();
+        for (a, b) in st.0.iter_mut().zip(&l_e) { *a += b; }
+        st.1 += e_e; st.2 += sh_h; st.3 += sh_t;
+    });
+
+    // Grow the pixels that saw the focus by `dilate` (square neighbourhood, separable), to catch
+    // silhouette edges the context samples missed; then add the pixels it lights or shadows.
+    let touched: Vec<bool> = pixels.iter().map(|p| p.seen).collect();
+    let touched_pixels = pixels.iter().filter(|p| p.seen || p.lit).count() as u32;
+    let r = spec.dilate as usize;
+    let mut row_grown = touched.clone();
+    if r > 0 {
+        for y in 0..h {
+            for x in 0..w {
+                if touched[y * w + x] {
+                    for xx in x.saturating_sub(r)..=(x + r).min(w - 1) { row_grown[y * w + xx] = true; }
+                }
+            }
+        }
+    }
+    let mut grown = row_grown.clone();
+    if r > 0 {
+        for y in 0..h {
+            for x in 0..w {
+                if row_grown[y * w + x] {
+                    for yy in y.saturating_sub(r)..=(y + r).min(h - 1) { grown[yy * w + x] = true; }
+                }
+            }
+        }
+    }
+    for (g, p) in grown.iter_mut().zip(&pixels) {
+        *g |= p.lit;
+    }
+    buf.focus_mask = pixels
+        .iter()
+        .zip(&grown)
+        .map(|(p, &g)| {
+            let mut m = 0;
+            if p.seen { m |= crate::postfx::FOCUS_SEEN; }
+            if p.lit { m |= crate::postfx::FOCUS_LIT; }
+            if g && m == 0 { m |= crate::postfx::FOCUS_GROWN; }
+            m
+        })
+        .collect();
+    let focus_list: Vec<usize> = (0..n).filter(|&i| grown[i] && !pixels[i].stopped).collect();
+
+    // Pass 2: the remaining samples, only where the focus was seen.
+    parallel_for_chunks(focus_list.len().div_ceil(64), |job| {
+        let (mut l_e, mut e_e, mut sh_h, mut sh_t) = (vec![0.0f64; scene.lights.len()], 0.0f64, 0u64, 0u64);
+        for &i in &focus_list[job * 64..((job + 1) * 64).min(focus_list.len())] {
+            run(i, context_spp..spp, false, &mut l_e, &mut e_e, &mut sh_h, &mut sh_t);
+        }
+        let mut st = stats.lock().unwrap();
+        for (a, b) in st.0.iter_mut().zip(&l_e) { *a += b; }
+        st.1 += e_e; st.2 += sh_h; st.3 += sh_t;
+    });
+
+    let (le, ee, sh, stt) = stats.into_inner().unwrap();
+    for (a, b) in buf.light_energy.iter_mut().zip(le) { *a += b as f32; }
+    buf.env_energy += ee as f32;
+    buf.shadow_hits += sh;
+    buf.shadow_tests += stt;
+
+    let mut errs = Vec::with_capacity(n);
+    let mut conv = 0u64;
+    let mut samples_taken = 0u64;
+    for (i, p) in pixels.iter().enumerate() {
+        buf.beauty[i] = p.samples.mean;
+        buf.alpha[i] = (p.alpha_acc / p.samples.count.max(1) as f32).clamp(0.0, 1.0);
+        buf.variance[i] = p.samples.variance_of_mean(p.samples.luminance_m2);
+        samples_taken += p.samples.count as u64;
+        let err = p.samples.relative_error();
+        if cfg.adaptive_threshold <= 0.0 || err.is_some_and(|e| e < cfg.adaptive_threshold) {
+            conv += 1;
+        }
+        errs.push(err.unwrap_or(1.0));
+    }
+    if !errs.is_empty() {
+        errs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        buf.noise_p95 = errs[((errs.len() - 1) as f32 * 0.95) as usize];
+        buf.converged_pct = 100.0 * (conv as f32 / errs.len() as f32);
+    }
+    buf.focus = Some(FocusReport {
+        focus_tris,
+        touched_pixels,
+        focus_pixels: grown.iter().filter(|&&g| g).count() as u32,
+        total_pixels: n as u32,
+        samples: samples_taken,
+        uniform_samples: n as u64 * spp as u64,
+    });
     buf
 }
 
@@ -674,7 +939,7 @@ pub(crate) fn render_path_cycles_band(
                 );
                 let (rad, alpha, primary_info) = trace_path(
                     scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, ray, &mut sampler, cfg, MisMode::FullMis,
-                    &mut l_e, &mut e_e, &mut sh_h, &mut sh_t,
+                    &mut l_e, &mut e_e, &mut sh_h, &mut sh_t, None,
                 );
                 if s == 0 {
                     if let Some((_, _, _, id, _, _)) = primary_info {
@@ -723,12 +988,13 @@ fn trace_path(
     e_energy: &mut f64,
     sh_hits: &mut u64,
     sh_tests: &mut u64,
+    probe: Option<&FocusProbe>,
 ) -> (Vec3, f32, Option<(Vec3, Vec3, f32, u32, f32, bool)>) {
     let start = *sampler;
     let mut dispersive_hit = false;
     let mut trace_band = |band, sampler: &mut ZSobolSampler, hit: &mut bool| {
         trace_path_band(scene, bvh, env, light_sampler, has_transmissive, has_alpha_mask,
-            ray, sampler, cfg, mis_mode, l_energy, e_energy, sh_hits, sh_tests, band, hit)
+            ray, sampler, cfg, mis_mode, l_energy, e_energy, sh_hits, sh_tests, band, hit, probe)
     };
     let (base, alpha, primary) = trace_band(0, sampler, &mut dispersive_hit);
     let mut rgb = base;
@@ -760,6 +1026,7 @@ fn trace_path_band(
     sh_tests: &mut u64,
     band: usize,
     dispersive_hit: &mut bool,
+    probe: Option<&FocusProbe>,
 ) -> (Vec3, f32, Option<(Vec3, Vec3, f32, u32, f32, bool)>) {
     let mut radiance = Vec3::ZERO;
     let mut throughput = Vec3::ONE;
@@ -825,7 +1092,7 @@ fn trace_path_band(
                                     let p_src = (ls.pdf * l_prob).max(1e-8);
                                     let unocc = v_thru * ls.radiance * (phase / p_src);
                                     if unocc.max_elem() > 1e-6 {
-                                        let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, p_vol, ls.wi, ls.dist);
+                                        let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, probe.filter(|_| bounce == 0), p_vol, ls.wi, ls.dist);
                                         if tr.max_elem() > 1e-4 {
                                             let v_tr = (-scene.volume.optical_depth(p_vol, ls.wi, ls.dist.min(vol_max_d))).exp();
                                             let c = clamp_indirect(unocc * tr * v_tr, 0);
@@ -841,7 +1108,7 @@ fn trace_path_band(
                                 let phase = jolteon_ir::WorldVolume::eval_hg(ray.dir.dot(wi_e), vol_g);
                                 let unocc = v_thru * env_rad * (phase / env_pdf.max(1e-8));
                                 if unocc.max_elem() > 1e-6 {
-                                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, p_vol, wi_e, 1e6);
+                                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, probe.filter(|_| bounce == 0), p_vol, wi_e, 1e6);
                                     if tr.max_elem() > 1e-4 {
                                         let v_tr = (-scene.volume.optical_depth(p_vol, wi_e, vol_max_d)).exp();
                                         let c = clamp_indirect(unocc * tr * v_tr, 0);
@@ -870,7 +1137,7 @@ fn trace_path_band(
                             let p_src = (ls.pdf * l_prob).max(1e-8);
                             let unocc = throughput * ls.radiance * (phase / p_src);
                             if unocc.max_elem() > 1e-6 {
-                                let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, p_vol, ls.wi, ls.dist);
+                                let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, probe.filter(|_| bounce == 0), p_vol, ls.wi, ls.dist);
                                 if tr.max_elem() > 1e-4 {
                                     let v_tr = (-scene.volume.optical_depth(p_vol, ls.wi, ls.dist.min(vol_max_d))).exp();
                                     let w_mis = if ls.is_delta || mis_mode == MisMode::NeeOnly {
@@ -892,7 +1159,7 @@ fn trace_path_band(
                         let phase = jolteon_ir::WorldVolume::eval_hg(ray.dir.dot(wi_e), vol_g);
                         let unocc = throughput * env_rad * (phase / env_pdf.max(1e-8));
                         if unocc.max_elem() > 1e-6 {
-                            let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, p_vol, wi_e, 1e6);
+                            let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, probe.filter(|_| bounce == 0), p_vol, wi_e, 1e6);
                             if tr.max_elem() > 1e-4 {
                                 let v_tr = (-scene.volume.optical_depth(p_vol, wi_e, vol_max_d)).exp();
                                 let w_mis = if mis_mode == MisMode::NeeOnly {
@@ -978,6 +1245,9 @@ fn trace_path_band(
             return (radiance, alpha, primary_info);
         };
 
+        if let Some(p) = probe.filter(|_| bounce <= 1) {
+            p.note(hit.tri_idx, bounce);
+        }
         let tri = &bvh.tris[hit.tri_idx as usize];
         let pos = ray.at(hit.t);
         let (interp_n, uv, tan) = tri.interp_shading(scene, hit.u, hit.v);
@@ -1026,7 +1296,7 @@ fn trace_path_band(
                         if ndl > 0.0 {
                             let c = ls.radiance * (ndl / (ls.pdf * l_prob));
                             l_unocc += c;
-                            let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, pos + sp.geom_n * 1e-4, ls.wi, ls.dist);
+                            let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, probe.filter(|_| bounce == 0), pos + sp.geom_n * 1e-4, ls.wi, ls.dist);
                             l_occ += c * tr;
                         }
                     }
@@ -1036,7 +1306,7 @@ fn trace_path_band(
                 if ndl_e > 0.0 {
                     let c = er * (ndl_e / ep);
                     l_unocc += c;
-                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, pos + sp.geom_n * 1e-4, ed, 1e6);
+                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, probe.filter(|_| bounce == 0), pos + sp.geom_n * 1e-4, ed, 1e6);
                     l_occ += c * tr;
                 }
                 let ratio = (l_occ.luminance() / l_unocc.luminance().max(1e-5)).clamp(0.0, 1.0);
@@ -1110,7 +1380,7 @@ fn trace_path_band(
                 if unocc.max_elem() > 1e-6 {
                     *sh_tests += 1;
                     let (sh_origin, sh_glass) = nee_shadow(ls.wi);
-                    let tr = trace_shadow_transmittance(scene, bvh, sh_glass, has_alpha_mask, sh_origin, ls.wi, ls.dist);
+                    let tr = trace_shadow_transmittance(scene, bvh, sh_glass, has_alpha_mask, probe.filter(|_| bounce == 0), sh_origin, ls.wi, ls.dist);
                     if tr.max_elem() > 1e-4 {
                         let v_tr = if vol_active {
                             (-scene.volume.optical_depth(sh_origin, ls.wi, ls.dist.min(vol_max_d))).exp()
@@ -1144,7 +1414,7 @@ fn trace_path_band(
                 let unocc = throughput * f * env_rad * (ndl.abs() / env_pdf);
                 if unocc.max_elem() > 1e-6 {
                     let (sh_origin, sh_glass) = nee_shadow(wi_e);
-                    let tr = trace_shadow_transmittance(scene, bvh, sh_glass, has_alpha_mask, sh_origin, wi_e, 1e6);
+                    let tr = trace_shadow_transmittance(scene, bvh, sh_glass, has_alpha_mask, probe.filter(|_| bounce == 0), sh_origin, wi_e, 1e6);
                     if tr.max_elem() > 1e-4 {
                         let v_tr = if vol_active {
                             (-scene.volume.optical_depth(sh_origin, wi_e, vol_max_d)).exp()
