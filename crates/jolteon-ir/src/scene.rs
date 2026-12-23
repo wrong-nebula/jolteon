@@ -1385,6 +1385,8 @@ pub struct RenderConfig {
     pub indirect_clamp: f32,
     /// Secondary-bounce glossy roughness clamping (Filter Glossy; `false` for unbiased verification).
     pub filter_glossy: bool,
+    /// Moments averaged per frame when the scene has shutter motion (`1..=64`).
+    pub motion_steps: u32,
 }
 
 impl Default for RenderConfig {
@@ -1421,6 +1423,7 @@ impl Default for RenderConfig {
             allow_crop: false,
             indirect_clamp: 10.0,
             filter_glossy: true,
+            motion_steps: crate::motion::DEFAULT_MOTION_STEPS,
         }
     }
 }
@@ -1525,6 +1528,8 @@ pub struct Scene {
     pub preflight_errors: Vec<String>,
     /// Question-focused path tracing (`focus(...)`); `None` renders every pixel uniformly.
     pub focus: Option<FocusSpec>,
+    /// Movement while the shutter is open (`motion(...)`); `None` renders a frozen instant.
+    pub motion: Option<crate::motion::ShutterMotion>,
 }
 
 impl Default for Scene {
@@ -1548,6 +1553,7 @@ impl Default for Scene {
             warnings: Vec::new(),
             preflight_errors: Vec::new(),
             focus: None,
+            motion: None,
         }
     }
 }

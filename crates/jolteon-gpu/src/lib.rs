@@ -764,6 +764,24 @@ mod imp {
         scene: &Scene,
         cfg: &RenderConfig,
     ) -> Result<RenderOutput, String> {
+        if jolteon_cpu::motion::wants_shutter(scene, cfg) {
+            let mut out = jolteon_cpu::motion::render_shutter(scene, cfg, |moment, c| {
+                render_still_gpu(ctx, moment, c, false).map(|still| still.buffers)
+            })?;
+            let suffix = if cfg.engine == RenderEngineKind::Path && cfg.denoise != DenoiseMode::Off { "+rr" } else { "" };
+            out.summary = out.summary.replacen(" cpu:", &format!(" {BACKEND_NAME}({}{suffix}):", ctx.device_name()), 1);
+            return Ok(out);
+        }
+        render_still_gpu(ctx, scene, cfg, true)
+    }
+
+    /// One frozen instant. `finish = false` stops at denoised linear buffers (no glare, tone mapping or audit).
+    fn render_still_gpu(
+        ctx: &GpuContext,
+        scene: &Scene,
+        cfg: &RenderConfig,
+        finish: bool,
+    ) -> Result<RenderOutput, String> {
         let pixel_count = pixel_count(cfg.width, cfg.height)?;
         let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
         let t0 = Instant::now();
@@ -1416,6 +1434,9 @@ mod imp {
         if cfg.engine == RenderEngineKind::Path && !gpu_rr_applied {
             postfx::denoise_atrous(&mut buffers, cfg.denoise);
         }
+        if !finish {
+            return Ok(RenderOutput { buffers, rgba8: Vec::new(), audit: Default::default(), summary: String::new() });
+        }
         if (cfg.bloom_strength > 1e-4 || cfg.lens_dispersion > 1e-4)
             && cfg.engine != RenderEngineKind::Realtime
         {
@@ -2020,6 +2041,50 @@ mod tests {
         let (m_cpu, m_gpu) = (mean(&cpu.beauty), mean(&gpu.buffers.beauty));
         let rel = m_gpu / m_cpu - 1.0;
         assert!(rel.abs() < 0.01, "GPU environment lighting {m_gpu:.5} vs CPU BSDF-only {m_cpu:.5} ({:+.2}%)", rel * 100.0);
+    }
+
+    /// The shutter average is shared code, so both backends must blur a moving object by the same amount.
+    #[test]
+    fn gpu_motion_blur_matches_cpu() {
+        use jolteon_cpu::fixtures::make_plane;
+        use jolteon_ir::{DenoiseMode, EnvPreset};
+        let Some(ctx) = test_gpu_context() else { return };
+        let mut scene = Scene::default();
+        scene.env.preset = EnvPreset::Solid(Vec3::ONE);
+        let mut p = OpenPbrParams::default();
+        p.base_color = [0.0; 3];
+        p.specular_weight = 0.0;
+        p.recompute_flags();
+        let mat = scene.add_material(Material::from_pbr("black", p));
+        let mut pose = |x: f32| {
+            let mut mesh = make_plane("card", 1.0);
+            for v in &mut mesh.positions { v.x += x; }
+            let m = scene.add_mesh(mesh);
+            let mut obj = SceneObject::new(0, "card", m);
+            obj.material_override = Some(mat);
+            scene.add_object(obj)
+        };
+        let (open, close) = (pose(-0.5), pose(0.5));
+        scene.add_motion(open, &[close]).unwrap();
+        scene.camera.pos = Vec3::new(0.0, -0.001, 5.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.fov_y_deg = 35.0;
+        let mut cfg = RenderConfig::default();
+        cfg.width = 48;
+        cfg.height = 48;
+        cfg.engine = RenderEngineKind::Path;
+        cfg.spp = 256;
+        cfg.motion_steps = 16;
+        cfg.denoise = DenoiseMode::Off;
+        cfg.bloom_strength = 0.0;
+        let cpu = jolteon_cpu::render_scene(&scene, &cfg).buffers.beauty;
+        let gpu = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU motion blur").buffers.beauty;
+        let row = |b: &[Vec3]| b[24 * 48..25 * 48].iter().map(|c| c.y).collect::<Vec<_>>();
+        let (c, g) = (row(&cpu), row(&gpu));
+        let partial = c.iter().filter(|&&v| v > 0.1 && v < 0.9).count();
+        assert!(partial > 8, "the card's edges are not blurred: {c:?}");
+        let worst = c.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(worst < 0.05, "worst difference {worst}\ncpu {c:?}\ngpu {g:?}");
     }
 
     /// Near-mirror reflection (`roughness < 0.04`) uses the same continuous GGX lobe as

@@ -490,3 +490,91 @@ fn focus_sets_and_clears_the_question_focus() {
     ok(&mut sess, r#"render(engine="pt", spp=8, adaptive=0)"#);
     assert_eq!(sess.config.adaptive_threshold, 0.0);
 }
+
+/// Red ball against a black background, seen by an unmoving camera, with `motion` lines in between.
+fn ball_frame(motion: &str, steps: u32) -> (Session, Vec<f32>) {
+    let mut s = Session::new();
+    let res = s.eval(&format!(
+        "env(\"studio_soft\", ev=-40)\n\
+         a = sphere(0.4, at=(-1,0,0)) | mat(\"glow\", base=(0,0,0), emission=1, emission_color=(1,0,0))\n\
+         {motion}\n\
+         camera(fov=40, pos=(0,-8,0), target=(0,0,0))\n\
+         render(engine=\"pt\", res=(96,48), spp=32, motion_steps={steps}, bloom=0, denoise=\"off\", strict=false)"
+    ), false);
+    assert!(res.rendered, "{}", res.summary);
+    let red = s.last_render.as_ref().unwrap().buffers.beauty.iter().map(|c| c.x).collect();
+    (s, red)
+}
+
+#[test]
+fn motion_spreads_light_along_the_path_and_keeps_its_total() {
+    let lit = |px: &[f32]| px.iter().filter(|&&v| v > 1e-3).count();
+    let total = |px: &[f32]| px.iter().sum::<f32>();
+    let (_, still) = ball_frame("", 16);
+    let (s, moving) = ball_frame("b = sphere(0.4, at=(1,0,0))\nmotion(a, b)", 16);
+    assert!(s.last_render.as_ref().unwrap().summary.contains("motion: steps=16"));
+    assert!(lit(&moving) > 2 * lit(&still), "{} vs {}", lit(&moving), lit(&still));
+    let ratio = total(&moving) / total(&still);
+    assert!((ratio - 1.0).abs() < 0.03, "blur changed the emitted light by {ratio}");
+    // Half way through a uniform move the ball covers the centre for about 0.8 of 2 metres.
+    let centre = moving[24 * 96 + 48] / still.iter().copied().fold(0.0, f32::max);
+    assert!((centre - 0.4).abs() < 0.08, "centre coverage {centre}");
+}
+
+#[test]
+fn motion_between_equal_poses_is_a_still() {
+    let (_, still) = ball_frame("", 1);
+    let (_, held) = ball_frame("b = sphere(0.4, at=(-1,0,0))\nmotion(a, b)", 1);
+    assert_eq!(still, held);
+}
+
+#[test]
+fn motion_follows_every_key_and_the_camera() {
+    // There and back: the last key alone would leave the ball in place.
+    let (s, _) = ball_frame("b = sphere(0.4, at=(1,0,0))\nc = sphere(0.4, at=(-1,0,0))\nmotion(a, b, c)", 4);
+    let x = |u: f32| s.scene.at_shutter(u).objects[0].transform.cols[3][0];
+    assert!((x(0.0) + 1.0).abs() < 1e-5 && (x(0.5) - 1.0).abs() < 1e-5 && (x(1.0) + 1.0).abs() < 1e-5);
+    assert!(x(0.25).abs() < 1e-5);
+
+    let mut s = Session::new();
+    assert!(s.eval_probe("box(1)\ncamera(pos=(0,-5,0), target=(0,0,0))\ncamera_motion(pos=(2,-5,0))", false).ok);
+    let mid = s.scene.at_shutter(0.5).camera;
+    assert!((mid.pos.x - 1.0).abs() < 1e-5 && mid.target.x.abs() < 1e-5);
+}
+
+#[test]
+fn motion_rejects_poses_with_another_topology() {
+    let mut s = Session::new();
+    let res = s.eval("a = sphere(0.4)\nb = box(1)\nmotion(a, b)", false);
+    assert!(!res.ok && res.summary.contains("share topology"), "{}", res.summary);
+}
+
+/// The pixels a user gets with default denoising, glare and strictness.
+fn default_frame(motion: &str, steps: u32) -> (jolteon_dsl::EvalResult, Vec<u8>) {
+    let mut s = Session::new();
+    let res = s.eval(&format!(
+        "box(3, 2, 0.1, at=(0,0,-0.05)) | mat(\"floor\", base=(0.25,0.3,0.35))\n\
+         a = sphere(0.5, at=(-0.3,0,0.5)) | mat(\"red\", base=(0.8,0.1,0.1))\n\
+         {motion}\n\
+         camera(fov=40, pos=(0,-5,1.5), target=(0,0,0.5))\n\
+         render(engine=\"pt\", res=(96,64), spp=256, motion_steps={steps}, bloom=0.2)"
+    ), false);
+    let px = s.last_render.as_ref().map(|r| r.rgba8.clone()).unwrap_or_default();
+    (res, px)
+}
+
+#[test]
+fn motion_finishes_a_frame_exactly_like_a_still() {
+    let (_, still) = default_frame("", 1);
+    let (_, held) = default_frame("b = sphere(0.5, at=(-0.3,0,0.5))\nmotion(a, b)", 1);
+    assert!(!still.is_empty());
+    assert!(still == held, "denoising, glare or tone mapping differs");
+}
+
+#[test]
+fn a_blurred_frame_passes_the_default_audit_when_the_still_does() {
+    let (still, _) = default_frame("", 1);
+    let (blurred, px) = default_frame("b = sphere(0.5, at=(0.3,0,0.5))\nmotion(a, b)", 8);
+    assert!(still.ok, "{}", still.summary);
+    assert!(blurred.ok && !px.is_empty(), "{}", blurred.summary);
+}

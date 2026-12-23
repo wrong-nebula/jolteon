@@ -18,6 +18,7 @@ pub mod fast_eevee;
 pub mod fixtures;
 pub mod jpeg;
 pub mod loaders;
+pub mod motion;
 pub mod oracle;
 pub mod path_cycles;
 pub mod photometry;
@@ -62,6 +63,20 @@ pub fn render_scene_with_cache(
     cfg: &RenderConfig,
     history: &mut realtime::TemporalHistory,
 ) -> RenderOutput {
+    if motion::wants_shutter(scene, cfg) {
+        let shutter = motion::render_shutter(scene, cfg, |moment, c| {
+            let bvh = SceneBvh::build(moment, c.include_collision_hulls, c.lod_level);
+            if c.engine == RenderEngineKind::Fast {
+                return Ok(fast_eevee::render_fast_eevee(moment, &bvh, baked_env, c));
+            }
+            let mut buf = path_cycles::render_path_cycles(moment, &bvh, baked_env, c);
+            postfx::denoise_atrous(&mut buf, c.denoise);
+            Ok(buf)
+        });
+        if let Ok(out) = shutter {
+            return out;
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();
 

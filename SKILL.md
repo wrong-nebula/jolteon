@@ -101,6 +101,7 @@ Coordinates are **Z-up, meters**. Chain object modifiers with `|`; sum lights/en
 
 ### Camera & Render
 - `camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22)`
+- `motion(open, close)` / `motion(open, mid, ..., close)`: motion blur between poses of one object with the same vertex order. `camera_motion(pos=, target=, fov=, focus=)` moves the camera while the shutter is open. `render(motion_steps=16, spp=64)` splits `spp` between that many moments; raise both when fast objects show separate copies. Path and fast engines only; lights and decals stay still.
 - `render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, ssr=true, ssilvb=true, transparent=false, include_hulls=false, lod=0, seed=42, strict=true)`
 
 ---

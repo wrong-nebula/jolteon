@@ -101,6 +101,8 @@ For dispersive glass use `mat("glass", ior=1.55, dispersion=0.35)`. Jolteon also
 
 For camera defocus use `camera(lens=60, fstop=1.4, focus=4)`. Lens length is in millimeters and focus is the axial distance in meters. Perspective path tracing samples circular and polygonal apertures on CPU and Metal, including Blender blade rotation and anamorphic ratio. Set `fstop=0` for a pinhole. The asset-render CLI also accepts `--lens`, `--fstop`, and `--focus`. A `frame(...)` operation sets focus to the framed target, so apply manual focus after framing when needed.
 
+For motion blur import the object once per pose and write `motion(open, close)`, or add poses in between for fast rotation: `motion(open, mid, close)`. `camera_motion(pos=..., target=...)` does the same for the camera. The frame is the average of `render(motion_steps=16)` moments, each traced and denoised on its own, and `spp` is shared between them. Poses must have the same vertex and index order. Lights and decals do not move, and the realtime engine ignores motion.
+
 ### Blender scene materials
 
 Open a saved scene directly with `jolteon render scene.blend --mode pt --out scene.png`, or use `import("scene.blend")` in a .jolt file. With Blender installed, Jolteon evaluates the current scene in a background process, imports material slots and textures, and reads the active camera’s lens, aperture and focus target. Set `BLENDER_BIN` to select the executable. The background process leaves the source file untouched. Self-contained scenes reuse a cached GLB. Scenes referencing external assets are evaluated again on import.

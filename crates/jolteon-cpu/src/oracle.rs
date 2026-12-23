@@ -25,7 +25,7 @@ pub struct ObjectInspect {
     pub occluder: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RenderAudit {
     pub strict_pass: bool,
     pub failures: Vec<String>,
