@@ -100,7 +100,7 @@ Coordinates are **Z-up, meters**. Chain object modifiers with `|`; sum lights/en
 - `incident("name", pos=(x,y,z), normal=(0,0,1) | facing="key"|"camera", bounce=false)` — incident light meter: lux per light, `EV100` (ISO 2720, flat receptor) and `ev_hint` for `render(ev=)`. Photometric units use 683 lm per render watt of luminance; `cd` is peak intensity. Set key:fill ratios by meter reading, e.g. ratio = `incident` on the key side / on the fill side.
 
 ### Camera & Render
-- `camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22)`
+- `camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z), near=0.05, far=1000) | frame(hero, fill=0.72, az=32, el=22)`
 - `render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, ssr=true, ssilvb=true, transparent=false, include_hulls=false, lod=0, seed=42, strict=true)`
 
 ---

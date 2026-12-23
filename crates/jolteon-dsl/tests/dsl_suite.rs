@@ -490,3 +490,23 @@ fn focus_sets_and_clears_the_question_focus() {
     ok(&mut sess, r#"render(engine="pt", spp=8, adaptive=0)"#);
     assert_eq!(sess.config.adaptive_threshold, 0.0);
 }
+
+#[test]
+fn camera_far_reaches_geometry_beyond_the_default_kilometre() {
+    let sees_sphere = |clip: &str| {
+        let mut s = Session::new();
+        let res = s.eval(&format!(
+            "ball = sphere(200, at=(0,1500,0))\n\
+             camera(fov=30, pos=(0,0,0), target=(0,1,0){clip})\n\
+             render(engine=\"pt\", res=(32,32), spp=1, denoise=\"off\", strict=false)"
+        ), false);
+        assert!(res.rendered, "{}", res.summary);
+        s.last_render.as_ref().unwrap().buffers.obj_id.iter().any(|&id| id != 0)
+    };
+    assert!(!sees_sphere(""), "the default far plane is 1000 m");
+    assert!(sees_sphere(", far=5000"));
+
+    let mut s = Session::new();
+    let bad = s.eval("camera(near=2, far=1)", false);
+    assert!(!bad.ok && bad.summary.contains("near < far"), "{}", bad.summary);
+}

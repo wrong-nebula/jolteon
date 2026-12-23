@@ -49,7 +49,7 @@ Meter:
   -> lux per light + env (+ bounce), EV100 (ISO 2720 flat, C=250), ev_hint (render ev putting 18% grey at 0.18)
 Camera & Render:
   focus(parts="a,b", tags="top,side", lineage=(3,7), context_spp=4, dilate=1) | focus(off)  # pt only: full spp where paths touch the focus (Sculta --provenance .glb)
-  camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22) | focus_on(part)
+  camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z), near=0.05, far=1000) | frame(hero, fill=0.72, az=32, el=22) | focus_on(part)
   render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, strict=true)"#
 }
 
@@ -1028,6 +1028,13 @@ impl Session {
                 if let Some(p) = args.vec3_kw("pos") { self.scene.camera.pos = Vec3::from_array(p); }
                 if let Some(t) = args.vec3_kw("target") { self.scene.camera.target = Vec3::from_array(t); }
                 if let Some(fd) = args.f32_kw("focus") { self.scene.camera.focus_distance = fd; }
+                let near = args.f32_kw("near").unwrap_or(self.scene.camera.z_near);
+                let far = args.f32_kw("far").unwrap_or(self.scene.camera.z_far);
+                if !(near.is_finite() && far.is_finite() && near > 0.0 && far > near) {
+                    return Err(format!("camera: need 0 < near < far, got near={near} far={far}"));
+                }
+                self.scene.camera.z_near = near;
+                self.scene.camera.z_far = far;
                 Ok(PipeTarget::Camera)
             }
             "render" => {
