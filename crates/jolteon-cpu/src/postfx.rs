@@ -221,6 +221,10 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
         } else {
             let alb = buf.albedo[i].max(Vec3::splat(0.03));
             ping[i] = clamped[i].div_elem(alb);
+            // demodulate the variance with the colour so the luminance edge-stop compares like with like
+            let k = clamped[i].luminance().max(1e-6);
+            let r = ping[i].luminance() / k;
+            var_ping[i] *= r * r;
         }
     }
 
