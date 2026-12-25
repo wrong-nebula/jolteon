@@ -546,40 +546,77 @@ def build_06_bench_metalrr() -> None:
     print(f"Wrote {out} ({out.stat().st_size / 1024:.1f} KB)")
 
 
-def paste_crop_box(
+def paste_cover_zoom(
     im: Image.Image,
     path: Path,
-    crop_frac: Tuple[float, float, float, float],
     box: Tuple[int, int, int, int],
-    radius: int = 10,
-) -> None:
+    zoom_crop: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+    radius: int = 12,
+    resample: Image.Resampling = Image.Resampling.LANCZOS,
+) -> Tuple[float, float, float, float]:
+    """Paste `zoom_crop` fraction of `path` covering `box`; returns actual normalized (u0, v0, u1, v1) visible."""
     x0, y0, x1, y1 = box
     tw, th = x1 - x0, y1 - y0
     src = Image.open(path).convert("RGB")
     sw, sh = src.size
-    cx0, cy0, cx1, cy1 = (
-        int(round(sw * crop_frac[0])),
-        int(round(sh * crop_frac[1])),
-        int(round(sw * crop_frac[2])),
-        int(round(sh * crop_frac[3])),
-    )
-    sub = src.crop((cx0, cy0, cx1, cy1))
+    zu0, zv0, zu1, zv1 = zoom_crop
+    sub = src.crop((
+        int(round(sw * zu0)),
+        int(round(sh * zv0)),
+        int(round(sw * zu1)),
+        int(round(sh * zv1)),
+    ))
     cw, ch = sub.size
     sc = max(tw / cw, th / ch)
     nw, nh = int(round(cw * sc)), int(round(ch * sc))
-    sub = sub.resize((nw, nh), Image.Resampling.NEAREST if sc >= 1.5 else Image.Resampling.LANCZOS)
+    sub = sub.resize((nw, nh), resample)
     ox, oy = (nw - tw) // 2, (nh - th) // 2
     sub = sub.crop((ox, oy, ox + tw, oy + th))
     mask = Image.new("L", (tw, th), 0)
     ImageDraw.Draw(mask).rounded_rectangle((0, 0, tw - 1, th - 1), radius=radius, fill=255)
     im.paste(sub, (x0, y0), mask)
+    # Compute exact normalized source coordinates actually visible inside `box`
+    vis_u0 = zu0 + (ox / nw) * (zu1 - zu0)
+    vis_v0 = zv0 + (oy / nh) * (zv1 - zv0)
+    vis_u1 = zu0 + ((ox + tw) / nw) * (zu1 - zu0)
+    vis_v1 = zv0 + ((oy + th) / nh) * (zv1 - zv0)
+    return (vis_u0, vis_v0, vis_u1, vis_v1)
+
+
+def draw_roi_brackets(
+    d: ImageDraw.ImageDraw,
+    img_box: Tuple[int, int, int, int],
+    vis_uv: Tuple[float, float, float, float],
+    roi_uv: Tuple[float, float, float, float],
+    col: Tuple[int, int, int],
+) -> None:
+    """Draw sleek camera-viewfinder corner brackets showing where the 2x crop comes from."""
+    ix0, iy0, ix1, iy1 = img_box
+    vu0, vv0, vu1, vv1 = vis_uv
+    ru0, rv0, ru1, rv1 = roi_uv
+    rx0 = int(round(ix0 + (ru0 - vu0) / max(vu1 - vu0, 1e-6) * (ix1 - ix0)))
+    ry0 = int(round(iy0 + (rv0 - vv0) / max(vv1 - vv0, 1e-6) * (iy1 - iy0)))
+    rx1 = int(round(ix0 + (ru1 - vu0) / max(vu1 - vu0, 1e-6) * (ix1 - ix0)))
+    ry1 = int(round(iy0 + (rv1 - vv0) / max(vv1 - vv0, 1e-6) * (iy1 - iy0)))
+    # Subtle full hairline + crisp corner ticks
+    d.rectangle((rx0, ry0, rx1, ry1), outline=(col[0] // 2 + 20, col[1] // 2 + 20, col[2] // 2 + 20), width=1)
+    t = 12
+    w = 2
+    for cx, cy, dx, dy in [
+        (rx0, ry0, 1, 1),
+        (rx1, ry0, -1, 1),
+        (rx0, ry1, 1, -1),
+        (rx1, ry1, -1, -1),
+    ]:
+        d.line((cx, cy, cx + dx * t, cy), fill=col, width=w)
+        d.line((cx, cy, cx, cy + dy * t), fill=col, width=w)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 7. 07_oidn3.png (2200 x 920) — Intel OIDN 3 Spatial & Temporal Comparison
+# 7. 07_oidn3.png (2200 x 980) — Intel OIDN 3 Spatial & Temporal Comparison
 # ─────────────────────────────────────────────────────────────────────────────
 def build_07_oidn3(oidn_dir: Path | None = None) -> None:
-    W, H = 2200, 920
+    W, H = 2200, 980
     im, d = canvas(W, H)
     src_base = oidn_dir if oidn_dir is not None else SRC_DIR
 
@@ -587,86 +624,155 @@ def build_07_oidn3(oidn_dir: Path | None = None) -> None:
         d, W,
         "INTEL OPEN IMAGE DENOISE 3 · PURE-RUST CPU + APPLE SILICON METAL",
         "OIDN 3 SPATIAL & TEMPORAL — ZERO-DEP RUNTIME WEIGHTS",
-        "MAE = 0.000000 vs PYTORCH · 44 ms METAL",
+        "MAE = 0.000000 vs PYTORCH · 0 B EMBEDDED",
         CYAN,
     )
 
-    y0, y1 = 156, 864
+    y0, y1 = 152, 858
     gap_panels = 32
     total_w = W - 128 - gap_panels
-    # 5 equal-width image columns across the two panels (3 left + 2 right)
-    # Left panel has 3 cols + 2*14 inner gaps + 48 padding; right panel has 2 cols + 14 inner gap + 48 padding
     col_gap = 16
     pad_in = 24
     col_w = (total_w - 4 * pad_in - 3 * col_gap) // 5
     lw = 2 * pad_in + 3 * col_w + 2 * col_gap
-    rw = total_w - lw
 
-    # Hero crop box matched to 2x strip aspect ratio (~1.95) with symmetric margins around torus + orb + glass
-    hero_crop = (0.22, 0.34, 0.84, 0.66)
+    # Tighter framing on Studio full-frame (eliminates excess gray border) + crisp 2x hero crop
+    studio_full_crop = (0.10, 0.14, 0.92, 0.90)
+    studio_zoom_crop = (0.23, 0.36, 0.83, 0.64)
+
+    # Full architectural frame on Timber Louvers + crisp 2x crop on bench + sunbeams + oak pillars
+    louvers_full_crop = (0.0, 0.0, 1.0, 1.0)
+    louvers_zoom_crop = (0.04, 0.56, 0.68, 0.89)
 
     panels = [
         (
             64, 64 + lw,
-            "SPATIAL PATH TRACE · 8 SPP (44 ms METAL · 399 ms TOTAL)",
+            "SPATIAL PT · STUDIO SHOWCASE (8 SPP)",
+            "44 ms METAL · 399 ms TOTAL",
             CYAN,
+            studio_full_crop,
+            studio_zoom_crop,
             [
-                ("gpu_pt_raw_8spp.png", "RAW 8 SPP", "26.62 dB", CORAL, False),
-                ("gpu_pt_atrous_8spp.png", "METALRR (7.1 KB)", "33.65 dB (+7.0)", GOLD, False),
-                ("gpu_pt_oidn3_8spp_fast.png", "OIDN 3 SPATIAL", "37.40 dB (+10.8 dB)", CYAN, True),
+                ("gpu_pt_raw_8spp.png", "RAW 8 SPP", "26.62 dB", "BASELINE", CORAL, False),
+                ("gpu_pt_atrous_8spp.png", "METALRR (7.1 KB)", "33.65 dB", "+7.0 dB", GOLD, False),
+                ("gpu_pt_oidn3_8spp_fast.png", "OIDN 3 SPATIAL", "37.40 dB", "+10.8 dB", CYAN, True),
             ],
         ),
         (
             64 + lw + gap_panels, W - 64,
-            "TEMPORAL 2× UPSCALE · 256² → 512² (46.6 ms METAL)",
+            "TEMPORAL 2× · TIMBER LOUVERS",
+            "46.6 ms METAL · 277 ms (4f)",
             GREEN,
+            louvers_full_crop,
+            louvers_zoom_crop,
             [
-                ("gpu_rt_raw_2x.png", "RAW 2× RT (256²)", "1-FRAME · UNFILTERED", CORAL, False),
-                ("gpu_rt_oidn3t_2x_fast.png", "OIDN 3 TEMPORAL", "4-FRAME · 243 ms TOTAL", GREEN, True),
+                ("gpu_louvers_rt_raw_2x.png", "RAW 2× RT (256²)", "256² → 512²", "1-FRAME", CORAL, False),
+                ("gpu_louvers_rt_oidn3t_2x.png", "OIDN 3 TEMPORAL", "256² → 512²", "4-FRAME PASS", GREEN, True),
             ],
         ),
     ]
 
-    for px0, px1, heading, p_accent, cols in panels:
+    for px0, px1, heading, right_badge, p_accent, full_crop, zoom_crop, cols in panels:
         d.rounded_rectangle((px0, y0, px1, y1), radius=18, fill=SURFACE, outline=BORDER, width=2)
-        d.text((px0 + pad_in, y0 + 20), heading, font=font("Bold", 22), fill=TEXT)
+        text_cy(d, px0 + pad_in, y0 + 34, heading, font("Bold", 22), TEXT)
+        bw, _ = twh(d, right_badge, font("CondensedBold", 18))
+        bx1 = px1 - pad_in
+        bx0 = bx1 - bw - 22
+        d.rounded_rectangle((bx0, y0 + 18, bx1, y0 + 50), radius=8, fill=CARD, outline=p_accent, width=1)
+        text_cy(d, bx0 + 11, y0 + 34, right_badge, font("CondensedBold", 18), p_accent)
 
-        # Full-frame square image height + 2x crop strip height
-        img_y0 = y0 + 62
-        img_h = col_w - 16
+        img_y0 = y0 + 68
+        img_h = col_w - 22
         img_y1 = img_y0 + img_h
-        zoom_y0 = img_y1 + 12
-        zoom_y1 = y1 - 68
 
-        for ci, (fn, tag, stat, col, highlight) in enumerate(cols):
+        # Dedicated divider strip between full-frame and 2x crop (zero text over renders!)
+        div_cy = img_y1 + 17
+        dlbl = "2× DETAIL CROP"
+        dlw, _ = twh(d, dlbl, font("CondensedBold", 15))
+        dcx = (px0 + px1) // 2
+        d.line((px0 + pad_in, div_cy, dcx - dlw // 2 - 14, div_cy), fill=BORDER, width=1)
+        d.line((dcx + dlw // 2 + 14, div_cy, px1 - pad_in, div_cy), fill=BORDER, width=1)
+        text_center(d, dcx, div_cy, dlbl, font("CondensedBold", 15), DIM)
+
+        zoom_y0 = img_y1 + 32
+        zoom_y1 = y1 - 74
+
+        for ci, (fn, tag, stat_main, stat_sub, col, highlight) in enumerate(cols):
             p = src_base / fn
             if not p.exists():
-                # Fallback to non-_fast filename if present
                 alt = src_base / fn.replace("_fast.png", ".png")
                 if alt.exists():
                     p = alt
             ix0 = px0 + pad_in + ci * (col_w + col_gap)
             ix1 = ix0 + col_w
 
-            # Top: full-frame 512x512 render
-            paste_cover(im, p, (ix0, img_y0, ix1, img_y1), radius=12)
+            # Top: full-frame render with subtle ROI brackets showing crop region
+            vis_uv = paste_cover_zoom(im, p, (ix0, img_y0, ix1, img_y1), zoom_crop=full_crop, radius=12)
+            draw_roi_brackets(d, (ix0, img_y0, ix1, img_y1), vis_uv, zoom_crop, col if highlight else MUTED)
             d.rounded_rectangle((ix0, img_y0, ix1, img_y1), radius=12, outline=col if highlight else BORDER, width=2)
 
-            # Floating top-left pill
+            # Floating top-left pill (solid filled accent for OIDN 3 winner, dark pill for baselines)
             tw, _ = twh(d, tag, font("CondensedBold", 19))
-            d.rounded_rectangle((ix0 + 12, img_y0 + 12, ix0 + 30 + tw, img_y0 + 44), radius=8, fill=INK, outline=col, width=2)
-            text_cy(d, ix0 + 21, img_y0 + 28, tag, font("CondensedBold", 19), col)
+            pill_bg = col if highlight else INK
+            pill_fg = INK if highlight else col
+            d.rounded_rectangle((ix0 + 12, img_y0 + 12, ix0 + 30 + tw, img_y0 + 43), radius=8, fill=pill_bg, outline=col, width=2)
+            text_cy(d, ix0 + 21, img_y0 + 27, tag, font("CondensedBold", 19), pill_fg)
 
-            # Bottom: 2x hero zoom strip
-            paste_crop_box(im, p, hero_crop, (ix0, zoom_y0, ix1, zoom_y1), radius=10)
+            # Bottom: clean 2x zoom crop (unobstructed!)
+            paste_cover_zoom(
+                im,
+                p,
+                (ix0, zoom_y0, ix1, zoom_y1),
+                zoom_crop=zoom_crop,
+                radius=10,
+                resample=Image.Resampling.LANCZOS,
+            )
             d.rounded_rectangle((ix0, zoom_y0, ix1, zoom_y1), radius=10, outline=col if highlight else BORDER, width=2)
 
-            zw, _ = twh(d, "2× CROP", font("CondensedBold", 15))
-            d.rounded_rectangle((ix0 + 10, zoom_y0 + 8, ix0 + 22 + zw, zoom_y0 + 31), radius=6, fill=INK, outline=BORDER, width=1)
-            text_cy(d, ix0 + 16, zoom_y0 + 19, "2× CROP", font("CondensedBold", 15), MUTED)
+            # Crisp 2-part bottom stat footer: primary metric + delta/status pill
+            fy = y1 - 37
+            mw, _ = twh(d, stat_main, font("Bold", 22))
+            sw, _ = twh(d, stat_sub, font("CondensedBold", 17))
+            pill_w = sw + 18
+            total_stat_w = mw + 12 + pill_w
+            sx = (ix0 + ix1 - total_stat_w) // 2
+            text_cy(d, sx, fy, stat_main, font("Bold", 22), col if highlight else TEXT)
+            px_pill = sx + mw + 12
+            if highlight:
+                d.rounded_rectangle((px_pill, fy - 14, px_pill + pill_w, fy + 14), radius=7, fill=col)
+                text_cy(d, px_pill + 9, fy, stat_sub, font("CondensedBold", 17), INK)
+            else:
+                d.rounded_rectangle((px_pill, fy - 14, px_pill + pill_w, fy + 14), radius=7, fill=CARD, outline=BORDER, width=1)
+                text_cy(d, px_pill + 9, fy, stat_sub, font("CondensedBold", 17), col)
 
-            # Stat footer
-            text_center(d, (ix0 + ix1) // 2, y1 - 34, stat, font("Bold", 22), col)
+    # Sleek bottom KPI bar with proportional spacing so every segment has balanced breathing room
+    bar_y0, bar_y1 = 882, 944
+    d.rounded_rectangle((64, bar_y0, W - 64, bar_y1), radius=14, fill=SURFACE, outline=BORDER, width=2)
+    kpis = [
+        ("PYTORCH PARITY", "MAE = 0.000000", GREEN),
+        ("METAL 512²", "44 ms SPATIAL · 46.6 ms TEMPORAL", CYAN),
+        ("CPU ARM64", "~50 ms (256²)", GOLD),
+        ("WEIGHTS", "RUNTIME .TZA · 0 DEPS", LAVENDER),
+    ]
+    f_kl = font("CondensedBold", 17)
+    f_kv = font("Bold", 19)
+    measured = []
+    for kl, kv, kc in kpis:
+        lw_k, _ = twh(d, kl, f_kl)
+        vw_k, _ = twh(d, kv, f_kv)
+        measured.append((kl, kv, kc, lw_k, vw_k, lw_k + 12 + vw_k))
+    total_txt = sum(m[5] for m in measured)
+    pad_each = ((W - 128) - total_txt) / len(measured)
+    bcy = (bar_y0 + bar_y1) // 2
+    cx_cur = 64.0
+    for ki, (kl, kv, kc, lw_k, _vw_k, tw_k) in enumerate(measured):
+        if ki > 0:
+            d.line((int(round(cx_cur)), bar_y0 + 14, int(round(cx_cur)), bar_y1 - 14), fill=BORDER, width=1)
+        seg = tw_k + pad_each
+        tx = int(round(cx_cur + (seg - tw_k) * 0.5))
+        text_cy(d, tx, bcy, kl, f_kl, MUTED)
+        text_cy(d, tx + lw_k + 12, bcy, kv, f_kv, kc)
+        cx_cur += seg
 
     out = ASSETS_DIR / "07_oidn3.png"
     im.save(out, optimize=True)
