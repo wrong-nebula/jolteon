@@ -18,6 +18,7 @@ pub mod fast_eevee;
 pub mod fixtures;
 pub mod jpeg;
 pub mod loaders;
+pub mod oidn3;
 pub mod oracle;
 pub mod path_cycles;
 pub mod photometry;
@@ -26,7 +27,7 @@ pub mod realtime;
 pub mod sampler;
 
 use jolteon_bvh::SceneBvh;
-use jolteon_ir::{RenderConfig, RenderEngineKind, Scene};
+use jolteon_ir::{DenoiseMode, RenderConfig, RenderEngineKind, Scene};
 
 /// Complete render output containing linear AOV buffers, tonemapped RGBA8 pixels, and `--strict` audit.
 #[derive(Clone, Debug)]
@@ -65,10 +66,12 @@ pub fn render_scene_with_cache(
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();
 
+    let mut oidn3_upscaled_beauty: Option<Vec<[f32; 3]>> = None;
     let mut buffers = match cfg.engine {
         RenderEngineKind::Fast => fast_eevee::render_fast_eevee(scene, bvh, baked_env, cfg),
         RenderEngineKind::Realtime => {
-            let scale = cfg.rt_render_scale.clamp(0.5, 1.0);
+            let min_scale = if cfg.denoise == DenoiseMode::Oidn3Temporal { 1.0 / 3.0 } else { 0.5 };
+            let scale = cfg.rt_render_scale.clamp(min_scale, 1.0);
             let rw = ((((cfg.width as f32 * scale + 0.5) as u32) + 1) & !1).max(32);
             let rh = ((((cfg.height as f32 * scale + 0.5) as u32) + 1) & !1).max(32);
             let mut rt_cfg = *cfg;
@@ -84,13 +87,48 @@ pub fn render_scene_with_cache(
                 realtime::render_realtime_frame_into(
                     &mut buf, scene, bvh, baked_env, &rt_cfg, history, use_taa,
                 );
+                #[cfg(not(target_arch = "wasm32"))]
+                if cfg.denoise == DenoiseMode::Oidn3Temporal {
+                    let st = history
+                        .oidn3_temporal
+                        .get_or_insert_with(oidn3::CpuTemporalState::new);
+                    let col: Vec<[f32; 3]> = buf.beauty.iter().map(|v| [v.x, v.y, v.z]).collect();
+                    let dalb: Vec<[f32; 3]> = buf.diffuse_albedo.iter().map(|v| [v.x, v.y, v.z]).collect();
+                    let salb: Vec<[f32; 3]> = buf.specular_albedo.iter().map(|v| [v.x, v.y, v.z]).collect();
+                    let nrm: Vec<[f32; 3]> = buf.normal.iter().map(|v| [v.x, v.y, v.z]).collect();
+                    let t_in = oidn3::TemporalInputs {
+                        in_width: rw as usize,
+                        in_height: rh as usize,
+                        out_width: cfg.width as usize,
+                        out_height: cfg.height as usize,
+                        color: &col,
+                        diffuse_albedo: &dalb,
+                        specular_albedo: &salb,
+                        normal: &nrm,
+                        roughness: &buf.roughness,
+                        depth: &buf.depth,
+                        motion: &buf.motion,
+                        jitter_offset: [-history.last_jitter[0], -history.last_jitter[1]],
+                        exposure: None,
+                        reset_history: false,
+                    };
+                    match oidn3::denoise_temporal_frame_cpu(&t_in, st) {
+                        Ok(out_rgb) => oidn3_upscaled_beauty = Some(out_rgb),
+                        Err(e) => eprintln!("WARN [oidn3]: {e}"),
+                    }
+                }
             }
             buf
         }
         RenderEngineKind::Path => path_cycles::render_path_cycles(scene, bvh, baked_env, cfg),
     };
 
-    if cfg.engine == RenderEngineKind::Path {
+    if cfg.denoise == DenoiseMode::Oidn3 {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(e) = oidn3::denoise_buffers_spatial_cpu(&mut buffers) {
+            eprintln!("WARN [oidn3]: {e}");
+        }
+    } else if cfg.engine == RenderEngineKind::Path {
         postfx::denoise_atrous(&mut buffers, cfg.denoise);
     }
     if (cfg.bloom_strength > 1e-4 || cfg.lens_dispersion > 1e-4)
@@ -106,20 +144,40 @@ pub fn render_scene_with_cache(
         );
     }
 
-    let mut rgba8 = postfx::resolve_to_rgba8(
-        &buffers,
-        cfg.tonemap,
-        cfg.exposure_ev,
-        cfg.auto_exposure,
-        cfg.transparent_bg,
-    );
+    let mut rgba8 = if let Some(ref upscaled) = oidn3_upscaled_beauty {
+        let mut up_buf = postfx::RenderBuffers::new_realtime(cfg.width, cfg.height, 0);
+        for (dst, src) in up_buf.beauty.iter_mut().zip(upscaled.iter()) {
+            *dst = jolteon_ir::Vec3::new(src[0], src[1], src[2]);
+        }
+        if buffers.width == cfg.width && buffers.height == cfg.height {
+            up_buf.alpha.copy_from_slice(&buffers.alpha);
+            buffers.beauty.copy_from_slice(&up_buf.beauty);
+        }
+        postfx::resolve_to_rgba8(
+            &up_buf,
+            cfg.tonemap,
+            cfg.exposure_ev,
+            cfg.auto_exposure,
+            cfg.transparent_bg,
+        )
+    } else {
+        postfx::resolve_to_rgba8(
+            &buffers,
+            cfg.tonemap,
+            cfg.exposure_ev,
+            cfg.auto_exposure,
+            cfg.transparent_bg,
+        )
+    };
 
     if cfg.engine == RenderEngineKind::Realtime {
-        if cfg.fxaa_enabled && cfg.taa_frames <= 1 {
-            realtime::apply_fxaa_rgba8(&mut rgba8, buffers.width, buffers.height);
-        }
-        if buffers.width != cfg.width || buffers.height != cfg.height {
-            rgba8 = realtime::upscale_rgba8(&rgba8, buffers.width, buffers.height, cfg.width, cfg.height);
+        if oidn3_upscaled_beauty.is_none() {
+            if cfg.fxaa_enabled && cfg.taa_frames <= 1 && !cfg.denoise.is_oidn3() {
+                realtime::apply_fxaa_rgba8(&mut rgba8, buffers.width, buffers.height);
+            }
+            if buffers.width != cfg.width || buffers.height != cfg.height {
+                rgba8 = realtime::upscale_rgba8(&rgba8, buffers.width, buffers.height, cfg.width, cfg.height);
+            }
         }
         if cfg.rt_sharpen > 1e-3 {
             realtime::apply_cas_rgba8(&mut rgba8, cfg.width, cfg.height, cfg.rt_sharpen);
@@ -167,7 +225,8 @@ pub fn render_realtime_step(
     cfg: &RenderConfig,
     history: &mut realtime::TemporalHistory,
 ) -> Vec<u8> {
-    let scale = cfg.rt_render_scale.clamp(0.5, 1.0);
+    let min_scale = if cfg.denoise == DenoiseMode::Oidn3Temporal { 1.0 / 3.0 } else { 0.5 };
+    let scale = cfg.rt_render_scale.clamp(min_scale, 1.0);
     let rw = ((((cfg.width as f32 * scale + 0.5) as u32) + 1) & !1).max(32);
     let rh = ((((cfg.height as f32 * scale + 0.5) as u32) + 1) & !1).max(32);
     let mut rt_cfg = *cfg;
@@ -179,19 +238,69 @@ pub fn render_realtime_step(
         .take()
         .unwrap_or_else(|| postfx::RenderBuffers::new_realtime(rw, rh, scene.lights.len()));
     realtime::render_realtime_frame_into(&mut buf, scene, bvh, baked_env, &rt_cfg, history, use_taa);
-    let mut rgba8 = postfx::resolve_to_rgba8(
-        &buf,
-        cfg.tonemap,
-        cfg.exposure_ev,
-        cfg.auto_exposure,
-        cfg.transparent_bg,
-    );
+
+    let mut oidn3_upscaled = false;
+    let mut rgba8 = 'resolve: {
+        #[cfg(not(target_arch = "wasm32"))]
+        if cfg.denoise == DenoiseMode::Oidn3Temporal {
+            let st = history
+                .oidn3_temporal
+                .get_or_insert_with(oidn3::CpuTemporalState::new);
+            let col: Vec<[f32; 3]> = buf.beauty.iter().map(|v| [v.x, v.y, v.z]).collect();
+            let dalb: Vec<[f32; 3]> = buf.diffuse_albedo.iter().map(|v| [v.x, v.y, v.z]).collect();
+            let salb: Vec<[f32; 3]> = buf.specular_albedo.iter().map(|v| [v.x, v.y, v.z]).collect();
+            let nrm: Vec<[f32; 3]> = buf.normal.iter().map(|v| [v.x, v.y, v.z]).collect();
+            let t_in = oidn3::TemporalInputs {
+                in_width: rw as usize,
+                in_height: rh as usize,
+                out_width: cfg.width as usize,
+                out_height: cfg.height as usize,
+                color: &col,
+                diffuse_albedo: &dalb,
+                specular_albedo: &salb,
+                normal: &nrm,
+                roughness: &buf.roughness,
+                depth: &buf.depth,
+                motion: &buf.motion,
+                jitter_offset: [-history.last_jitter[0], -history.last_jitter[1]],
+                exposure: None,
+                reset_history: false,
+            };
+            if let Ok(out_rgb) = oidn3::denoise_temporal_frame_cpu(&t_in, st) {
+                let mut up_buf = postfx::RenderBuffers::new_realtime(cfg.width, cfg.height, 0);
+                for (dst, src) in up_buf.beauty.iter_mut().zip(out_rgb.iter()) {
+                    *dst = jolteon_ir::Vec3::new(src[0], src[1], src[2]);
+                }
+                oidn3_upscaled = true;
+                break 'resolve postfx::resolve_to_rgba8(
+                    &up_buf,
+                    cfg.tonemap,
+                    cfg.exposure_ev,
+                    cfg.auto_exposure,
+                    cfg.transparent_bg,
+                );
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if cfg.denoise == DenoiseMode::Oidn3 {
+            let _ = oidn3::denoise_buffers_spatial_cpu(&mut buf);
+        }
+        postfx::resolve_to_rgba8(
+            &buf,
+            cfg.tonemap,
+            cfg.exposure_ev,
+            cfg.auto_exposure,
+            cfg.transparent_bg,
+        )
+    };
     history.scratch_buf = Some(buf);
-    if cfg.fxaa_enabled && !use_taa {
-        realtime::apply_fxaa_rgba8(&mut rgba8, rw, rh);
-    }
-    if rw != cfg.width || rh != cfg.height {
-        rgba8 = realtime::upscale_rgba8(&rgba8, rw, rh, cfg.width, cfg.height);
+    if !oidn3_upscaled {
+        if cfg.fxaa_enabled && !use_taa && !cfg.denoise.is_oidn3() {
+            realtime::apply_fxaa_rgba8(&mut rgba8, rw, rh);
+        }
+        if rw != cfg.width || rh != cfg.height {
+            rgba8 = realtime::upscale_rgba8(&rgba8, rw, rh, cfg.width, cfg.height);
+        }
     }
     if cfg.rt_sharpen > 1e-3 {
         realtime::apply_cas_rgba8(&mut rgba8, cfg.width, cfg.height, cfg.rt_sharpen);
@@ -212,7 +321,10 @@ pub fn render_contact_sheet(scene: &Scene, cfg: &RenderConfig, kind: &str) -> Re
             }
             RenderEngineKind::Path => path_cycles::render_path_cycles(s, &bvh, &baked_env, tile_cfg),
         };
-        if tile_cfg.engine == RenderEngineKind::Path {
+        if tile_cfg.denoise == DenoiseMode::Oidn3 {
+            #[cfg(not(target_arch = "wasm32"))]
+            oidn3::denoise_buffers_spatial_cpu(&mut buf)?;
+        } else if tile_cfg.engine == RenderEngineKind::Path {
             postfx::denoise_atrous(&mut buf, tile_cfg.denoise);
         }
         let mut rgba = postfx::resolve_to_rgba8(&buf, tile_cfg.tonemap, tile_cfg.exposure_ev, tile_cfg.auto_exposure, tile_cfg.transparent_bg);

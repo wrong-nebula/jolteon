@@ -47,6 +47,12 @@ pub struct RenderBuffers {
     pub roughness: Vec<f32>,
     /// Delta-bounce bypass mask (`true` = pure mirror/glass/emissive).
     pub bypass_denoise: Vec<bool>,
+    /// Optional first-hit diffuse albedo AOV (populated for OIDN 3 temporal denoising).
+    pub diffuse_albedo: Vec<Vec3>,
+    /// Optional first-hit preintegrated specular albedo AOV (populated for OIDN 3 temporal denoising).
+    pub specular_albedo: Vec<Vec3>,
+    /// Optional backward 2.5D motion `(dx_px, dy_px, prev_z - curr_z)` (populated for OIDN 3 temporal denoising).
+    pub motion: Vec<[f32; 3]>,
     /// Adaptive sampling convergence stats.
     pub noise_p95: f32,
     pub converged_pct: f32,
@@ -98,6 +104,9 @@ impl RenderBuffers {
             obj_id: vec![0; n],
             roughness: vec![1.0; n],
             bypass_denoise: vec![false; n],
+            diffuse_albedo: Vec::new(),
+            specular_albedo: Vec::new(),
+            motion: Vec::new(),
             noise_p95: 0.0,
             converged_pct: 100.0,
             light_energy: vec![0.0; num_lights],
@@ -124,6 +133,9 @@ impl RenderBuffers {
             obj_id: vec![0; n],
             roughness: vec![1.0; n],
             bypass_denoise: Vec::new(),
+            diffuse_albedo: Vec::new(),
+            specular_albedo: Vec::new(),
+            motion: Vec::new(),
             noise_p95: 0.0,
             converged_pct: 100.0,
             light_energy: vec![0.0; num_lights],
@@ -215,7 +227,7 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
     let (passes, is_3x3) = match mode {
         DenoiseMode::Fast3x3 => (4usize, true),
         DenoiseMode::Atrous5x5 => (5usize, false),
-        DenoiseMode::Off => (0, true),
+        DenoiseMode::Off | DenoiseMode::Oidn3 | DenoiseMode::Oidn3Temporal => return,
     };
 
     const H5: [f32; 5] = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];

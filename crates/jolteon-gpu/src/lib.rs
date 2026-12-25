@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "macos")]
 mod metal_ffi;
+#[cfg(target_os = "macos")]
+pub mod oidn3_metal;
 #[cfg(any(target_os = "macos", test))]
 mod shader_preamble;
 pub mod upload;
@@ -54,6 +56,8 @@ mod imp {
 
     #[cfg(target_os = "macos")]
     const MSL_SOURCE: &str = include_str!("shaders.metal");
+    #[cfg(target_os = "macos")]
+    const OIDN3_RT_AOV_MSL: &str = include_str!("oidn3_rt_aov.metal");
     const METAL_SR_WEIGHTS: &[u8] = include_bytes!("../weights/metal_sr_kpcn.bin");
     const METAL_RR_WEIGHTS: &[u8] = include_bytes!("../weights/metal_rr_kpcn.bin");
     const METAL_RR_BANK_BYTES: usize = 1416;
@@ -124,6 +128,18 @@ mod imp {
         pso_rr_kpcn_diffuse: OnceCell<ComputePipeline>,
         pso_rr_spec_filter: OnceCell<ComputePipeline>,
         pso_rr_remod: OnceCell<ComputePipeline>,
+        #[cfg(target_os = "macos")]
+        pso_realtime_oidn3: OnceCell<ComputePipeline>,
+        #[cfg(target_os = "macos")]
+        pso_tonemap_cas_f4: OnceCell<ComputePipeline>,
+        #[cfg(target_os = "macos")]
+        oidn3_pipes: OnceCell<crate::oidn3_metal::Oidn3MetalPipelines>,
+        #[cfg(target_os = "macos")]
+        oidn3_spatial_weights: OnceCell<crate::oidn3_metal::Oidn3MetalWeights>,
+        #[cfg(target_os = "macos")]
+        oidn3_temporal_weights: OnceCell<crate::oidn3_metal::Oidn3MetalWeights>,
+        #[cfg(target_os = "macos")]
+        oidn3_spatial_ws: std::cell::RefCell<Option<crate::oidn3_metal::Oidn3MetalWorkspace>>,
         sr_weights: Buffer,
         rr_weights: Buffer,
         filmic_lut: Buffer,
@@ -187,7 +203,7 @@ mod imp {
                 if !device.supports_raytracing() {
                     return Err(format!("Metal device '{}' does not support Metal 3 hardware ray tracing", device.name()));
                 }
-                let source = crate::shader_preamble::generate() + MSL_SOURCE;
+                let source = crate::shader_preamble::generate() + MSL_SOURCE + OIDN3_RT_AOV_MSL;
                 device.new_library_with_source(&source)?
             };
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -211,6 +227,18 @@ mod imp {
                 pso_rr_kpcn_diffuse: OnceCell::new(),
                 pso_rr_spec_filter: OnceCell::new(),
                 pso_rr_remod: OnceCell::new(),
+                #[cfg(target_os = "macos")]
+                pso_realtime_oidn3: OnceCell::new(),
+                #[cfg(target_os = "macos")]
+                pso_tonemap_cas_f4: OnceCell::new(),
+                #[cfg(target_os = "macos")]
+                oidn3_pipes: OnceCell::new(),
+                #[cfg(target_os = "macos")]
+                oidn3_spatial_weights: OnceCell::new(),
+                #[cfg(target_os = "macos")]
+                oidn3_temporal_weights: OnceCell::new(),
+                #[cfg(target_os = "macos")]
+                oidn3_spatial_ws: std::cell::RefCell::new(None),
                 sr_weights,
                 rr_weights,
                 filmic_lut,
@@ -243,6 +271,88 @@ mod imp {
         fn pso_rr_spec_filter(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_rr_spec_filter, "kernel_rr_spec_filter") }
         fn pso_rr_remod(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_rr_remod, "kernel_rr_remod") }
 
+        #[cfg(target_os = "macos")]
+        fn pso_realtime_oidn3(&self) -> Result<&ComputePipeline, String> {
+            self.pso_for(&self.pso_realtime_oidn3, "kernel_realtime_oidn3")
+        }
+
+        #[cfg(target_os = "macos")]
+        fn pso_tonemap_cas_f4(&self) -> Result<&ComputePipeline, String> {
+            self.pso_for(&self.pso_tonemap_cas_f4, "kernel_tonemap_cas_f4")
+        }
+
+        #[cfg(target_os = "macos")]
+        fn oidn3_pipes(&self) -> Result<&crate::oidn3_metal::Oidn3MetalPipelines, String> {
+            if let Some(p) = self.oidn3_pipes.get() {
+                return Ok(p);
+            }
+            let built = crate::oidn3_metal::Oidn3MetalPipelines::compile(&self.device)?;
+            Ok(self.oidn3_pipes.get_or_init(|| built))
+        }
+
+        #[cfg(target_os = "macos")]
+        fn oidn3_spatial_weights(&self) -> Result<&crate::oidn3_metal::Oidn3MetalWeights, String> {
+            if let Some(w) = self.oidn3_spatial_weights.get() {
+                return Ok(w);
+            }
+            let path = jolteon_cpu::oidn3::resolve_weights_path(jolteon_cpu::oidn3::Oidn3ModelKind::Spatial)?;
+            let parsed = jolteon_cpu::oidn3::Oidn3Weights::from_file(&path).map_err(|e| format!("{e}"))?;
+            let uploaded = crate::oidn3_metal::Oidn3MetalWeights::upload(&self.device, &self.queue, &parsed)?;
+            Ok(self.oidn3_spatial_weights.get_or_init(|| uploaded))
+        }
+
+        #[cfg(target_os = "macos")]
+        fn oidn3_temporal_weights(&self) -> Result<&crate::oidn3_metal::Oidn3MetalWeights, String> {
+            if let Some(w) = self.oidn3_temporal_weights.get() {
+                return Ok(w);
+            }
+            let path = jolteon_cpu::oidn3::resolve_weights_path(jolteon_cpu::oidn3::Oidn3ModelKind::Temporal)?;
+            let parsed = jolteon_cpu::oidn3::Oidn3Weights::from_file(&path).map_err(|e| format!("{e}"))?;
+            let uploaded = crate::oidn3_metal::Oidn3MetalWeights::upload(&self.device, &self.queue, &parsed)?;
+            Ok(self.oidn3_temporal_weights.get_or_init(|| uploaded))
+        }
+
+        #[cfg(target_os = "macos")]
+        fn run_oidn3_spatial_pixel_out<'a>(
+            &'a self,
+            pixel_out_buf: &'a Buffer,
+            width: usize,
+            height: usize,
+            preamble: &[crate::metal_ffi::MetalDispatch<'a>],
+        ) -> Result<(), String> {
+            if width == 0 || height == 0 {
+                return Ok(());
+            }
+            let pipes = self.oidn3_pipes()?;
+            let weights = self.oidn3_spatial_weights()?;
+            let mut slot = self.oidn3_spatial_ws.borrow_mut();
+            let needs_init = match slot.as_ref() {
+                Some(ws) => !ws.matches(width, height, width, height, false),
+                None => true,
+            };
+            if needs_init {
+                *slot = Some(crate::oidn3_metal::Oidn3MetalWorkspace::new(
+                    &self.device,
+                    &self.queue,
+                    width,
+                    height,
+                    width,
+                    height,
+                    false,
+                )?);
+            }
+            let ws = slot.as_mut().expect("just initialized");
+            crate::oidn3_metal::execute_spatial_pixel_out_with_ws(
+                &self.queue,
+                pipes,
+                weights,
+                ws,
+                pixel_out_buf,
+                None,
+                preamble,
+            )
+        }
+
         pub fn device_name(&self) -> &str {
             &self.device_name
         }
@@ -253,7 +363,13 @@ mod imp {
             match cfg.engine {
                 RenderEngineKind::Path => {
                     let _ = self.pso_pathtrace();
-                    if cfg.denoise != DenoiseMode::Off {
+                    if cfg.denoise.is_oidn3() {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = self.oidn3_pipes();
+                            let _ = self.oidn3_spatial_weights();
+                        }
+                    } else if cfg.denoise != DenoiseMode::Off {
                         let _ = self.pso_rr_sharc_pre();
                         let _ = self.pso_rr_kpcn_diffuse();
                         let _ = self.pso_rr_spec_filter();
@@ -261,8 +377,24 @@ mod imp {
                     }
                 }
                 RenderEngineKind::Realtime => {
+                    if cfg.denoise == DenoiseMode::Oidn3Temporal {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = self.pso_realtime_oidn3();
+                            let _ = self.pso_tonemap_cas_f4();
+                            let _ = self.oidn3_pipes();
+                            let _ = self.oidn3_temporal_weights();
+                        }
+                        return;
+                    }
                     let _ = self.pso_realtime();
-                    if cfg.denoise != DenoiseMode::Off {
+                    if cfg.denoise == DenoiseMode::Oidn3 {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = self.oidn3_pipes();
+                            let _ = self.oidn3_spatial_weights();
+                        }
+                    } else if cfg.denoise != DenoiseMode::Off {
                         let _ = self.pso_shadow_denoise();
                     }
                     let scale = cfg.rt_render_scale.clamp(0.5, 1.0);
@@ -277,7 +409,13 @@ mod imp {
                 }
                 RenderEngineKind::Fast => {
                     let _ = self.pso_realtime();
-                    if cfg.denoise != DenoiseMode::Off {
+                    if cfg.denoise.is_oidn3() {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = self.oidn3_pipes();
+                            let _ = self.oidn3_spatial_weights();
+                        }
+                    } else if cfg.denoise != DenoiseMode::Off {
                         let _ = self.pso_shadow_denoise();
                     }
                 }
@@ -550,6 +688,43 @@ mod imp {
         }
     }
 
+    /// Lazily allocated Metal AOV + recurrent workspace buffers for `DenoiseMode::Oidn3Temporal`.
+    #[cfg(target_os = "macos")]
+    struct Oidn3TemporalGpuBuffers {
+        dalb_buf: Buffer,
+        salb_buf: Buffer,
+        nrm_rgh_buf: Buffer,
+        depth_buf: Buffer,
+        mv3_buf: Buffer,
+        out_f4_buf: Buffer,
+        ws: crate::oidn3_metal::Oidn3MetalWorkspace,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Oidn3TemporalGpuBuffers {
+        fn new(ctx: &GpuContext, rw: u32, rh: u32, ow: u32, oh: u32) -> Result<Self, String> {
+            let n = pixel_count(rw, rh)?;
+            let n_out = pixel_count(ow, oh)?;
+            Ok(Self {
+                dalb_buf: ctx.device.new_private_buffer_empty(n * 16)?,
+                salb_buf: ctx.device.new_private_buffer_empty(n * 16)?,
+                nrm_rgh_buf: ctx.device.new_private_buffer_empty(n * 16)?,
+                depth_buf: ctx.device.new_private_buffer_empty(n * 4)?,
+                mv3_buf: ctx.device.new_private_buffer_empty(n * 16)?,
+                out_f4_buf: ctx.device.new_buffer_empty(n_out * 16)?,
+                ws: crate::oidn3_metal::Oidn3MetalWorkspace::new(
+                    &ctx.device,
+                    &ctx.queue,
+                    rw as usize,
+                    rh as usize,
+                    ow as usize,
+                    oh as usize,
+                    true,
+                )?,
+            })
+        }
+    }
+
     struct GpuRrBuffers {
         pixel_count: usize,
         rr_diff_a: Buffer,
@@ -646,6 +821,8 @@ mod imp {
         np_buf: Buffer,
         pp_buf: Buffer,
         rgba8_buf: Buffer,
+        #[cfg(target_os = "macos")]
+        oidn3_temporal: Option<Oidn3TemporalGpuBuffers>,
         render_w: u32,
         render_h: u32,
         out_w: u32,
@@ -723,6 +900,8 @@ mod imp {
                 np_buf,
                 pp_buf,
                 rgba8_buf,
+                #[cfg(target_os = "macos")]
+                oidn3_temporal: None,
                 render_w,
                 render_h,
                 out_w,
@@ -738,6 +917,25 @@ mod imp {
                 return Ok(());
             }
             *self = Self::new_with_out(ctx, rw, rh, ow, oh)?;
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        fn ensure_oidn3_temporal(
+            &mut self,
+            ctx: &GpuContext,
+            rw: u32,
+            rh: u32,
+            ow: u32,
+            oh: u32,
+        ) -> Result<(), String> {
+            let needs_init = match &self.oidn3_temporal {
+                Some(b) => !b.ws.matches(rw as usize, rh as usize, ow as usize, oh as usize, true),
+                None => true,
+            };
+            if needs_init {
+                self.oidn3_temporal = Some(Oidn3TemporalGpuBuffers::new(ctx, rw, rh, ow, oh)?);
+            }
             Ok(())
         }
     }
@@ -979,6 +1177,7 @@ mod imp {
         let t_kern0 = Instant::now();
 
         let mut gpu_rr_applied = false;
+        let mut gpu_oidn3_applied = false;
         let mut gpu_sr_applied = false;
         let mut buffers = match cfg.engine {
             RenderEngineKind::Path => {
@@ -1181,7 +1380,49 @@ mod imp {
                         }
                     }
                 }
-                if cfg.denoise != DenoiseMode::Off {
+                if cfg.denoise.is_oidn3() {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if tiled || dump_aov_dir.is_some() {
+                            if !tiled {
+                                ctx.queue.dispatch_2d_args_sync(pso_pt, &pt_args, w, h)?;
+                            }
+                            if let Some(ref dir) = dump_aov_dir {
+                                dump_raw_aovs(dir)?;
+                            }
+                            ctx.run_oidn3_spatial_pixel_out(&out_buf, w, h, &[])?;
+                        } else {
+                            // Chain Path Trace + OIDN 3 Spatial into ONE Metal command buffer!
+                            let tg_w = 8usize.min(pso_pt.max_threads.max(1));
+                            let tg_h = 8usize.min((pso_pt.max_threads / tg_w).max(1));
+                            let pre = [crate::metal_ffi::MetalDispatch {
+                                pso: pso_pt,
+                                args: &pt_args,
+                                grid: crate::metal_ffi::MTLSize { width: w, height: h, depth: 1 },
+                                threadgroup: crate::metal_ffi::MTLSize { width: tg_w, height: tg_h, depth: 1 },
+                                by_threadgroups: false,
+                            }];
+                            ctx.run_oidn3_spatial_pixel_out(&out_buf, w, h, &pre)?;
+                        }
+                        gpu_oidn3_applied = true;
+                        if let Some(ref dir) = dump_aov_dir {
+                            std::fs::write(
+                                dir.join("gpu_denoised_pixel_out.f32"),
+                                out_buf.as_slice::<u8>(n * std::mem::size_of::<GpuPixelOut>()),
+                            )
+                            .map_err(|e| format!("write gpu_denoised_pixel_out.f32: {e}"))?;
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        if !tiled {
+                            ctx.queue.dispatch_2d_args_sync(pso_pt, &pt_args, w, h)?;
+                        }
+                        if let Some(ref dir) = dump_aov_dir {
+                            dump_raw_aovs(dir)?;
+                        }
+                    }
+                } else if cfg.denoise != DenoiseMode::Off {
                     let pso_rr_sharc_pre = ctx.pso_rr_sharc_pre()?;
                     let pso_rr_kpcn_diffuse = ctx.pso_rr_kpcn_diffuse()?;
                     let pso_rr_spec_filter = ctx.pso_rr_spec_filter()?;
@@ -1392,8 +1633,15 @@ mod imp {
                 }
             }
             RenderEngineKind::Realtime | RenderEngineKind::Fast => {
+                let min_scale = if cfg.engine == RenderEngineKind::Realtime
+                    && cfg.denoise == DenoiseMode::Oidn3Temporal
+                {
+                    1.0 / 3.0
+                } else {
+                    0.5
+                };
                 let scale = if cfg.engine == RenderEngineKind::Realtime {
-                    cfg.rt_render_scale.clamp(0.5, 1.0)
+                    cfg.rt_render_scale.clamp(min_scale, 1.0)
                 } else {
                     1.0
                 };
@@ -1409,14 +1657,156 @@ mod imp {
                     cfg.taa_frames.max(1)
                 };
                 let n = (rw * rh) as usize;
+
+                // OIDN 3 Temporal Denoise + Upscale (1x..3x) on Metal GPU
+                if cfg.engine == RenderEngineKind::Realtime && cfg.denoise == DenoiseMode::Oidn3Temporal {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let pso_rt_oidn3 = ctx.pso_realtime_oidn3()?;
+                        let pso_tm_f4 = ctx.pso_tonemap_cas_f4()?;
+                        let pipes = ctx.oidn3_pipes()?;
+                        let weights = ctx.oidn3_temporal_weights()?;
+                        let mut sess = GpuRealtimeSession::new_with_out(ctx, rw, rh, cfg.width, cfg.height)?;
+                        sess.ensure_oidn3_temporal(ctx, rw, rh, cfg.width, cfg.height)?;
+                        let tb = sess.oidn3_temporal.as_mut().expect("just initialized");
+                        sess.pp_buf.as_mut_slice::<GpuPostParams>(1)[0] = GpuPostParams {
+                            dims: [rw, rh, cfg.width, cfg.height],
+                            tone_opts: [
+                                2.0f32.powf(cfg.exposure_ev),
+                                cfg.rt_sharpen,
+                                if cfg.transparent_bg { 1.0 } else { 0.0 },
+                                tonemap_to_u32(cfg.tonemap),
+                            ],
+                        };
+                        let tm_args: [Arg<'_>; 4] = [
+                            Arg::Buffer(&tb.out_f4_buf),
+                            Arg::Buffer(&sess.pp_buf),
+                            Arg::Buffer(&sess.rgba8_buf),
+                            Arg::Buffer(&ctx.filmic_lut),
+                        ];
+                        let rt_tg_w = 8usize.min(pso_rt_oidn3.max_threads.max(1));
+                        let rt_tg_h = 8usize.min((pso_rt_oidn3.max_threads / rt_tg_w).max(1));
+                        let tm_tg_w = 8usize.min(pso_tm_f4.max_threads.max(1));
+                        let tm_tg_h = 8usize.min((pso_tm_f4.max_threads / tm_tg_w).max(1));
+                        for f in 0..frames {
+                            let jit = if frames > 1 {
+                                let phase = (f % 16) + 1;
+                                (halton(phase, 2) - 0.5, halton(phase, 3) - 0.5)
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            let fp = build_frame_params(
+                                &scene.camera,
+                                &rt_cfg,
+                                gpu_scene.root_node,
+                                gpu_scene.num_lights,
+                                gpu_scene.scene_opts_bits(false),
+                                f,
+                                jit,
+                                Some(&scene.camera),
+                                0.0,
+                                true,
+                            );
+                            sess.fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
+                            let rt_args: [Arg<'_>; 19] = [
+                                Arg::Accel(&gpu_scene.accel),
+                                Arg::Buffer(&gpu_scene.verts),
+                                Arg::Buffer(&gpu_scene.tri_indices),
+                                Arg::Buffer(&gpu_scene.tri_mats),
+                                Arg::Buffer(&gpu_scene.instances),
+                                Arg::Buffer(&gpu_scene.materials),
+                                Arg::Buffer(&gpu_scene.tex_descs),
+                                Arg::Buffer(&gpu_scene.tex_pixels),
+                                Arg::Buffer(&gpu_scene.lights),
+                                Arg::Buffer(&gpu_scene.env_header),
+                                Arg::Buffer(&gpu_scene.env_pixels),
+                                Arg::Buffer(&sess.fp_buf),
+                                Arg::Buffer(&sess.out_buf),
+                                Arg::Buffer(&tb.dalb_buf),
+                                Arg::Buffer(&tb.salb_buf),
+                                Arg::Buffer(&tb.nrm_rgh_buf),
+                                Arg::Buffer(&tb.depth_buf),
+                                Arg::Buffer(&tb.mv3_buf),
+                                Arg::Buffer(&gpu_scene.shader_ops),
+                            ];
+                            let pre = [crate::metal_ffi::MetalDispatch {
+                                pso: pso_rt_oidn3,
+                                args: &rt_args,
+                                grid: crate::metal_ffi::MTLSize { width: rw as usize, height: rh as usize, depth: 1 },
+                                threadgroup: crate::metal_ffi::MTLSize { width: rt_tg_w, height: rt_tg_h, depth: 1 },
+                                by_threadgroups: false,
+                            }];
+                            let epi_one = [crate::metal_ffi::MetalDispatch {
+                                pso: pso_tm_f4,
+                                args: &tm_args,
+                                grid: crate::metal_ffi::MTLSize { width: cfg.width as usize, height: cfg.height as usize, depth: 1 },
+                                threadgroup: crate::metal_ffi::MTLSize { width: tm_tg_w, height: tm_tg_h, depth: 1 },
+                                by_threadgroups: false,
+                            }];
+                            let epi: &[crate::metal_ffi::MetalDispatch<'_>] = if f + 1 == frames { &epi_one } else { &[] };
+                            crate::oidn3_metal::execute_temporal_with_workspace_chained(
+                                &ctx.queue,
+                                pipes,
+                                weights,
+                                &mut tb.ws,
+                                &sess.out_buf,
+                                &tb.dalb_buf,
+                                &tb.salb_buf,
+                                &tb.nrm_rgh_buf,
+                                &tb.depth_buf,
+                                &tb.mv3_buf,
+                                &tb.out_f4_buf,
+                                4,
+                                1,
+                                [-jit.0, -jit.1],
+                                None,
+                                f == 0,
+                                &pre,
+                                epi,
+                            )?;
+                        }
+                        let oidn_rgba8 = sess.rgba8_buf.as_slice::<u8>((cfg.width * cfg.height * 4) as usize).to_vec();
+                        let mut rb = RenderBuffers::new(rw, rh, scene.lights.len());
+                        unpack_gpu_pixels(sess.out_buf.as_slice::<GpuPixelOut>(n), &mut rb, rw, rh, scene.lights.len());
+                        if rw == cfg.width && rh == cfg.height {
+                            let denoised_f4 = tb.out_f4_buf.as_slice::<[f32; 4]>(n);
+                            for (dst, src) in rb.beauty.iter_mut().zip(denoised_f4.iter()) {
+                                *dst = Vec3::new(src[0], src[1], src[2]);
+                            }
+                        }
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        let mut audit_cfg = *cfg;
+                        audit_cfg.width = rw;
+                        audit_cfg.height = rh;
+                        let audit_rgba = if rw == cfg.width && rh == cfg.height {
+                            oidn_rgba8.clone()
+                        } else {
+                            postfx::resolve_to_rgba8(&rb, cfg.tonemap, cfg.exposure_ev, cfg.auto_exposure, cfg.transparent_bg)
+                        };
+                        let audit = oracle::audit_render_no_bvh(scene, &rb, &audit_rgba, &audit_cfg, elapsed_ms);
+                        let mut summary = audit.format_summary(scene, cfg);
+                        let backend_tag = format!(" {BACKEND_NAME}({}+oidn3t):", ctx.device_name());
+                        summary = summary.replacen(" cpu:", &backend_tag, 1);
+                        return Ok(RenderOutput { buffers: rb, rgba8: oidn_rgba8, audit, summary });
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        return Err("OIDN 3 temporal GPU path requires macOS Metal; use --backend cpu for CPU temporal OIDN 3".into());
+                    }
+                }
+
                 let out_buf = ctx.device.new_readback_buffer(n * std::mem::size_of::<GpuPixelOut>())?;
                 let history_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<[f32; 4]>())?;
                 let mv_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<[f32; 2]>())?;
 
                 let pso_rt = ctx.pso_realtime()?;
-                let run_shadow_denoise = gpu_scene.num_lights > 0 && cfg.denoise != DenoiseMode::Off;
+                let run_shadow_denoise = gpu_scene.num_lights > 0
+                    && cfg.denoise != DenoiseMode::Off
+                    && !cfg.denoise.is_oidn3();
                 let pso_sd = if run_shadow_denoise { Some(ctx.pso_shadow_denoise()?) } else { None };
-                let use_metal_sr = cfg.engine == RenderEngineKind::Realtime && (rw != cfg.width || rh != cfg.height);
+                let use_metal_sr = cfg.engine == RenderEngineKind::Realtime
+                    && (rw != cfg.width || rh != cfg.height)
+                    && !cfg.denoise.is_oidn3();
                 if use_metal_sr {
                     let pso_sr_analysis = ctx.pso_sr_analysis()?;
                     let pso_sr_resolve = ctx.pso_sr_resolve()?;
@@ -1669,6 +2059,11 @@ mod imp {
                     }
                 }
                 ctx.queue.dispatch_2d_chain_sync(&passes)?;
+                #[cfg(target_os = "macos")]
+                if cfg.denoise.is_oidn3() {
+                    ctx.run_oidn3_spatial_pixel_out(&out_buf, rw as usize, rh as usize, &[])?;
+                    gpu_oidn3_applied = true;
+                }
                 let mut rb = RenderBuffers::new(rw, rh, scene.lights.len());
                 unpack_gpu_pixels(out_buf.as_slice::<GpuPixelOut>(n), &mut rb, rw, rh, scene.lights.len());
                 let _ = &mut gpu_sr_applied;
@@ -1682,11 +2077,14 @@ mod imp {
             let denoise_atten = match cfg.denoise {
                 DenoiseMode::Atrous5x5 => 0.32,
                 DenoiseMode::Fast3x3 => 0.55,
+                DenoiseMode::Oidn3 | DenoiseMode::Oidn3Temporal => 0.25,
                 DenoiseMode::Off => 1.0,
             };
             buffers.noise_p95 *= denoise_atten;
         }
-        if cfg.engine == RenderEngineKind::Path && !gpu_rr_applied {
+        if (cfg.engine == RenderEngineKind::Path && !gpu_rr_applied && !gpu_oidn3_applied)
+            || (cfg.denoise.is_oidn3() && !gpu_oidn3_applied)
+        {
             postfx::denoise_atrous(&mut buffers, cfg.denoise);
         }
         if (cfg.bloom_strength > 1e-4 || cfg.lens_dispersion > 1e-4)
@@ -1747,7 +2145,13 @@ mod imp {
             );
         }
         let mut summary = audit.format_summary(scene, cfg);
-        let suffix = if gpu_rr_applied { "+rr" } else { "" };
+        let suffix = if gpu_oidn3_applied {
+            "+oidn3"
+        } else if gpu_rr_applied {
+            "+rr"
+        } else {
+            ""
+        };
         let backend_tag = format!(" {BACKEND_NAME}({}{suffix}):", ctx.device_name());
         summary = summary.replacen(" cpu:", &backend_tag, 1);
 
@@ -1762,7 +2166,12 @@ mod imp {
         cfg: &RenderConfig,
         session: &mut GpuRealtimeSession,
     ) -> Result<Vec<u8>, String> {
-        let scale = cfg.rt_render_scale.clamp(0.5, 1.0);
+        let min_scale = if cfg.denoise == DenoiseMode::Oidn3Temporal {
+            1.0 / 3.0
+        } else {
+            0.5
+        };
+        let scale = cfg.rt_render_scale.clamp(min_scale, 1.0);
         let rw = scaled_extent(cfg.width, scale);
         let rh = scaled_extent(cfg.height, scale);
         let ow = cfg.width;
@@ -1772,6 +2181,117 @@ mod imp {
         let mut rt_cfg = *cfg;
         rt_cfg.width = rw;
         rt_cfg.height = rh;
+
+        if cfg.denoise == DenoiseMode::Oidn3Temporal {
+            #[cfg(target_os = "macos")]
+            {
+                let pso_rt_oidn3 = ctx.pso_realtime_oidn3()?;
+                let pso_tm_f4 = ctx.pso_tonemap_cas_f4()?;
+                let pipes = ctx.oidn3_pipes()?;
+                let weights = ctx.oidn3_temporal_weights()?;
+                let is_still = session.prev_cam.as_ref().map(|pc| cameras_match(pc, &scene.camera)).unwrap_or(false);
+                let phase = (session.frame_idx % 16) + 1;
+                let jit = (halton(phase, 2) - 0.5, halton(phase, 3) - 0.5);
+                let fp = build_frame_params(
+                    &scene.camera,
+                    &rt_cfg,
+                    gpu_scene.root_node,
+                    gpu_scene.num_lights,
+                    gpu_scene.scene_opts_bits(false),
+                    session.frame_idx,
+                    jit,
+                    session.prev_cam.as_ref(),
+                    0.0,
+                    is_still,
+                );
+                session.fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
+                session.pp_buf.as_mut_slice::<GpuPostParams>(1)[0] = GpuPostParams {
+                    dims: [rw, rh, ow, oh],
+                    tone_opts: [
+                        2.0f32.powf(cfg.exposure_ev),
+                        cfg.rt_sharpen,
+                        if cfg.transparent_bg { 1.0 } else { 0.0 },
+                        tonemap_to_u32(cfg.tonemap),
+                    ],
+                };
+                let reset_history = session.frame_idx == 0;
+                session.ensure_oidn3_temporal(ctx, rw, rh, ow, oh)?;
+                let tb = session.oidn3_temporal.as_mut().expect("just initialized");
+                let rt_args: [Arg<'_>; 19] = [
+                    Arg::Accel(&gpu_scene.accel),
+                    Arg::Buffer(&gpu_scene.verts),
+                    Arg::Buffer(&gpu_scene.tri_indices),
+                    Arg::Buffer(&gpu_scene.tri_mats),
+                    Arg::Buffer(&gpu_scene.instances),
+                    Arg::Buffer(&gpu_scene.materials),
+                    Arg::Buffer(&gpu_scene.tex_descs),
+                    Arg::Buffer(&gpu_scene.tex_pixels),
+                    Arg::Buffer(&gpu_scene.lights),
+                    Arg::Buffer(&gpu_scene.env_header),
+                    Arg::Buffer(&gpu_scene.env_pixels),
+                    Arg::Buffer(&session.fp_buf),
+                    Arg::Buffer(&session.out_buf),
+                    Arg::Buffer(&tb.dalb_buf),
+                    Arg::Buffer(&tb.salb_buf),
+                    Arg::Buffer(&tb.nrm_rgh_buf),
+                    Arg::Buffer(&tb.depth_buf),
+                    Arg::Buffer(&tb.mv3_buf),
+                    Arg::Buffer(&gpu_scene.shader_ops),
+                ];
+                let tm_args: [Arg<'_>; 4] = [
+                    Arg::Buffer(&tb.out_f4_buf),
+                    Arg::Buffer(&session.pp_buf),
+                    Arg::Buffer(&session.rgba8_buf),
+                    Arg::Buffer(&ctx.filmic_lut),
+                ];
+                let rt_tg_w = 8usize.min(pso_rt_oidn3.max_threads.max(1));
+                let rt_tg_h = 8usize.min((pso_rt_oidn3.max_threads / rt_tg_w).max(1));
+                let tm_tg_w = 8usize.min(pso_tm_f4.max_threads.max(1));
+                let tm_tg_h = 8usize.min((pso_tm_f4.max_threads / tm_tg_w).max(1));
+                let pre = [crate::metal_ffi::MetalDispatch {
+                    pso: pso_rt_oidn3,
+                    args: &rt_args,
+                    grid: crate::metal_ffi::MTLSize { width: rw as usize, height: rh as usize, depth: 1 },
+                    threadgroup: crate::metal_ffi::MTLSize { width: rt_tg_w, height: rt_tg_h, depth: 1 },
+                    by_threadgroups: false,
+                }];
+                let epi = [crate::metal_ffi::MetalDispatch {
+                    pso: pso_tm_f4,
+                    args: &tm_args,
+                    grid: crate::metal_ffi::MTLSize { width: ow as usize, height: oh as usize, depth: 1 },
+                    threadgroup: crate::metal_ffi::MTLSize { width: tm_tg_w, height: tm_tg_h, depth: 1 },
+                    by_threadgroups: false,
+                }];
+                crate::oidn3_metal::execute_temporal_with_workspace_chained(
+                    &ctx.queue,
+                    pipes,
+                    weights,
+                    &mut tb.ws,
+                    &session.out_buf,
+                    &tb.dalb_buf,
+                    &tb.salb_buf,
+                    &tb.nrm_rgh_buf,
+                    &tb.depth_buf,
+                    &tb.mv3_buf,
+                    &tb.out_f4_buf,
+                    4,
+                    1,
+                    [-jit.0, -jit.1],
+                    None,
+                    reset_history,
+                    &pre,
+                    &epi,
+                )?;
+                let rgba8 = session.rgba8_buf.as_slice::<u8>((ow * oh * 4) as usize).to_vec();
+                session.prev_cam = Some(scene.camera.clone());
+                session.frame_idx = session.frame_idx.wrapping_add(1);
+                return Ok(rgba8);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return Err("OIDN 3 temporal GPU path requires macOS Metal; use --backend cpu for CPU temporal OIDN 3".into());
+            }
+        }
 
         let use_metal_sr = rw != ow || rh != oh || cfg.taa_frames > 1;
         let is_still = session.prev_cam.as_ref().map(|pc| cameras_match(pc, &scene.camera)).unwrap_or(false);
@@ -3069,6 +3589,102 @@ mod tests {
             pt_shaft > 0.15 && pt_shaft > pt_shadowed * 2.0,
             "PT volumetric shaft ({pt_shaft:.3}) should shine clearly above shadowed fog ({pt_shadowed:.3})"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpu_oidn3_spatial_and_temporal_end_to_end() {
+        use jolteon_ir::DenoiseMode;
+        if let Ok(dir) = std::env::var("JOLTEON_OIDN3_TEST_WEIGHTS_DIR") {
+            if !dir.is_empty() && std::env::var_os("JOLTEON_OIDN3_WEIGHTS_DIR").is_none() {
+                std::env::set_var("JOLTEON_OIDN3_WEIGHTS_DIR", dir);
+            }
+        }
+        if jolteon_cpu::oidn3::resolve_weights_path(jolteon_cpu::oidn3::Oidn3ModelKind::Spatial).is_err()
+            || jolteon_cpu::oidn3::resolve_weights_path(jolteon_cpu::oidn3::Oidn3ModelKind::Temporal).is_err()
+        {
+            return;
+        }
+        let Some(ctx) = test_gpu_context() else { return };
+        let mut scene = make_test_scene();
+
+        // 1. Path Tracer + Metal OIDN 3 Spatial
+        let pt_raw = render_scene_gpu(
+            &ctx,
+            &scene,
+            &RenderConfig {
+                width: 128,
+                height: 128,
+                engine: RenderEngineKind::Path,
+                spp: 4,
+                denoise: DenoiseMode::Off,
+                ..RenderConfig::default()
+            },
+        )
+        .expect("GPU raw 4spp PT");
+        let pt_oidn = render_scene_gpu(
+            &ctx,
+            &scene,
+            &RenderConfig {
+                width: 128,
+                height: 128,
+                engine: RenderEngineKind::Path,
+                spp: 4,
+                denoise: DenoiseMode::Oidn3,
+                ..RenderConfig::default()
+            },
+        )
+        .expect("GPU OIDN 3 Spatial PT");
+        assert!(pt_oidn.summary.contains("+oidn3"), "expected +oidn3 tag, got: {}", pt_oidn.summary);
+        assert!(pt_oidn.audit.strict_pass, "OIDN 3 PT strict failed: {:?}", pt_oidn.audit.failures);
+        assert!(pt_oidn.buffers.beauty.iter().all(|c| c.x.is_finite() && c.y.is_finite() && c.z.is_finite()));
+        assert_ne!(pt_raw.rgba8, pt_oidn.rgba8, "OIDN 3 spatial should denoise the raw 4spp render");
+
+        // 2. Realtime + Metal OIDN 3 Temporal 2x Upscale (single render_scene_gpu call, 3 jittered frames)
+        let rt_oidn = render_scene_gpu(
+            &ctx,
+            &scene,
+            &RenderConfig {
+                width: 128,
+                height: 128,
+                engine: RenderEngineKind::Realtime,
+                taa_frames: 3,
+                rt_render_scale: 0.5,
+                denoise: DenoiseMode::Oidn3Temporal,
+                ..RenderConfig::default()
+            },
+        )
+        .expect("GPU OIDN 3 Temporal 2x upscale");
+        assert!(rt_oidn.summary.contains("+oidn3t"), "expected +oidn3t tag, got: {}", rt_oidn.summary);
+        assert_eq!(rt_oidn.rgba8.len(), 128 * 128 * 4);
+        assert!(rt_oidn.audit.strict_pass, "OIDN 3 Temporal strict failed: {:?}", rt_oidn.audit.failures);
+
+        // 3. Interactive / turntable multi-frame render_realtime_step_gpu at 2x and 3x upscale
+        let env = BakedEnv::build(&scene.env);
+        let uploaded = GpuUploadedScene::upload_scene(&ctx, &scene, &env, false, 0).expect("upload");
+        let mut sess = GpuRealtimeSession::new(&ctx, 64, 64, scene.lights.len()).expect("session");
+        let bounds = scene.hero_bounds(false, 0);
+        for &(scale, expected_w, expected_h) in &[(0.5f32, 128u32, 128u32), (1.0 / 3.0, 128u32, 128u32)] {
+            let cfg = RenderConfig {
+                width: expected_w,
+                height: expected_h,
+                engine: RenderEngineKind::Realtime,
+                rt_render_scale: scale,
+                denoise: DenoiseMode::Oidn3Temporal,
+                ..RenderConfig::default()
+            };
+            for f in 0..4u32 {
+                let az = 32.0 + (f as f32) * 5.0;
+                scene.camera.frame_aabb(bounds, 0.72, az, 22.0, 1.0);
+                let rgba = render_realtime_step_gpu(&ctx, &uploaded, &scene, &cfg, &mut sess)
+                    .expect("OIDN 3 temporal step");
+                assert_eq!(rgba.len(), (expected_w * expected_h * 4) as usize);
+                assert!(
+                    rgba.chunks_exact(4).any(|px| px[0] > 15 && px[0] < 245),
+                    "frame {f} scale={scale:.2} produced degenerate output"
+                );
+            }
+        }
     }
 
     #[test]

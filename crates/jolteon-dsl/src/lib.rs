@@ -50,7 +50,7 @@ Meter:
 Camera & Render:
   focus(parts="a,b", tags="top,side", lineage=(3,7), context_spp=4, dilate=1) | focus(off)  # pt only: full spp where paths touch the focus (Sculta --provenance .glb)
   camera(fov=45, lens=, sensor=36, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z), up=(0,0,1), near=0.05, far=, k1=0, k2=0, k3=0, k4=0, p1=0, p2=0) | frame(hero, fill=0.72, az=32, el=22) | focus_on(part)
-  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, strict=true, audit=true)"#
+  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"oidn3"|"oidn3_temporal"|"off", ev=0, auto_ev=false, bloom=0.03, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, strict=true, audit=true)"#
 }
 
 /// GBNF grammar for constrained decoding (`jolteon spec --gbnf`).
@@ -638,8 +638,8 @@ impl Session {
         self.scene.camera.sync_lens_fov(aspect);
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
-        // Focused path tracing needs the whole frame (dilation, second pass), so it skips streaming.
-        if px > 2_000_000 && self.scene.focus.is_none() {
+        // Focused path tracing and OIDN 3 need the whole frame, so they skip streaming.
+        if px > 2_000_000 && self.scene.focus.is_none() && !self.config.denoise.is_oidn3() {
             let f = std::fs::File::create(out_path)
                 .map_err(|e| format!("create '{}': {e}", out_path.display()))?;
             let writer = std::io::BufWriter::with_capacity(65_536, f);
@@ -772,10 +772,10 @@ impl Session {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn export_png_to_path(&mut self, path: &std::path::Path) -> Result<usize, String> {
         let px = self.config.width as u64 * self.config.height as u64;
-        if px > 2_000_000 && self.last_render.is_none() {
+        if px > 2_000_000 && self.last_render.is_none() && !self.config.denoise.is_oidn3() {
             let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
-        self.scene.camera.sync_lens_fov(aspect);
-        let bvh = self.get_or_build_bvh();
+            self.scene.camera.sync_lens_fov(aspect);
+            let bvh = self.get_or_build_bvh();
             let env = self.get_or_build_env();
             let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
             let writer = std::io::BufWriter::with_capacity(65_536, f);
@@ -1288,7 +1288,7 @@ impl Session {
                 if let Some(csm) = args.f32_kw("csm") { self.config.csm_cascades = (csm as u32).clamp(1, 4); }
                 if let Some(fxaa) = args.bool_kw("fxaa") { self.config.fxaa_enabled = fxaa; }
                 if let Some(sc) = args.f32_kw("rt_scale").or_else(|| args.f32_kw("scale")) {
-                    self.config.rt_render_scale = sc.clamp(0.5, 1.0);
+                    self.config.rt_render_scale = sc.clamp(1.0 / 3.0, 1.0);
                 }
                 if let Some(sh) = args.f32_kw("sharpen").or_else(|| args.f32_kw("cas")) {
                     self.config.rt_sharpen = sh.clamp(0.0, 1.0);
@@ -1296,11 +1296,7 @@ impl Session {
                 if let Some(b) = args.f32_kw("bounces") { self.config.max_bounces = (b as u32).clamp(1, 16); }
                 if let Some(t) = args.str_kw("tone").and_then(ToneMapper::from_str_opt) { self.config.tonemap = t; }
                 if let Some(d) = args.str_kw("denoise") {
-                    self.config.denoise = match d.to_ascii_lowercase().as_str() {
-                        "off" | "none" => DenoiseMode::Off,
-                        "fast" | "3x3" => DenoiseMode::Fast3x3,
-                        _ => DenoiseMode::Atrous5x5,
-                    };
+                    self.config.denoise = DenoiseMode::from_str_opt(d).unwrap_or(DenoiseMode::Atrous5x5);
                 }
                 if let Some(ev) = args.f32_kw("ev") { self.config.exposure_ev = ev; }
                 if let Some(ae) = args.bool_kw("auto_ev") { self.config.auto_exposure = ae; }
@@ -2237,4 +2233,37 @@ fn apply_photometric(light: &mut Light, args: &CallArgs, allowed: &[&str]) -> Re
     if let Some(cd) = value("cd")? { light.set_candela(cd); }
     if let Some(lx) = value("lux")? { light.set_lux(lx); }
     Ok(())
+}
+
+#[cfg(test)]
+mod oidn3_dsl_tests {
+    use super::*;
+
+    #[test]
+    fn dsl_parses_oidn3_denoise_modes_and_3x_rt_scale() {
+        let mut s = Session::new();
+        let r1 = s.eval_probe(
+            r#"
+            studio_cyclorama(size=10)
+            hero = sphere(0.5) | ground(z=0)
+            camera(fov=45) | frame(hero)
+            render(engine="pt", res=(64,64), spp=4, denoise="oidn3")
+            "#,
+            false,
+        );
+        assert!(r1.summary.starts_with("OK ") || r1.summary.starts_with("WARN "), "unexpected: {}", r1.summary);
+        assert_eq!(s.config.denoise, DenoiseMode::Oidn3);
+
+        let r2 = s.eval_probe(
+            r#"render(engine="realtime", res=(96,96), taa=2, rt_scale=0.34, denoise="oidn3_temporal")"#,
+            false,
+        );
+        assert!(!r2.summary.starts_with("ERR [dsl]"), "unexpected: {}", r2.summary);
+        assert_eq!(s.config.denoise, DenoiseMode::Oidn3Temporal);
+        assert!((s.config.rt_render_scale - 0.34).abs() < 1e-4);
+
+        // rt_scale below 1/3 clamps cleanly to 1/3
+        let _ = s.eval_probe(r#"render(rt_scale=0.1)"#, false);
+        assert!((s.config.rt_render_scale - (1.0 / 3.0)).abs() < 1e-5);
+    }
 }

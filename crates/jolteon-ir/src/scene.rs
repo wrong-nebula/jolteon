@@ -1488,6 +1488,33 @@ pub enum DenoiseMode {
     Off,
     Fast3x3,
     Atrous5x5,
+    /// Intel Open Image Denoise 3 `RTViewportSpatialDenoise` (5×5 KPUNet, color + albedo + normal).
+    Oidn3,
+    /// Intel Open Image Denoise 3 `RTViewportTemporalDenoiseUpscale` (3×3 recurrent KPUNet + 1×–3× upscale).
+    Oidn3Temporal,
+}
+
+impl DenoiseMode {
+    /// Returns `true` for either OIDN 3 viewport filter variant.
+    #[must_use]
+    pub const fn is_oidn3(self) -> bool {
+        matches!(self, Self::Oidn3 | Self::Oidn3Temporal)
+    }
+
+    /// Parse a CLI/DSL denoiser name.
+    #[must_use]
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "fast" | "3x3" => Some(Self::Fast3x3),
+            "atrous" | "5x5" => Some(Self::Atrous5x5),
+            "oidn3" | "oidn" | "oidn3_spatial" | "oidn3-spatial" => Some(Self::Oidn3),
+            "oidn3_temporal" | "oidn3-temporal" | "oidn3_upscale" | "oidn3-upscale" => {
+                Some(Self::Oidn3Temporal)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

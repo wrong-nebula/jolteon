@@ -700,6 +700,7 @@ pub fn render_path_cycles_with_mode(
                     let denoise_atten = match cfg.denoise {
                         jolteon_ir::DenoiseMode::Atrous5x5 => 0.32,
                         jolteon_ir::DenoiseMode::Fast3x3 => 0.55,
+                        jolteon_ir::DenoiseMode::Oidn3 | jolteon_ir::DenoiseMode::Oidn3Temporal => 0.25,
                         jolteon_ir::DenoiseMode::Off => 1.0,
                     };
                     (se.max(diff.x + diff.y + diff.z) / sig) * denoise_atten

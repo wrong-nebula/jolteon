@@ -6,7 +6,7 @@
   <img src="assets/01_hero.png" alt="Jolteon — 1 MB Pure-Rust Headless 3D Renderer for AI Agents" width="100%" />
 </p>
 
-Jolteon replaces heavyweight headless Blender stacks (`953 MB`) and headless Chromium + Three.js pipelines (`~1.5 GB`) for AI agents with a single pure-Rust binary—combining a 6-line declarative pipe language (`Jolteon-Pipe`), three physically based engines (`realtime`, `fast`, `pt`), OpenPBR v1.1.2 shading, a `7,080 B` neural ray reconstructor (`MetalRR`), and a 9-invariant `--strict` mathematical render oracle. Built to run solo or compose cleanly with [`forma`](https://github.com/wrong-nebula/forma) and `hullyeah`.
+Jolteon replaces heavyweight headless Blender stacks (`953 MB`) and headless Chromium + Three.js pipelines (`~1.5 GB`) for AI agents with a single pure-Rust binary—combining a 6-line declarative pipe language (`Jolteon-Pipe`), three physically based engines (`realtime`, `fast`, `pt`), OpenPBR v1.1.2 shading, an embedded `7,080 B` neural ray reconstructor (`MetalRR`), optional runtime-loaded Intel Open Image Denoise 3 (`oidn3` / `oidn3_temporal`), and a 9-invariant `--strict` mathematical render oracle. Built to run solo or compose cleanly with [`forma`](https://github.com/wrong-nebula/forma) and `hullyeah`.
 
 | Metric (`Apple M1`, `macOS arm64`) | **Blender 5.3.0** | **Three.js `v0.187` (Chrome)** | **Jolteon (CPU / Metal 3)** | Delta |
 |---|---:|---:|---:|---:|
@@ -73,6 +73,44 @@ jolteon render asset.glb --env studio.hdr --env-rot 45 --mode pt --spp 32 --out 
 # Evaluate the saved Blender scene, materials, modifiers, and active camera
 jolteon render asset.blend --mode pt --spp 16 --out asset.png
 ```
+
+### Intel Open Image Denoise 3 (`oidn3` · `oidn3_temporal`)
+
+Jolteon includes a pure-Rust CPU (`aarch64` NEON `vdotq_s32` / `x86_64` AVX2) and Apple Silicon Metal (`simdgroup_matrix`) runner for [Intel Open Image Denoise 3 (`oidn3`)](https://github.com/RenderKit/oidn/tree/oidn3), supporting both viewport filters with zero external C++ or crate dependencies:
+
+- `denoise="oidn3"` (`RTViewportSpatialDenoise`): 9-channel (`color` + `albedo` + `normal`) 5×5 kernel-predicting U-Net for path-traced and single-frame renders.
+- `denoise="oidn3_temporal"` (`RTViewportTemporalDenoiseUpscale`): 26-channel recurrent temporal denoiser + 1×–3× upscaler (`rt_scale` down to `0.34`) using diffuse/preintegrated-specular albedo, normal, roughness, linear view-plane depth, backward 2.5D motion vectors, and Halton jitter.
+
+Weights are loaded at runtime (keeping the core binary ~1 MB). Place `rtvsd_col_alb_nrm_i8.tza` and/or `rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza` from the upstream `RenderKit/oidn` (`oidn3` branch) in `~/Library/Caches/jolteon/oidn3/` (macOS), `~/.cache/jolteon/oidn3/` (Linux), or pass them explicitly:
+
+```bash
+# Path-traced spatial denoising on Apple Silicon Metal GPU (or --backend cpu)
+jolteon render scene.glb --mode pt --spp 8 --denoise oidn3 \
+  --oidn3-weights /path/to/rtvsd_col_alb_nrm_i8.tza --out clean.png
+
+# Real-time 2x temporal denoising + upscaling (also supported in --turntable-bench)
+jolteon render scene.glb --mode realtime --res 1024x1024 --rt-scale 0.5 --taa 4 \
+  --denoise oidn3_temporal --oidn3-temporal-weights /path/to/rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza \
+  --out upscaled.png
+```
+
+In `Jolteon-Pipe` scripts:
+
+```jolt
+render(engine="pt", res=(512, 512), spp=8, tone="agx", denoise="oidn3", strict=true)
+render(engine="realtime", res=(512, 512), rt_scale=0.5, taa=4, denoise="oidn3_temporal", strict=true)
+```
+
+Environment overrides: `JOLTEON_OIDN3_WEIGHTS`, `JOLTEON_OIDN3_TEMPORAL_WEIGHTS`, or `JOLTEON_OIDN3_WEIGHTS_DIR`.
+
+| OIDN 3 Metric (`Apple M1`, `macOS arm64`) | Result | Notes |
+|---|---:|---|
+| **Studio `512²` 8 spp PT PSNR** (vs. `256 spp` ref) | **37.40 dB** | Raw 8 spp: `26.62 dB` (`+10.78 dB`) · `MetalRR`: `33.65 dB` (`+3.75 dB`) |
+| **Metal GPU Spatial `512²` (warm)** | **44.2–45.0 ms** | `399.6 ms` end-to-end 8 spp PT + OIDN 3 (`mae = 0.000000` vs PyTorch) |
+| **Metal GPU Temporal `256² → 512²` (warm)** | **46.6 ms** | `242.7 ms` end-to-end 4-frame 2× RT + OIDN 3 Temporal (`mae = 0.000000`) |
+| **CPU Spatial `256²` (incl. cold `.tza` load)** | **~50 ms** | ARM64 `vdotq_s32` 4×4 blocked GEMM + transposed L1 embed MLP |
+
+Both runners are verified bit-exact (`mae = 0.000000`) against upstream PyTorch reference outputs when `JOLTEON_OIDN3_TEST_WEIGHTS_DIR` and `JOLTEON_OIDN3_TEST_REF_DIR` are set (`cargo test --workspace --release` and `JOLTEON_REQUIRE_GPU=1 cargo test -p jolteon-gpu --release`).
 
 ### Programmable surfaces and camera optics
 
@@ -232,8 +270,8 @@ Reproducible harness: [`bench/bench_metalrr_v7.py`](bench/bench_metalrr_v7.py) �
 crates/
 ├── jolteon-ir/    # Zero-dep #[repr(C)] Scene IR (Z-up meters): OpenPBR v1.1.2 (192 B), Camera, Light, Texture2D
 ├── jolteon-bvh/   # 16-bin SAH BVH2 + Karras-Aila pre-splits -> 128 B BVH4 + WiVe + Woop Tri4SoA (NEON/SSE2/wasm128)
-├── jolteon-cpu/   # Tier 1 Core (0 deps, 0 GPU): realtime + fast + pt, Post-FX, <10 MB 4K PNG, EXR, loaders, oracle
-├── jolteon-gpu/   # Metal and Vulkan ray queries, MetalSR (552 B), MetalRR (7,080 B) and SHaRC
+├── jolteon-cpu/   # Tier 1 Core (0 deps, 0 GPU): realtime + fast + pt, OIDN 3 CPU SIMD, Post-FX, <10 MB 4K PNG, EXR, loaders, oracle
+├── jolteon-gpu/   # Metal and Vulkan ray queries, MetalSR (552 B), MetalRR (7,080 B), OIDN 3 Metal, and SHaRC
 ├── jolteon-dsl/   # Declarative Jolteon-Pipe DSL, GBNF grammar, O(1) CoW tx Session
 ├── jolteon-cli/   # `jolteon` CLI + 509-token 4-tool `jolteon-mcp` + `--eval-blender` bridge
 └── jolteon-wasm/  # Zero-import wasm32-unknown-unknown (+simd128) C-ABI bundle (479 KB)
