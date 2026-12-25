@@ -12,7 +12,6 @@ use jolteon_ir::{
     SceneObject, Texture2D, UvTransform, Vec2, Vec3, LOBE_ALPHA_BLEND, LOBE_ALPHA_MASK,
     LOBE_DOUBLE_SIDED, LOBE_UNLIT,
 };
-use std::collections::BTreeMap;
 
 /// Auto-classify Hullyeah / Unreal collision hull names (`UCX_*`, `UBX_*`, `USP_*`, `UCP_*`).
 pub fn is_collision_hull_name(name: &str) -> bool {
@@ -127,12 +126,16 @@ pub enum JVal {
     Num(f64),
     Str(String),
     Arr(Vec<JVal>),
-    Obj(BTreeMap<String, JVal>),
+    Obj(Vec<(String, JVal)>),
 }
 
 impl JVal {
+    #[inline]
     pub fn get(&self, k: &str) -> Option<&JVal> {
-        match self { JVal::Obj(m) => m.get(k), _ => None }
+        match self {
+            JVal::Obj(m) => m.iter().rev().find(|(key, _)| key == k).map(|(_, v)| v),
+            _ => None,
+        }
     }
     pub fn as_str(&self) -> Option<&str> { match self { JVal::Str(s) => Some(s), _ => None } }
     pub fn as_f32(&self) -> Option<f32> { match self { JVal::Num(n) => Some(*n as f32), _ => None } }
@@ -154,6 +157,7 @@ pub fn parse_json(src: &str) -> Result<JVal, String> {
     Ok(v)
 }
 
+#[inline(always)]
 fn j_ws(b: &[u8], i: &mut usize) {
     while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') { *i += 1; }
 }
@@ -161,7 +165,28 @@ fn j_ws(b: &[u8], i: &mut usize) {
 fn j_str(b: &[u8], i: &mut usize) -> Result<String, String> {
     if *i >= b.len() || b[*i] != b'"' { return Err("json: expected string".into()); }
     *i += 1;
-    let mut s = String::new();
+    let start = *i;
+    // Fast path: scan unescaped string slice in one pass (99.9%+ of glTF keys/names).
+    while *i < b.len() {
+        let c = b[*i];
+        if c == b'"' {
+            let s = std::str::from_utf8(&b[start..*i])
+                .map_err(|_| "json: invalid utf8 string")?
+                .to_owned();
+            *i += 1;
+            return Ok(s);
+        }
+        if c == b'\\' {
+            break;
+        }
+        *i += 1;
+    }
+    if *i >= b.len() {
+        return Err("json: unterminated string".into());
+    }
+    let mut s = std::str::from_utf8(&b[start..*i])
+        .map_err(|_| "json: invalid utf8 string")?
+        .to_owned();
     while *i < b.len() {
         let c = b[*i];
         *i += 1;
@@ -188,6 +213,62 @@ fn j_str(b: &[u8], i: &mut usize) -> Result<String, String> {
     Err("json: unterminated string".into())
 }
 
+#[inline]
+fn j_num(b: &[u8], i: &mut usize) -> Result<f64, String> {
+    const POW10: [f64; 16] = [
+        1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+        1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    ];
+    let start = *i;
+    let neg = if *i < b.len() && b[*i] == b'-' {
+        *i += 1;
+        true
+    } else {
+        false
+    };
+    let mut acc = 0u64;
+    let mut digits = 0u32;
+    while *i < b.len() && b[*i].is_ascii_digit() {
+        if digits < 15 {
+            acc = acc * 10 + (b[*i] - b'0') as u64;
+        }
+        digits += 1;
+        *i += 1;
+    }
+    let mut frac = 0usize;
+    let mut simple = digits > 0 && digits <= 15;
+    if *i < b.len() && b[*i] == b'.' {
+        *i += 1;
+        let frac_start = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            if digits < 15 {
+                acc = acc * 10 + (b[*i] - b'0') as u64;
+                frac += 1;
+            }
+            digits += 1;
+            *i += 1;
+        }
+        if *i == frac_start || digits > 15 {
+            simple = false;
+        }
+    }
+    if *i < b.len() && matches!(b[*i], b'e' | b'E' | b'+') {
+        simple = false;
+        while *i < b.len() && matches!(b[*i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+            *i += 1;
+        }
+    }
+    if simple {
+        let mut val = acc as f64;
+        if frac > 0 {
+            val /= POW10[frac];
+        }
+        return Ok(if neg { -val } else { val });
+    }
+    let s = std::str::from_utf8(&b[start..*i]).map_err(|_| "json: utf8 num")?;
+    s.parse::<f64>().map_err(|_| format!("json: bad number '{s}'"))
+}
+
 fn j_val(b: &[u8], i: &mut usize) -> Result<JVal, String> {
     j_ws(b, i);
     if *i >= b.len() { return Err("json: unexpected EOF".into()); }
@@ -195,9 +276,9 @@ fn j_val(b: &[u8], i: &mut usize) -> Result<JVal, String> {
         b'"' => Ok(JVal::Str(j_str(b, i)?)),
         b'{' => {
             *i += 1;
-            let mut m = BTreeMap::new();
             j_ws(b, i);
-            if *i < b.len() && b[*i] == b'}' { *i += 1; return Ok(JVal::Obj(m)); }
+            if *i < b.len() && b[*i] == b'}' { *i += 1; return Ok(JVal::Obj(Vec::new())); }
+            let mut m = Vec::with_capacity(4);
             loop {
                 j_ws(b, i);
                 let k = j_str(b, i)?;
@@ -205,7 +286,7 @@ fn j_val(b: &[u8], i: &mut usize) -> Result<JVal, String> {
                 if *i >= b.len() || b[*i] != b':' { return Err("json: expected ':'".into()); }
                 *i += 1;
                 let v = j_val(b, i)?;
-                m.insert(k, v);
+                m.push((k, v));
                 j_ws(b, i);
                 if *i < b.len() && b[*i] == b',' { *i += 1; continue; }
                 if *i < b.len() && b[*i] == b'}' { *i += 1; break; }
@@ -215,9 +296,9 @@ fn j_val(b: &[u8], i: &mut usize) -> Result<JVal, String> {
         }
         b'[' => {
             *i += 1;
-            let mut a = Vec::new();
             j_ws(b, i);
-            if *i < b.len() && b[*i] == b']' { *i += 1; return Ok(JVal::Arr(a)); }
+            if *i < b.len() && b[*i] == b']' { *i += 1; return Ok(JVal::Arr(Vec::new())); }
+            let mut a = Vec::with_capacity(4);
             loop {
                 a.push(j_val(b, i)?);
                 j_ws(b, i);
@@ -230,15 +311,7 @@ fn j_val(b: &[u8], i: &mut usize) -> Result<JVal, String> {
         b't' if b[*i..].starts_with(b"true") => { *i += 4; Ok(JVal::Bool(true)) }
         b'f' if b[*i..].starts_with(b"false") => { *i += 5; Ok(JVal::Bool(false)) }
         b'n' if b[*i..].starts_with(b"null") => { *i += 4; Ok(JVal::Null) }
-        _ => {
-            let start = *i;
-            while *i < b.len() && matches!(b[*i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
-                *i += 1;
-            }
-            let s = std::str::from_utf8(&b[start..*i]).map_err(|_| "json: utf8 num")?;
-            let n: f64 = s.parse().map_err(|_| format!("json: bad number '{s}'"))?;
-            Ok(JVal::Num(n))
-        }
+        _ => Ok(JVal::Num(j_num(b, i)?)),
     }
 }
 
@@ -1019,6 +1092,10 @@ fn load_gltf_core<'a>(
         }
         if mesh.normals.len() != mesh.positions.len() { mesh.normals.clear(); }
         if mesh.tangents.len() != mesh.positions.len() { mesh.tangents.clear(); }
+        mesh.ensure_normals();
+        mesh.ensure_uvs();
+        mesh.ensure_tangents();
+        mesh.recompute_bounds();
         (mesh, mname)
     };
 
@@ -1039,7 +1116,7 @@ fn load_gltf_core<'a>(
 
     let mut mesh_scene_ids: Vec<(usize, String)> = Vec::with_capacity(parsed_meshes.len());
     for (mesh, mname) in parsed_meshes {
-        let s_idx = scene.add_mesh(mesh);
+        let s_idx = scene.add_prepared_mesh(mesh);
         mesh_scene_ids.push((s_idx, mname));
     }
 
@@ -1180,7 +1257,8 @@ fn load_gltf_core<'a>(
         }
     }
 
-    let mut created_objs = Vec::new();
+    let mut created_objs = Vec::with_capacity(nodes.len());
+    scene.objects.reserve(nodes.len());
     let yup_to_zup = Mat4::yup_to_zup();
 
     #[allow(clippy::too_many_arguments)]
@@ -1237,15 +1315,24 @@ fn load_gltf_core<'a>(
                             let xmag = o.get("xmag").and_then(|v| v.as_f32()).unwrap_or(1.0);
                             scene.camera.projection = CameraProjection::Orthographic { ortho_scale: (xmag * 2.0).max(0.01) };
                             scene.camera.z_near = o.get("znear").and_then(|v| v.as_f32()).unwrap_or(0.01).max(1e-4);
-                            scene.camera.z_far = o.get("zfar").and_then(|v| v.as_f32()).unwrap_or(1000.0).max(scene.camera.z_near + 1.0);
+                            scene.camera.z_far = o
+                                .get("zfar")
+                                .and_then(|v| v.as_f32())
+                                .map(|zf| zf.max(scene.camera.z_near + 1e-3))
+                                .unwrap_or(f32::INFINITY);
                         }
                     } else if let Some(p) = cj.get("perspective") {
                         scene.camera.projection = CameraProjection::Perspective;
                         if let Some(yfov) = p.get("yfov").and_then(|v| v.as_f32()) {
                             scene.camera.fov_y_deg = yfov.to_degrees().clamp(5.0, 150.0);
+                            scene.camera.fov_from_lens = false;
                         }
                         scene.camera.z_near = p.get("znear").and_then(|v| v.as_f32()).unwrap_or(0.01).max(1e-4);
-                        scene.camera.z_far = p.get("zfar").and_then(|v| v.as_f32()).unwrap_or(1000.0).max(scene.camera.z_near + 1.0);
+                        scene.camera.z_far = p
+                            .get("zfar")
+                            .and_then(|v| v.as_f32())
+                            .map(|zf| zf.max(scene.camera.z_near + 1e-3))
+                            .unwrap_or(f32::INFINITY);
                     }
                     if let Some(camera) = cj.get("extras").and_then(|e| e.get("jolteon_camera")) {
                         if let Some(mm) = camera.get("lens_mm").and_then(JVal::as_f32) { scene.camera.focal_length_mm = mm; }
@@ -1256,6 +1343,12 @@ fn load_gltf_core<'a>(
                         scene.camera.aperture_ratio = camera.get("ratio").and_then(JVal::as_f32).unwrap_or(1.0).max(0.01);
                         if let Some(x) = camera.get("shift_x").and_then(JVal::as_f32) { scene.camera.shift_x = x; }
                         if let Some(y) = camera.get("shift_y").and_then(JVal::as_f32) { scene.camera.shift_y = y; }
+                        if let Some(v) = camera.get("k1").and_then(JVal::as_f32) { scene.camera.distortion.k1 = v; }
+                        if let Some(v) = camera.get("k2").and_then(JVal::as_f32) { scene.camera.distortion.k2 = v; }
+                        if let Some(v) = camera.get("k3").and_then(JVal::as_f32) { scene.camera.distortion.k3 = v; }
+                        if let Some(v) = camera.get("k4").and_then(JVal::as_f32) { scene.camera.distortion.k4 = v; }
+                        if let Some(v) = camera.get("p1").and_then(JVal::as_f32) { scene.camera.distortion.p1 = v; }
+                        if let Some(v) = camera.get("p2").and_then(JVal::as_f32) { scene.camera.distortion.p2 = v; }
                     }
                     scene.camera_from_asset = true;
                 }
@@ -1281,7 +1374,7 @@ fn load_gltf_core<'a>(
                     "spot" => {
                         let spot = lj.get("spot");
                         let inner = spot.and_then(|s| s.get("innerConeAngle")).and_then(|v| v.as_f32()).unwrap_or(0.0);
-                        let outer = spot.and_then(|s| s.get("outerConeAngle")).and_then(|v| v.as_f32()).unwrap_or(0.7854);
+                        let outer = spot.and_then(|s| s.get("outerConeAngle")).and_then(|v| v.as_f32()).unwrap_or(std::f32::consts::FRAC_PI_4);
                         let blend = if outer > 1e-4 { (1.0 - inner / outer).clamp(0.0, 1.0) } else { 0.15 };
                         Light::spot(lname, pos, dir, col, intensity, outer * 2.0, blend, radius)
                     }

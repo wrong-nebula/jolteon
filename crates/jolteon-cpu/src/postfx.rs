@@ -443,9 +443,12 @@ pub fn apply_optical_glare_and_dispersion(
     if disp > 1e-4 {
         let src = beauty.to_vec();
         let ca_k = 0.0028 * disp;
-        for y in 0..h {
+        let b_ptr = beauty.as_mut_ptr() as usize;
+        parallel_for_chunks(h, |y| {
             let v = (y as f32 + 0.5) / h as f32;
             let dv = v - 0.5;
+            // SAFETY: Each row `y` writes exclusively to `beauty[y*w .. (y+1)*w)`.
+            let row = unsafe { std::slice::from_raw_parts_mut((b_ptr as *mut Vec3).add(y * w), w) };
             for x in 0..w {
                 let u = (x as f32 + 0.5) / w as f32;
                 let du = u - 0.5;
@@ -455,10 +458,10 @@ pub fn apply_optical_glare_and_dispersion(
                     let cr = sample_bloom_bilinear(&src, w, h, u + du * sh, v + dv * sh).x;
                     let cg = src[y * w + x].y;
                     let cb = sample_bloom_bilinear(&src, w, h, u - du * sh, v - dv * sh).z;
-                    beauty[y * w + x] = Vec3::new(cr, cg, cb);
+                    row[x] = Vec3::new(cr, cg, cb);
                 }
             }
-        }
+        });
     }
 
     if strength <= 1e-4 {
@@ -466,23 +469,34 @@ pub fn apply_optical_glare_and_dispersion(
     }
 
     let mut bright0 = vec![Vec3::ZERO; w * h];
-    for (i, &raw) in beauty.iter().enumerate() {
-        let c = raw.max(Vec3::ZERO);
-        let lum = c.luminance();
-        if lum > 0.72 {
-            let excess = lum - 0.72;
-            let soft = (excess * excess) / (excess + 0.30);
-            bright0[i] = c * (soft / lum.max(1e-5));
+    let bright_ptr = bright0.as_mut_ptr() as usize;
+    let beauty_ref: &[Vec3] = beauty;
+    parallel_for_chunks(h, |y| {
+        let off = y * w;
+        // SAFETY: Each row `y` writes exclusively to `bright0[y*w .. (y+1)*w)`.
+        let dst = unsafe { std::slice::from_raw_parts_mut((bright_ptr as *mut Vec3).add(off), w) };
+        let src = &beauty_ref[off..off + w];
+        for x in 0..w {
+            let c = src[x].max(Vec3::ZERO);
+            let lum = c.luminance();
+            if lum > 0.72 {
+                let excess = lum - 0.72;
+                let soft = (excess * excess) / (excess + 0.30);
+                dst[x] = c * (soft / lum.max(1e-5));
+            }
         }
-    }
+    });
 
     let downsample_13tap =
         |src: &[Vec3], sw: usize, sh: usize, dw: usize, dh: usize, karis: bool| -> Vec<Vec3> {
             let mut dst = vec![Vec3::ZERO; dw * dh];
             let du = 1.0 / sw as f32;
             let dv = 1.0 / sh as f32;
-            for y in 0..dh {
+            let dst_ptr = dst.as_mut_ptr() as usize;
+            let run_row = |y: usize| {
                 let v = (y as f32 + 0.5) / dh as f32;
+                // SAFETY: Each row `y` writes exclusively to `dst[y*dw .. (y+1)*dw)`.
+                let row = unsafe { std::slice::from_raw_parts_mut((dst_ptr as *mut Vec3).add(y * dw), dw) };
                 for x in 0..dw {
                     let u = (x as f32 + 0.5) / dw as f32;
                     let a = sample_bloom_bilinear(src, sw, sh, u - 2.0 * du, v - 2.0 * dv);
@@ -499,7 +513,7 @@ pub fn apply_optical_glare_and_dispersion(
                     let l = sample_bloom_bilinear(src, sw, sh, u, v + 2.0 * dv);
                     let m = sample_bloom_bilinear(src, sw, sh, u + 2.0 * du, v + 2.0 * dv);
 
-                    dst[y * dw + x] = if karis {
+                    row[x] = if karis {
                         let g0 = (d + e + i_tap + j) * 0.25;
                         let g1 = (a + b + g + f) * 0.25;
                         let g2 = (b + c + h_tap + g) * 0.25;
@@ -521,6 +535,13 @@ pub fn apply_optical_glare_and_dispersion(
                             + (b + f + h_tap + l) * (0.25 * 0.25)
                             + g * 0.125
                     };
+                }
+            };
+            if dh >= 32 {
+                parallel_for_chunks(dh, run_row);
+            } else {
+                for y in 0..dh {
+                    run_row(y);
                 }
             }
             dst
@@ -572,14 +593,25 @@ pub fn apply_optical_glare_and_dispersion(
     };
 
     for level in (1..mips.len()).rev() {
-        let (sw, sh, src) = mips[level].clone();
-        let (dw, dh, ref mut dst) = mips[level - 1];
-        for y in 0..dh {
+        let (lo, hi) = mips.split_at_mut(level);
+        let (sw, sh, ref src) = hi[0];
+        let (dw, dh, ref mut dst) = lo[level - 1];
+        let dst_ptr = dst.as_mut_ptr() as usize;
+        let run_row = |y: usize| {
             let v = (y as f32 + 0.5) / dh as f32;
+            // SAFETY: Each row `y` writes exclusively to `dst[y*dw .. (y+1)*dw)`.
+            let row = unsafe { std::slice::from_raw_parts_mut((dst_ptr as *mut Vec3).add(y * dw), dw) };
             for x in 0..dw {
                 let u = (x as f32 + 0.5) / dw as f32;
-                let up = tent_upsample_sample(&src, sw, sh, u, v, 1.0);
-                dst[y * dw + x] = dst[y * dw + x] * 0.52 + up * 0.68;
+                let up = tent_upsample_sample(src, sw, sh, u, v, 1.0);
+                row[x] = row[x] * 0.52 + up * 0.68;
+            }
+        };
+        if dh >= 32 {
+            parallel_for_chunks(dh, run_row);
+        } else {
+            for y in 0..dh {
+                run_row(y);
             }
         }
     }
@@ -587,9 +619,13 @@ pub fn apply_optical_glare_and_dispersion(
     let (bw, bh, ref bloom1) = mips[0];
     let s = strength.clamp(0.0, 0.8) * 0.55;
     let disp_glare = 0.016 * disp;
-    for y in 0..h {
+    let b_ptr = beauty.as_mut_ptr() as usize;
+    let wide_veil_ref = wide_veil.as_ref();
+    parallel_for_chunks(h, |y| {
         let v = (y as f32 + 0.5) / h as f32;
         let dv = v - 0.5;
+        // SAFETY: Each row `y` writes exclusively to `beauty[y*w .. (y+1)*w)`.
+        let row = unsafe { std::slice::from_raw_parts_mut((b_ptr as *mut Vec3).add(y * w), w) };
         for x in 0..w {
             let u = (x as f32 + 0.5) / w as f32;
             let du = u - 0.5;
@@ -608,9 +644,9 @@ pub fn apply_optical_glare_and_dispersion(
             };
 
             let mut total_glare = glow * s;
-            if let Some(((w2, h2, ref m2), (w3, h3, ref m3))) = wide_veil {
-                let veil = tent_upsample_sample(m2, w2, h2, u, v, 1.2) * 0.58
-                    + tent_upsample_sample(m3, w3, h3, u, v, 1.4) * 0.42;
+            if let Some(((w2, h2, ref m2), (w3, h3, ref m3))) = wide_veil_ref {
+                let veil = tent_upsample_sample(m2, *w2, *h2, u, v, 1.2) * 0.58
+                    + tent_upsample_sample(m3, *w3, *h3, u, v, 1.4) * 0.42;
                 let veil_luma = veil.x.max(veil.y).max(veil.z);
                 if veil_luma > 1e-4 {
                     let d_mask = eval_lens_dirt_mask(u, v);
@@ -630,9 +666,9 @@ pub fn apply_optical_glare_and_dispersion(
                 }
             }
 
-            beauty[y * w + x] += total_glare;
+            row[x] += total_glare;
         }
-    }
+    });
 }
 
 /// 256-bin log2 luminance histogram auto-exposure (trims bottom 10% and top 5%).
@@ -693,15 +729,15 @@ pub fn tonemap_pbr_neutral(c: Vec3) -> Vec3 {
 
 /// 257-entry runtime-built LUT for the EaryChow AgX sigmoid curve (0 KB binary, eliminates 6× powf/px!).
 #[inline(always)]
-fn agx_sigmoid_lut(x: f32) -> f32 {
+fn agx_sigmoid_table() -> &'static [f32; 257] {
     static LUT: std::sync::OnceLock<[f32; 257]> = std::sync::OnceLock::new();
-    let tbl = LUT.get_or_init(|| {
+    LUT.get_or_init(|| {
         const XP: f32 = 0.60606061;
         const YP: f32 = 0.48943709;
         const D: f32 = -1.45454545;
         const E: f32 = 2.4;
         let mut a = [0.0f32; 257];
-        for i in 0..=256 {
+        for (i, slot) in a.iter_mut().enumerate() {
             let t = i as f32 * (1.0 / 256.0);
             let (ca, cb, cc) = if t < XP {
                 (-1.144175_f32, 35.355953_f32, -58.337322_f32)
@@ -711,10 +747,14 @@ fn agx_sigmoid_lut(x: f32) -> f32 {
             let denom = (1.0 + ca * (t - XP) * (cb + cc * t).abs().sqrt()).abs().max(1e-6).powf(1.0 / 1.5);
             let y = (YP + (D + E * t) / denom).clamp(0.0, 1.0);
             // Quantize to 1/65536 so arm64/x86_64/wasm32 produce bit-identical AgX output
-            a[i] = (y.powf(2.4) * 65536.0).round() * (1.0 / 65536.0);
+            *slot = (y.powf(2.4) * 65536.0).round() * (1.0 / 65536.0);
         }
         a
-    });
+    })
+}
+
+#[inline(always)]
+fn agx_sigmoid_eval(tbl: &[f32; 257], x: f32) -> f32 {
     let f = x * 256.0;
     let i0 = (f as usize).min(255);
     let frac = f - i0 as f32;
@@ -724,6 +764,11 @@ fn agx_sigmoid_lut(x: f32) -> f32 {
 /// EaryChow Blender-Exact Analytical AgX (2025, 0 KB LUT) + optional Punchy / High Contrast look.
 #[inline]
 pub fn tonemap_agx(c: Vec3, look: ToneMapper) -> Vec3 {
+    tonemap_agx_with_lut(c, look, agx_sigmoid_table())
+}
+
+#[inline(always)]
+fn tonemap_agx_with_lut(c: Vec3, look: ToneMapper, tbl: &[f32; 257]) -> Vec3 {
     const M_IN: [[f32; 3]; 3] = [
         [0.544814746, 0.373787398, 0.081397855],
         [0.140416948, 0.754137555, 0.105445497],
@@ -742,7 +787,7 @@ pub fn tonemap_agx(c: Vec3, look: ToneMapper) -> Vec3 {
     ];
     let sigmoid = |val: f32| -> f32 {
         let x = ((val.max(2e-10).log2() + 12.4739312) * (1.0 / 16.5)).clamp(0.0, 1.0);
-        agx_sigmoid_lut(x)
+        agx_sigmoid_eval(tbl, x)
     };
     let s = [sigmoid(v[0]), sigmoid(v[1]), sigmoid(v[2])];
     let mut out = Vec3::new(
@@ -836,18 +881,42 @@ pub fn resolve_to_rgba8(
     auto_exposure: bool,
     transparent_bg: bool,
 ) -> Vec<u8> {
-    let w = buf.width as usize;
-    let h = buf.height as usize;
+    resolve_slices_to_rgba8(
+        &buf.beauty,
+        &buf.alpha,
+        &buf.obj_id,
+        buf.width,
+        buf.height,
+        tm,
+        exposure_ev,
+        auto_exposure,
+        transparent_bg,
+    )
+}
+
+/// Convert linear HDR slices directly to display-referred 8-bit sRGB RGBA with 1-LSB dithering (parallel rows).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_slices_to_rgba8(
+    beauty: &[Vec3],
+    alpha: &[f32],
+    obj_id: &[u32],
+    width: u32,
+    height: u32,
+    tm: ToneMapper,
+    exposure_ev: f32,
+    auto_exposure: bool,
+    transparent_bg: bool,
+) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
     let exp_scale = if auto_exposure {
-        compute_auto_exposure_scale(&buf.beauty) * 2.0f32.powf(exposure_ev)
+        compute_auto_exposure_scale(beauty) * 2.0f32.powf(exposure_ev)
     } else {
         2.0f32.powf(exposure_ev)
     };
     let mut out = vec![0u8; w * h * 4];
     let out_ptr = out.as_mut_ptr() as usize;
-    let beauty = &buf.beauty;
-    let alpha = &buf.alpha;
-    let obj_id = &buf.obj_id;
+    let agx_tbl = agx_sigmoid_table();
 
     parallel_for_chunks(h, |y| {
         let row = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut u8).add(y * w * 4), w * 4) };
@@ -855,7 +924,12 @@ pub fn resolve_to_rgba8(
             let idx = y * w + x;
             let raw = beauty[idx];
             let lin = if raw.is_finite() { raw * exp_scale } else { Vec3::ZERO };
-            let mapped = apply_tonemap(lin, tm);
+            let mapped = match tm {
+                ToneMapper::Agx | ToneMapper::AgxPunchy | ToneMapper::AgxHighContrast => {
+                    tonemap_agx_with_lut(lin, tm, agx_tbl)
+                }
+                _ => apply_tonemap(lin, tm),
+            };
             let d1 = interleaved_gradient_noise(x as u32, y as u32);
             let d2 = interleaved_gradient_noise(x as u32 + 17, y as u32 + 31);
             let tpdf = (d1 - d2) * (1.0 / 255.0);

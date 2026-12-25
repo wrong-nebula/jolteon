@@ -128,6 +128,8 @@ struct GpuFrameParams {
     float4 prev_fwd_still;
     float4 prev_right_hw;
     float4 prev_up_hh;
+    float4 dist_k; // Brown-Conrady radial: k1, k2, k3, k4
+    float4 dist_p; // Brown-Conrady tangential: p1, p2, active (1/0), 0
 };
 
 struct GpuNeuralParams {
@@ -2369,7 +2371,52 @@ inline float power_heuristic(float a, float b) {
     return a2 / (a2 + rb * rb);
 }
 
-inline float3 generate_primary_dir(uint2 gid, thread const GpuFrameParams& fp, float2 u_pix, thread float3& out_o) {
+inline float2 distort_brown_conrady(float2 p, float4 dk, float2 dp) {
+    float x = p.x;
+    float y = p.y;
+    float x2 = x * x;
+    float y2 = y * y;
+    float xy = x * y;
+    float r2 = x2 + y2;
+    float radial = 1.0f + r2 * (dk.x + r2 * (dk.y + r2 * (dk.z + r2 * dk.w)));
+    return float2(
+        x * radial + 2.0f * dp.x * xy + dp.y * (r2 + 2.0f * x2),
+        y * radial + dp.x * (r2 + 2.0f * y2) + 2.0f * dp.y * xy
+    );
+}
+
+inline float2 undistort_brown_conrady_from(float2 pd, float2 init, float4 dk, float2 dp) {
+    float x = init.x;
+    float y = init.y;
+    for (int iter = 0; iter < 12; ++iter) {
+        float x2 = x * x;
+        float y2 = y * y;
+        float xy = x * y;
+        float r2 = x2 + y2;
+        float radial = 1.0f + r2 * (dk.x + r2 * (dk.y + r2 * (dk.z + r2 * dk.w)));
+        float fx = x * radial + 2.0f * dp.x * xy + dp.y * (r2 + 2.0f * x2) - pd.x;
+        float fy = y * radial + dp.x * (r2 + 2.0f * y2) + 2.0f * dp.y * xy - pd.y;
+        if (fx * fx + fy * fy < 1.0e-13f) break;
+        float d_rad_dr2 = dk.x + r2 * (2.0f * dk.y + r2 * (3.0f * dk.z + 4.0f * dk.w * r2));
+        float j00 = radial + 2.0f * x2 * d_rad_dr2 + 2.0f * dp.x * y + 6.0f * dp.y * x;
+        float j01 = 2.0f * xy * d_rad_dr2 + 2.0f * dp.x * x + 2.0f * dp.y * y;
+        float j11 = radial + 2.0f * y2 * d_rad_dr2 + 6.0f * dp.x * y + 2.0f * dp.y * x;
+        float det = j00 * j11 - j01 * j01;
+        if (abs(det) < 1.0e-8f) break;
+        float inv_det = 1.0f / det;
+        float dx = clamp((j11 * fx - j01 * fy) * inv_det, -0.5f, 0.5f);
+        float dy = clamp((-j01 * fx + j00 * fy) * inv_det, -0.5f, 0.5f);
+        x -= dx;
+        y -= dy;
+    }
+    return float2(x, y);
+}
+
+inline float2 undistort_brown_conrady(float2 pd, float4 dk, float2 dp) {
+    return undistort_brown_conrady_from(pd, pd, dk, dp);
+}
+
+inline float3 generate_primary_dir_seeded(uint2 gid, thread const GpuFrameParams& fp, float2 u_pix, float2 dist_seed, bool has_seed, thread float3& out_o) {
     float w = float(fp.dims_spp_bounces.x);
     float h = float(fp.dims_spp_bounces.y);
     float sx = (float(gid.x) + u_pix.x - fp.shift_jit.z) / w;
@@ -2384,7 +2431,15 @@ inline float3 generate_primary_dir(uint2 gid, thread const GpuFrameParams& fp, f
         return fp.cam_fwd_far.xyz;
     }
     out_o = fp.cam_pos_near.xyz;
-    return normalize(fp.cam_fwd_far.xyz + fp.cam_right_hw.xyz * (ndc_x * fp.cam_right_hw.w) + fp.cam_up_hh.xyz * (ndc_y * fp.cam_up_hh.w));
+    float2 img = float2(ndc_x * fp.cam_right_hw.w, ndc_y * fp.cam_up_hh.w);
+    if (fp.dist_p.z > 0.5f) {
+        img = undistort_brown_conrady_from(img, has_seed ? dist_seed : img, fp.dist_k, fp.dist_p.xy);
+    }
+    return normalize(fp.cam_fwd_far.xyz + fp.cam_right_hw.xyz * img.x + fp.cam_up_hh.xyz * img.y);
+}
+
+inline float3 generate_primary_dir(uint2 gid, thread const GpuFrameParams& fp, float2 u_pix, thread float3& out_o) {
+    return generate_primary_dir_seeded(gid, fp, u_pix, float2(0.0f), false, out_o);
 }
 
 inline float dispersed_ior(float ior, float dispersion, uint channel) {
@@ -2659,8 +2714,12 @@ inline float2 project_prev_mv(float3 pos, uint2 gid, thread const GpuFrameParams
     float3 rel = pos - fp.prev_pos_taa.xyz;
     float pz = dot(rel, fp.prev_fwd_still.xyz);
     if (pz <= 1e-4f) return float2(0.0f);
-    float ndc_x = dot(rel, fp.prev_right_hw.xyz) / (pz * max(fp.prev_right_hw.w, 1e-5f));
-    float ndc_y = dot(rel, fp.prev_up_hh.xyz) / (pz * max(fp.prev_up_hh.w, 1e-5f));
+    float2 img = float2(dot(rel, fp.prev_right_hw.xyz) / pz, dot(rel, fp.prev_up_hh.xyz) / pz);
+    if (fp.dist_p.z > 0.5f) {
+        img = distort_brown_conrady(img, fp.dist_k, fp.dist_p.xy);
+    }
+    float ndc_x = img.x / max(fp.prev_right_hw.w, 1e-5f) - 2.0f * fp.shift_jit.x;
+    float ndc_y = img.y / max(fp.prev_up_hh.w, 1e-5f) - 2.0f * fp.shift_jit.y;
     float2 prev_uv = float2(0.5f * (ndc_x + 1.0f), 0.5f * (1.0f - ndc_y));
     return (prev_uv - curr_uv) * float2(w, h);
 }
@@ -3272,6 +3331,9 @@ kernel void kernel_pathtrace(
     float pix_ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y)));
     bool has_mask = (fp.opts.x & 2u) != 0u;
     bool has_area_lights = (fp.opts.x & 4u) != 0u;
+    bool has_collimated = (fp.opts.x & 8u) != 0u;
+    bool has_surface_detail = (fp.opts.x & 16u) != 0u;
+    bool write_rr_aovs = (fp.opts.x & 32u) != 0u;
     float adaptive_thr = fp.path_clamp.w;
     uint log2_spp = 0u;
     {
@@ -3319,6 +3381,17 @@ kernel void kernel_pathtrace(
     probe_cache.concavity = 0.0f;
     probe_cache.joint_prox = 0.0f;
 
+    // Warm-start Brown-Conrady Newton-Raphson once per pixel so jittered samples converge in 1-2 steps.
+    bool has_dist_seed = (fp.dist_p.z > 0.5f) && (fp.opts.z == 0u);
+    float2 dist_seed = float2(0.0f);
+    if (has_dist_seed) {
+        float csx = (float(gid.x) + 0.5f - fp.shift_jit.z) / float(w);
+        float csy = (float(gid.y) + 0.5f - fp.shift_jit.w) / float(h);
+        float cnx = 2.0f * csx - 1.0f + 2.0f * fp.shift_jit.x;
+        float cny = 1.0f - 2.0f * csy + 2.0f * fp.shift_jit.y;
+        dist_seed = undistort_brown_conrady(float2(cnx * fp.cam_right_hw.w, cny * fp.cam_up_hh.w), fp.dist_k, fp.dist_p.xy);
+    }
+
     for (uint s = 0u; s < spp; ++s) {
         float2 u_pix = float2(0.5f);
         float2 u_lens = float2(0.0f);
@@ -3329,7 +3402,7 @@ kernel void kernel_pathtrace(
             u_lens = zsobol_lens_sample(zs, fp.lens.x > 0.0f);
         }
         float3 ray_o;
-        float3 ray_d = generate_primary_dir(gid, fp, u_pix, ray_o);
+        float3 ray_d = generate_primary_dir_seeded(gid, fp, u_pix, dist_seed, has_dist_seed, ray_o);
         if (fp.lens.x > 0.0f) {
             sample_lens(fp, u_lens, ray_o, ray_d);
         }
@@ -3365,34 +3438,38 @@ kernel void kernel_pathtrace(
                 uint ray_mask = (bounce == 0u) ? MASK_ALL_VISIBLE : MASK_ALL_BOUNCE;
                 HitInfo hit;
                 bool mesh_hit = false;
-                for (uint cseg = 0u; cseg < 6u; ++cseg) {
+                if (!has_collimated) {
                     mesh_hit = hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, t_min, t_max, hit, false, ray_mask);
-                    if (!mesh_hit) break;
-                    GpuInstance c_inst = instances[hit.inst_id];
-                    uint c_mid = resolve_mat_idx(c_inst, hit.prim_id, tri_mats);
-                    GpuMaterial c_mat = mats[c_mid];
-                    float3 c_ax = c_mat.det7.xyz;
-                    if (dot(c_ax, c_ax) <= 0.25f) break;
-                    // Volume-Bragg collimated holographic optical element: emit inside eyebox, pass straight through.
-                    float3 hit_p = ray_o + ray_d * hit.t;
-                    float cos_a = dot(-ray_d, c_ax);
-                    float eye_cos = c_mat.det7.w;
-                    if (cos_a > eye_cos) {
-                        float edge = clamp((cos_a - eye_cos) / max(1.0f - eye_cos, 1e-4f), 0.0f, 1.0f);
-                        float gain = edge * edge * (3.0f - 2.0f * edge);
-                        gain *= eval_laser_speckle_gain_gpu(hit_p, c_mat.det8.x, c_mat.det8.y);
-                        float3 em_c = clamp_path(thru * c_mat.emit_coat_fuzz_r.xyz * gain, bounce, fp.path_clamp);
-                        rad += em_c;
-                        if (bounce == 0u && max(max(em_c.x, em_c.y), em_c.z) > 1e-4f) {
-                            prim_bypass = 1u;
-                            if (pass == 0u && s == 0u) prim_emit += em_c;
-                        } else if (bounce > 0u) {
-                            if (first_is_spec) s_spec += em_c; else s_diff += em_c;
+                } else {
+                    for (uint cseg = 0u; cseg < 6u; ++cseg) {
+                        mesh_hit = hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, t_min, t_max, hit, false, ray_mask);
+                        if (!mesh_hit) break;
+                        GpuInstance c_inst = instances[hit.inst_id];
+                        uint c_mid = resolve_mat_idx(c_inst, hit.prim_id, tri_mats);
+                        GpuMaterial c_mat = mats[c_mid];
+                        float3 c_ax = c_mat.det7.xyz;
+                        if (dot(c_ax, c_ax) <= 0.25f) break;
+                        // Volume-Bragg collimated holographic optical element: emit inside eyebox, pass straight through.
+                        float3 hit_p = ray_o + ray_d * hit.t;
+                        float cos_a = dot(-ray_d, c_ax);
+                        float eye_cos = c_mat.det7.w;
+                        if (cos_a > eye_cos) {
+                            float edge = clamp((cos_a - eye_cos) / max(1.0f - eye_cos, 1e-4f), 0.0f, 1.0f);
+                            float gain = edge * edge * (3.0f - 2.0f * edge);
+                            gain *= eval_laser_speckle_gain_gpu(hit_p, c_mat.det8.x, c_mat.det8.y);
+                            float3 em_c = clamp_path(thru * c_mat.emit_coat_fuzz_r.xyz * gain, bounce, fp.path_clamp);
+                            rad += em_c;
+                            if (bounce == 0u && max(max(em_c.x, em_c.y), em_c.z) > 1e-4f) {
+                                prim_bypass = 1u;
+                                if (pass == 0u && s == 0u) prim_emit += em_c;
+                            } else if (bounce > 0u) {
+                                if (first_is_spec) s_spec += em_c; else s_diff += em_c;
+                            }
                         }
+                        ray_o = hit_p + ray_d * 1e-4f;
+                        t_min = 1e-4f;
+                        mesh_hit = false;
                     }
-                    ray_o = hit_p + ray_d * 1e-4f;
-                    t_min = 1e-4f;
-                    mesh_hit = false;
                 }
                 float t_best = mesh_hit ? hit.t : t_max;
                 bool area_hit = false;
@@ -3565,7 +3642,7 @@ kernel void kernel_pathtrace(
 
                 if (pass == 0u && bounce == 0u) sample_hit_surf = true;
                 Surface sp = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, bounce);
-                if (bounce <= 1u) {
+                if (has_surface_detail && bounce <= 1u) {
                     GpuInstance s_inst = instances[hit.inst_id];
                     GpuMaterial s_mat = mats[resolve_mat_idx(s_inst, hit.prim_id, tri_mats)];
                     float px_fp = 0.0f;
@@ -3876,7 +3953,7 @@ kernel void kernel_pathtrace(
                 }
                 ray_d = wi;
                 t_min = 1e-4f;
-                t_max = 1e6f;
+                t_max = 1e7f;
             }
 
             rad = select(float3(0.0f), max(rad, float3(0.0f)), isfinite(rad));
@@ -3930,15 +4007,17 @@ kernel void kernel_pathtrace(
     po.meta = float4(var, as_type<float>(prim_oid), as_type<float>(prim_bypass), sh_tests_f > 0.0f ? (sh_hits_f / sh_tests_f) : 0.0f);
     out_buf[idx] = po;
 
-    float3 d_irr = (prim_valid > 0.5f) ? clamp((sum_diff * inv_n) / prim_diff_a, 0.0f, 24.0f) : float3(0.0f);
-    float3 s_irr = (prim_valid > 0.5f) ? clamp((sum_spec * inv_n) / prim_spec_a, 0.0f, 24.0f) : float3(0.0f);
-    float avg_rdist = (refl_dist_cnt > 0.5f) ? (refl_dist_acc / refl_dist_cnt) : 2.0f;
-    rr_diff_out[idx] = half4(half3(d_irr), half(min(float(samples_taken), 24.0f)));
-    rr_spec_out[idx] = half4(half3(s_irr), half(avg_rdist));
-    rr_diff_alb[idx] = half4(half3(prim_diff_a), half(prim_valid));
-    rr_spec_alb[idx] = half4(half3(prim_spec_a), half(prim_bypass != 0u ? 1.0f : 0.0f));
-    rr_wpos[idx] = float4(prim_pos, prim_valid);
-    rr_emit_out[idx] = half4(half3(clamp(prim_emit, 0.0f, 32.0f)), half(0.0h));
+    if (write_rr_aovs) {
+        float3 d_irr = (prim_valid > 0.5f) ? clamp((sum_diff * inv_n) / prim_diff_a, 0.0f, 24.0f) : float3(0.0f);
+        float3 s_irr = (prim_valid > 0.5f) ? clamp((sum_spec * inv_n) / prim_spec_a, 0.0f, 24.0f) : float3(0.0f);
+        float avg_rdist = (refl_dist_cnt > 0.5f) ? (refl_dist_acc / refl_dist_cnt) : 2.0f;
+        rr_diff_out[idx] = half4(half3(d_irr), half(min(float(samples_taken), 24.0f)));
+        rr_spec_out[idx] = half4(half3(s_irr), half(avg_rdist));
+        rr_diff_alb[idx] = half4(half3(prim_diff_a), half(prim_valid));
+        rr_spec_alb[idx] = half4(half3(prim_spec_a), half(prim_bypass != 0u ? 1.0f : 0.0f));
+        rr_wpos[idx] = float4(prim_pos, prim_valid);
+        rr_emit_out[idx] = half4(half3(clamp(prim_emit, 0.0f, 32.0f)), half(0.0h));
+    }
 }
 
 // ── KERNEL 3: GPU-Native AgX / PBR Neutral / ACES Tonemap + Bilinear Upscale + CAS ──

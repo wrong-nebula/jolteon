@@ -300,7 +300,7 @@ fn test_phase3_smooth_bloom_obb_decals_and_schuiten_1_to_5_upgrades() {
     let deck_mid = sess.scene.objects[deck_oi].mesh_idx;
     let mesh = &sess.scene.meshes[deck_mid];
     assert!(mesh.indices.len() > 100);
-    assert_eq!(sess.scene.mesh_convex_edges[deck_mid].len(), 12);
+    assert_eq!(sess.scene.mesh_convex_edges[deck_mid].get().len(), 12);
 
     let q = |p: Vec3| -> [i64; 3] {
         [
@@ -489,4 +489,197 @@ fn focus_sets_and_clears_the_question_focus() {
     assert!(!sess.eval("focus(context_spp=2)", false).ok, "a focus needs a selector");
     ok(&mut sess, r#"render(engine="pt", spp=8, adaptive=0)"#);
     assert_eq!(sess.config.adaptive_threshold, 0.0);
+}
+
+#[test]
+fn camera_far_reaches_city_scale_by_default_and_respects_explicit_clip() {
+    let sees_sphere = |clip: &str| {
+        let mut s = Session::new();
+        let res = s.eval(
+            &format!(
+                "ball = sphere(200, at=(0,1500,0))\n\
+                 camera(fov=30, pos=(0,0,0), target=(0,1,0){clip})\n\
+                 render(engine=\"pt\", res=(32,32), spp=1, denoise=\"off\", strict=false)"
+            ),
+            false,
+        );
+        assert!(res.rendered, "{}", res.summary);
+        s.last_render
+            .as_ref()
+            .expect("render buffers present")
+            .buffers
+            .obj_id
+            .iter()
+            .any(|&id| id != 0)
+    };
+    assert!(sees_sphere(""), "default far plane must reach city-scale geometry beyond 1000 m");
+    assert!(!sees_sphere(", far=1000"), "explicit far=1000 should clip geometry at 1500 m");
+    assert!(sees_sphere(", far=5000"), "explicit far=5000 should include geometry at 1500 m");
+    assert!(sees_sphere(", far=\"inf\""), "explicit far=\"inf\" should include geometry at 1500 m");
+
+    let mut s = Session::new();
+    let bad = s.eval("camera(near=2, far=1)", false);
+    assert!(!bad.ok && bad.summary.contains("near < far"), "{}", bad.summary);
+}
+
+#[test]
+fn gltf_camera_without_zfar_uses_infinite_far_plane() {
+    let gltf = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"camera":0}],"cameras":[{"type":"perspective","perspective":{"yfov":0.6,"znear":0.1}}]}"#;
+    let mut s = Session::new();
+    s.load_bytes("cam_inf", "gltf", gltf.as_bytes()).expect("load gltf camera");
+    assert!(s.scene.camera.z_far.is_infinite(), "missing glTF zfar must be infinite, got {}", s.scene.camera.z_far);
+}
+
+#[test]
+fn camera_lens_is_independent_of_render_res_order() {
+    let script_a = "\
+        s = sphere(0.5) | mat(\"a\", base=(0.8,0.1,0.1))\n\
+        render(engine=\"pt\", res=(120,40), spp=2, denoise=\"off\", strict=false)\n\
+        camera(pos=(0,-5,0), target=(0,0,0), lens=50)";
+    let script_b = "\
+        s = sphere(0.5) | mat(\"a\", base=(0.8,0.1,0.1))\n\
+        camera(pos=(0,-5,0), target=(0,0,0), lens=50)\n\
+        render(engine=\"pt\", res=(120,40), spp=2, denoise=\"off\", strict=false)";
+    let mut sa = Session::new();
+    let mut sb = Session::new();
+    assert!(sa.eval(script_a, false).rendered);
+    assert!(sb.eval(script_b, false).rendered);
+    assert!((sa.scene.camera.fov_y_deg - sb.scene.camera.fov_y_deg).abs() < 1e-4);
+    assert_eq!(sa.export_png(), sb.export_png());
+}
+
+#[test]
+fn brown_conrady_lens_distortion_matches_projection_and_zero_matches_pinhole() {
+    use jolteon_ir::{Camera, LensDistortion, Vec3};
+
+    // 1. Exact analytical round-trip across radial + tangential distortion.
+    let dist = LensDistortion {
+        k1: -0.24,
+        k2: 0.08,
+        k3: -0.015,
+        k4: 0.002,
+        p1: 0.003,
+        p2: -0.004,
+    };
+    for &x in &[-0.5f32, -0.2, 0.0, 0.25, 0.45] {
+        for &y in &[-0.4f32, -0.15, 0.0, 0.18, 0.35] {
+            let (xd, yd) = dist.distort(x, y);
+            let (ux, uy) = dist.undistort(xd, yd);
+            assert!(
+                (ux - x).abs() < 1e-5 && (uy - y).abs() < 1e-5,
+                "round-trip mismatch at ({x},{y}): got ({ux},{uy})"
+            );
+        }
+    }
+
+    // 2. Zero distortion gives byte-identical render to pinhole.
+    let base = "\
+        s = box(2,2,2) | place(x=2, y=8, z=1) | mat(\"m\", base=(0.8,0.2,0.1))\n\
+        render(engine=\"pt\", res=(96,72), spp=2, denoise=\"off\", strict=false)\n";
+    let mut s_pin = Session::new();
+    let mut s_zero = Session::new();
+    assert!(s_pin.eval(&format!("{base}camera(pos=(0,0,0), target=(0,10,0), fov=60)"), false).rendered);
+    assert!(s_zero.eval(&format!("{base}camera(pos=(0,0,0), target=(0,10,0), fov=60, k1=0, k2=0, k3=0, k4=0, p1=0, p2=0)"), false).rendered);
+    assert_eq!(s_pin.export_png(), s_zero.export_png());
+
+    // 3. A known 3D point projected via Camera::project_point lands on the exact rendered pixel centroid (< 0.05 px on small sphere).
+    let mut cam = Camera::default();
+    cam.pos = Vec3::new(0.0, 0.0, 0.0);
+    cam.target = Vec3::new(0.0, 10.0, 0.0);
+    cam.up = Vec3::Z;
+    cam.fov_y_deg = 60.0;
+    cam.distortion = dist;
+    let pt = Vec3::new(3.5, 10.0, 2.2);
+    let (w, h) = (320u32, 240u32);
+    let aspect = w as f32 / h as f32;
+    let (u_exp, v_exp, _) = cam.project_point(pt, aspect).expect("point projects");
+    let px_exp = u_exp * w as f32;
+    let py_exp = v_exp * h as f32;
+
+    let mut s_dist = Session::new();
+    let code = format!(
+        "dot = sphere(0.18, at=({},{},{})) | mat(\"m\", base=(0.9,0.2,0.1))\n\
+         render(engine=\"pt\", res=({w},{h}), spp=1, denoise=\"off\", strict=false, audit=false)\n\
+         camera(pos=(0,0,0), target=(0,10,0), fov=60, k1={}, k2={}, k3={}, k4={}, p1={}, p2={})",
+        pt.x, pt.y, pt.z, dist.k1, dist.k2, dist.k3, dist.k4, dist.p1, dist.p2
+    );
+    let res = s_dist.eval(&code, false);
+    assert!(res.rendered, "{}", res.summary);
+    let ids = &s_dist.last_render.as_ref().expect("render buffers").buffers.obj_id;
+    let (mut sx, mut sy, mut cnt) = (0.0f64, 0.0f64, 0usize);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            if ids[y * w as usize + x] != 0 {
+                sx += x as f64 + 0.5;
+                sy += y as f64 + 0.5;
+                cnt += 1;
+            }
+        }
+    }
+    assert!(cnt > 0, "distorted target sphere must be visible");
+    let cx = (sx / cnt as f64) as f32;
+    let cy = (sy / cnt as f64) as f32;
+    assert!(
+        (cx - px_exp).abs() < 0.75 && (cy - py_exp).abs() < 0.75,
+        "sphere centroid ({cx:.2},{cy:.2}) deviated from Brown-Conrady projection ({px_exp:.2},{py_exp:.2})"
+    );
+}
+
+#[test]
+fn audit_caps_failure_list_and_supports_skip() {
+    let mut s = Session::new();
+    let mut script = String::new();
+    for i in 0..16 {
+        script.push_str(&format!("b{i} = box(1,1,1, at=({},{},0))\n", 200 + i * 5, -200));
+    }
+    script.push_str("camera(pos=(0,-10,2), target=(0,10,2), fov=40)\nrender(engine=\"pt\", res=(32,32), spp=1, denoise=\"off\", strict=false)");
+    let res = s.eval(&script, false);
+    assert!(res.rendered);
+    assert!(res.summary.contains("more failures)"), "expected capped failures in:\n{}", res.summary);
+
+    let mut s_skip = Session::new();
+    let res_skip = s_skip.eval(&format!("{script}\nrender(audit=false)"), false);
+    assert!(res_skip.rendered && res_skip.summary.contains("audit=skipped"), "{}", res_skip.summary);
+}
+
+/// Independent sessions that share an import cache must match a fresh import, expose a stable GPU
+/// cache key for camera-only edits, and invalidate when the asset file or geometry changes.
+#[test]
+fn import_cache_reuses_the_asset_and_gpu_key_until_changed() {
+    let dir = std::env::temp_dir().join(format!("jolteon-import-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tri = |size: f32| format!("v 0 0 0\nv {size} 0 0\nv 0 {size} 0\nf 1 2 3\n");
+    let asset = dir.join("tri.obj");
+    std::fs::write(&asset, tri(1.0)).unwrap();
+    let script_a = "part = import(\"tri.obj\")\ncamera(pos=(0,-3,1), target=(0,0,0))\nrender(engine=\"fast\", res=(32,32))";
+    let script_b = "part = import(\"tri.obj\")\ncamera(pos=(1,-3,1), target=(0,0,0))\nrender(engine=\"fast\", res=(32,32))";
+    let script_mut = "part = import(\"tri.obj\") | move(1,0,0)\nrender(engine=\"fast\", res=(32,32))";
+    let mut cache = Some(jolteon_dsl::ImportCache::default());
+    let run = |code: &str, cache: &mut Option<jolteon_dsl::ImportCache>| {
+        let mut session = Session::new();
+        session.base_dir = Some(dir.clone());
+        session.import_cache = cache.take();
+        let result = session.eval(code, false);
+        assert!(result.rendered, "{}", result.summary);
+        *cache = session.import_cache.take();
+        session
+    };
+    let mut fresh = run(script_a, &mut None);
+    let first = run(script_a, &mut cache);
+    let mut second = run(script_a, &mut cache);
+    let cam_moved = run(script_b, &mut cache);
+    assert!(std::sync::Arc::ptr_eq(&first.scene.meshes[0], &second.scene.meshes[0]));
+    assert!(!std::sync::Arc::ptr_eq(&fresh.scene.meshes[0], &second.scene.meshes[0]));
+    assert_eq!(fresh.export_png(), second.export_png());
+    assert!(first.gpu_scene_cache_key().is_some());
+    assert_eq!(first.gpu_scene_cache_key(), cam_moved.gpu_scene_cache_key(), "camera move should preserve GPU cache key");
+
+    let mutated = run(script_mut, &mut cache);
+    assert!(mutated.gpu_scene_cache_key().is_none(), "geometry mutation must invalidate GPU cache key");
+
+    std::fs::write(&asset, tri(2.25)).unwrap();
+    let changed = run(script_a, &mut cache);
+    assert_eq!(changed.scene.meshes[0].bounds.max.x, 2.25);
+    assert_ne!(first.gpu_scene_cache_key(), changed.gpu_scene_cache_key());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

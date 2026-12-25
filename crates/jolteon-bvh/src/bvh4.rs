@@ -1226,7 +1226,7 @@ fn build_edge_seg_bvh(
         }
         let fallback;
         let local_edges = if let Some(cached) = scene.mesh_convex_edges.get(obj.mesh_idx) {
-            cached.as_slice()
+            cached.get()
         } else if let Some(mesh) = scene.meshes.get(obj.mesh_idx) {
             fallback = mesh.extract_convex_edges();
             fallback.as_slice()
