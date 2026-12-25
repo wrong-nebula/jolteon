@@ -724,6 +724,20 @@ fn coherent_phasor_octave(p: Vec3, seed: u32) -> (f32, f32) {
 }
 
 impl SurfaceDetail {
+    /// Returns `true` when this material uses any procedural surface detail (bevel, micro-grain,
+    /// smudge, edge wear, cavity dirt, joint grime, dust, or scratches).
+    #[inline(always)]
+    pub fn has_shader_detail(&self) -> bool {
+        self.bevel_radius > 1e-6
+            || self.grain_kind != GrainKind::None
+            || self.smudge_roughness > 1e-4
+            || self.edge_wear > 1e-4
+            || self.cavity_dirt > 1e-4
+            || self.joint_grime > 1e-4
+            || self.dust > 1e-4
+            || self.scratches > 1e-4
+    }
+
     /// Returns `true` when this material acts as a Volume-Bragg collimated optical hologram.
     #[inline(always)]
     pub fn is_collimated(&self) -> bool {

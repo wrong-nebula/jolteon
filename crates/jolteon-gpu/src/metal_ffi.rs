@@ -331,10 +331,8 @@ impl MetalDevice {
                 let geom_arr = msg1_id(nsarray_cls, sel("arrayWithObject:"), geom_desc);
                 let accel_desc = msg0_id(prim_cls, sel("descriptor"));
                 msg1_void(accel_desc, sel("setGeometryDescriptors:"), geom_arr);
-                if m.tri_count >= 100_000 {
-                    // MTLAccelerationStructureUsagePreferFastBuild = (1 << 1)
-                    set_usize(accel_desc, sel("setUsage:"), 1 << 1);
-                }
+                // Keep default high-quality SAH BVH (`usage = 0`, equivalent to Vulkan PREFER_FAST_TRACE)
+                // so large meshes & multi-frame camera trajectories trace at full speed.
 
                 let sizes = get_sizes(self.raw, sel("accelerationStructureSizesWithDescriptor:"), accel_desc);
                 let blas = new_accel(

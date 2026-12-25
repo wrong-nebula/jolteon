@@ -49,8 +49,8 @@ Meter:
   -> lux per light + env (+ bounce), EV100 (ISO 2720 flat, C=250), ev_hint (render ev putting 18% grey at 0.18)
 Camera & Render:
   focus(parts="a,b", tags="top,side", lineage=(3,7), context_spp=4, dilate=1) | focus(off)  # pt only: full spp where paths touch the focus (Sculta --provenance .glb)
-  camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22) | focus_on(part)
-  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, strict=true)"#
+  camera(fov=45, lens=, sensor=36, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z), up=(0,0,1), near=0.05, far=, k1=0, k2=0, k3=0, k4=0, p1=0, p2=0) | frame(hero, fill=0.72, az=32, el=22) | focus_on(part)
+  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, strict=true, audit=true)"#
 }
 
 /// GBNF grammar for constrained decoding (`jolteon spec --gbnf`).
@@ -84,6 +84,62 @@ pub struct EvalResult {
     pub rendered: bool,
 }
 
+/// The last asset imported into an empty scene, kept between independent scripts of one process.
+/// `Scene::clone()` shares meshes and textures via `Arc`, so reuse costs only the object list.
+/// Also assigns a monotonic generation id so workers can keep a resident GPU acceleration structure
+/// when subsequent scripts only change camera or render settings.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, Default)]
+pub struct ImportCache {
+    next_gen: u64,
+    last: Option<CachedImport>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+struct CachedImport {
+    key: (std::path::PathBuf, String, u64, Option<std::time::SystemTime>),
+    generation: u64,
+    scene: Scene,
+    objects: Vec<usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ImportCache {
+    fn load(
+        &mut self,
+        scene: &mut Scene,
+        path: &std::path::Path,
+        alias: &str,
+    ) -> Result<(Vec<usize>, Option<u64>), String> {
+        let empty = scene.meshes.is_empty() && scene.objects.is_empty() && scene.textures.is_empty();
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) if empty => meta,
+            _ => return load_scene_path(scene, path, alias).map(|objs| (objs, None)),
+        };
+        let key = (path.to_path_buf(), alias.to_string(), meta.len(), meta.modified().ok());
+        if let Some(hit) = self.last.as_ref().filter(|c| c.key == key) {
+            let env = std::mem::take(&mut scene.env);
+            let vol = scene.volume;
+            *scene = hit.scene.clone();
+            scene.env = env;
+            scene.volume = vol;
+            return Ok((hit.objects.clone(), Some(hit.generation)));
+        }
+        self.last = None;
+        let objects = load_scene_path(scene, path, alias)?;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let generation = self.next_gen;
+        self.last = Some(CachedImport {
+            key,
+            generation,
+            scene: scene.clone(),
+            objects: objects.clone(),
+        });
+        Ok((objects, Some(generation)))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Session {
     pub scene: Scene,
@@ -98,6 +154,11 @@ pub struct Session {
     checkpoints: BTreeMap<String, SessionSnapshot>,
     #[cfg(not(target_arch = "wasm32"))]
     pub base_dir: Option<std::path::PathBuf>,
+    /// Set by long-running workers to reuse the previous import; `None` always reads the file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub import_cache: Option<ImportCache>,
+    /// Generation of the clean cached import if geometry/materials/textures have not been mutated since.
+    cached_import_gen: Option<u64>,
     /// `incident()` readings taken by the script being evaluated, appended to its summary.
     meter_notes: Vec<String>,
 }
@@ -180,6 +241,66 @@ fn scene_env_fingerprint(scene: &Scene) -> u64 {
     h
 }
 
+fn scene_lights_and_decals_fingerprint(scene: &Scene) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x1000_0000_01b3);
+    };
+    mix(&mut h, scene.lights.len() as u64);
+    for l in &scene.lights {
+        mix(&mut h, l.mesh_emitter as u64);
+        mix(&mut h, l.visible_camera as u64);
+        if let Some((tid, scale)) = l.angular_profile {
+            mix(&mut h, tid as u64);
+            mix(&mut h, scale.to_bits() as u64);
+        } else {
+            mix(&mut h, u64::MAX);
+        }
+        match l.kind {
+            LightKind::AreaRect { size_x, size_y, spread_rad } => {
+                mix(&mut h, 1);
+                for f in [size_x, size_y, spread_rad] { mix(&mut h, f.to_bits() as u64); }
+            }
+            LightKind::AreaDisk { radius, spread_rad } => {
+                mix(&mut h, 2);
+                for f in [radius, spread_rad] { mix(&mut h, f.to_bits() as u64); }
+            }
+            LightKind::Sun { angular_diameter_rad } => {
+                mix(&mut h, 3);
+                mix(&mut h, angular_diameter_rad.to_bits() as u64);
+            }
+            LightKind::Point { radius } => {
+                mix(&mut h, 4);
+                mix(&mut h, radius.to_bits() as u64);
+            }
+            LightKind::Spot { radius, outer_angle_rad, blend } => {
+                mix(&mut h, 5);
+                for f in [radius, outer_angle_rad, blend] { mix(&mut h, f.to_bits() as u64); }
+            }
+        }
+        for f in [
+            l.pos.x, l.pos.y, l.pos.z,
+            l.dir.x, l.dir.y, l.dir.z,
+            l.up.x, l.up.y, l.up.z,
+            l.color.x, l.color.y, l.color.z,
+            l.power, l.falloff_smooth, l.feather,
+        ] {
+            mix(&mut h, f.to_bits() as u64);
+        }
+    }
+    mix(&mut h, scene.decals.len() as u64);
+    for d in &scene.decals {
+        mix(&mut h, d.anchor_idx as u64);
+        mix(&mut h, d.texture_id as u64);
+        mix(&mut h, d.preset as u64);
+        for f in [d.opacity, d.thickness_m, d.crinkle, d.peel, d.scuff, d.roughness] {
+            mix(&mut h, f.to_bits() as u64);
+        }
+    }
+    h
+}
+
 impl Default for Session {
     fn default() -> Self { Self::new() }
 }
@@ -200,7 +321,29 @@ impl Session {
             checkpoints: BTreeMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             base_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            import_cache: None,
+            cached_import_gen: None,
         }
+    }
+
+    /// O(1) cache key for reusing an uploaded GPU scene across frames when geometry, materials,
+    /// and textures came from a cached import and were not modified afterwards.
+    /// Changes to lights, environment, volume, decals, LOD, or collision hulls change the key;
+    /// camera and render setting changes keep the same key.
+    pub fn gpu_scene_cache_key(&self) -> Option<u64> {
+        let generation = self.cached_import_gen?;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x1000_0000_01b3);
+        };
+        mix(&mut h, generation);
+        mix(&mut h, self.config.include_collision_hulls as u64);
+        mix(&mut h, self.config.lod_level as u64);
+        mix(&mut h, scene_env_fingerprint(&self.scene));
+        mix(&mut h, scene_lights_and_decals_fingerprint(&self.scene));
+        Some(h)
     }
 
     /// Return a cached `SceneBvh`, rebuilding only when geometry/transforms/LOD change.
@@ -249,6 +392,8 @@ impl Session {
 
     /// Take an incident meter reading at `pos` facing `normal` with the current scene.
     pub fn incident(&mut self, pos: Vec3, normal: Vec3, opts: jolteon_cpu::photometry::MeterOptions) -> jolteon_cpu::photometry::IncidentReading {
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
         jolteon_cpu::photometry::incident(&self.scene, &bvh, &env, &self.config, pos, normal, opts)
@@ -262,6 +407,7 @@ impl Session {
         self.scene = snap.scene;
         self.config = snap.config;
         self.vars = snap.vars;
+        self.cached_import_gen = None;
     }
 
     pub fn checkpoint(&mut self, tag: &str) {
@@ -296,6 +442,7 @@ impl Session {
         self.last_probe_summary = None;
         self.cached_bvh = None;
         self.cached_env = None;
+        self.cached_import_gen = None;
         self.temporal.reset();
         self.history.clear();
         self.checkpoints.clear();
@@ -355,6 +502,8 @@ impl Session {
             }
         }
 
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
         let out = jolteon_cpu::render_scene_with_cache(&self.scene, &bvh, &env, &self.config, &mut self.temporal);
@@ -447,6 +596,8 @@ impl Session {
             self.exec_stmt(&stmt, &mut did_render, preload).map_err(|e| format!("ERR [dsl] {e}"))?;
         }
 
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
         let audit = jolteon_cpu::oracle::probe_audit(&self.scene, &bvh, &env, &self.config);
@@ -483,6 +634,8 @@ impl Session {
         }
 
         let px = self.config.width as u64 * self.config.height as u64;
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
         // Focused path tracing needs the whole frame (dilation, second pass), so it skips streaming.
@@ -537,6 +690,14 @@ impl Session {
     where
         F: FnOnce(&Scene, &RenderConfig, &mut TemporalHistory) -> Result<RenderOutput, String>,
     {
+        self.try_eval_with_key(code, strict, |scene, cfg, history, _| render_fn(scene, cfg, history))
+    }
+
+    /// Evaluate with a fallible renderer that also receives an optional O(1) GPU-scene cache key.
+    pub fn try_eval_with_key<F>(&mut self, code: &str, strict: bool, render_fn: F) -> EvalResult
+    where
+        F: FnOnce(&Scene, &RenderConfig, &mut TemporalHistory, Option<u64>) -> Result<RenderOutput, String>,
+    {
         let prev = self.snapshot();
         self.history.push(prev.clone());
         self.config.strict = strict;
@@ -554,7 +715,10 @@ impl Session {
             }
         }
 
-        let out = match render_fn(&self.scene, &self.config, &mut self.temporal) {
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
+        let cache_key = self.gpu_scene_cache_key();
+        let out = match render_fn(&self.scene, &self.config, &mut self.temporal, cache_key) {
             Ok(out) => out,
             Err(summary) => {
                 if strict {
@@ -584,7 +748,9 @@ impl Session {
         } else if let Some(ref s) = self.last_probe_summary {
             s.clone()
         } else {
-            let bvh = self.get_or_build_bvh();
+            let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
+        let bvh = self.get_or_build_bvh();
             let env = self.get_or_build_env();
             let audit = jolteon_cpu::oracle::probe_audit(&self.scene, &bvh, &env, &self.config);
             let s = audit.format_summary(&self.scene, &self.config);
@@ -592,7 +758,9 @@ impl Session {
             s
         };
         if let Some((u, v)) = probe_uv {
-            let bvh = self.get_or_build_bvh();
+            let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
+        let bvh = self.get_or_build_bvh();
             let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
             text.push_str(&probe_pixel(&self.scene, &bvh, u, v, aspect));
             text.push('\n');
@@ -605,7 +773,9 @@ impl Session {
     pub fn export_png_to_path(&mut self, path: &std::path::Path) -> Result<usize, String> {
         let px = self.config.width as u64 * self.config.height as u64;
         if px > 2_000_000 && self.last_render.is_none() {
-            let bvh = self.get_or_build_bvh();
+            let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
+        let bvh = self.get_or_build_bvh();
             let env = self.get_or_build_env();
             let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
             let writer = std::io::BufWriter::with_capacity(65_536, f);
@@ -624,7 +794,9 @@ impl Session {
 
     pub fn export_png(&mut self) -> Vec<u8> {
         if self.last_render.is_none() {
-            let bvh = self.get_or_build_bvh();
+            let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
+        let bvh = self.get_or_build_bvh();
             let env = self.get_or_build_env();
             self.last_render = Some(jolteon_cpu::render_scene_with_cache(
                 &self.scene, &bvh, &env, &self.config, &mut self.temporal,
@@ -636,7 +808,9 @@ impl Session {
 
     pub fn export_exr(&mut self) -> Vec<u8> {
         if self.last_render.is_none() {
-            let bvh = self.get_or_build_bvh();
+            let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
+        let bvh = self.get_or_build_bvh();
             let env = self.get_or_build_env();
             self.last_render = Some(jolteon_cpu::render_scene_with_cache(
                 &self.scene, &bvh, &env, &self.config, &mut self.temporal,
@@ -698,6 +872,24 @@ impl Session {
         let (fname, args) = parse_call(expr)?;
         let alias = args.str_kw("as").or(lhs_var).unwrap_or(fname).to_string();
 
+        if !matches!(
+            fname,
+            "import"
+                | "load"
+                | "env"
+                | "sun_light"
+                | "area_light"
+                | "point_light"
+                | "spot_light"
+                | "clear_lights"
+                | "incident"
+                | "focus"
+                | "camera"
+                | "render"
+        ) {
+            self.cached_import_gen = None;
+        }
+
         match fname {
             "import" | "load" => {
                 let path = args.str_pos(0).or_else(|| args.str_kw("path")).ok_or("import: missing path")?;
@@ -717,7 +909,11 @@ impl Session {
                             return Err(format!("'{path}' is already in load_path; omit load_path and retry the import"));
                         }
                     }
-                    let objs = load_scene_path(&mut self.scene, &resolved, &alias)?;
+                    let (objs, generation) = match self.import_cache.as_mut() {
+                        Some(cache) => cache.load(&mut self.scene, &resolved, &alias)?,
+                        None => (load_scene_path(&mut self.scene, &resolved, &alias)?, None),
+                    };
+                    self.cached_import_gen = generation;
                     self.vars.insert(alias.clone(), objs.clone());
                     Ok(PipeTarget::Objects(objs))
                 }
@@ -1015,6 +1211,7 @@ impl Session {
                 if let Some(fov) = args.f32_kw("fov") {
                     let clamped = fov.clamp(5.0, 140.0);
                     self.scene.camera.fov_y_deg = clamped;
+                    self.scene.camera.fov_from_lens = false;
                     let half_rad = (clamped * 0.5) * (PI / 180.0);
                     let sensor_h = self.scene.camera.sensor_width_mm.max(1.0);
                     self.scene.camera.focal_length_mm = (0.5 * sensor_h / half_rad.tan()).max(1.0);
@@ -1027,7 +1224,35 @@ impl Session {
                 if let Some(sh) = args.vec2_kw("shift") { self.scene.camera.shift_x = sh[0]; self.scene.camera.shift_y = sh[1]; }
                 if let Some(p) = args.vec3_kw("pos") { self.scene.camera.pos = Vec3::from_array(p); }
                 if let Some(t) = args.vec3_kw("target") { self.scene.camera.target = Vec3::from_array(t); }
+                if let Some(u) = args.vec3_kw("up") {
+                    let up = Vec3::from_array(u);
+                    if up.len_sq() > 1e-8 {
+                        self.scene.camera.up = up.normalize();
+                    }
+                }
                 if let Some(fd) = args.f32_kw("focus") { self.scene.camera.focus_distance = fd; }
+                let near = args.f32_kw("near").unwrap_or(self.scene.camera.z_near);
+                let far = if let Some(raw_far) = args.kw.get("far") {
+                    match raw_far {
+                        ArgVal::Num(v) => *v,
+                        ArgVal::Str(s) if s.eq_ignore_ascii_case("inf") || s.eq_ignore_ascii_case("infinity") => f32::INFINITY,
+                        ArgVal::Ident(s) if s.eq_ignore_ascii_case("inf") || s.eq_ignore_ascii_case("infinity") => f32::INFINITY,
+                        _ => return Err("camera: far= expects a positive number or \"inf\"".into()),
+                    }
+                } else {
+                    self.scene.camera.z_far
+                };
+                if !(near.is_finite() && near > 0.0 && (far.is_infinite() || (far.is_finite() && far > near))) {
+                    return Err(format!("camera: need 0 < near < far, got near={near} far={far}"));
+                }
+                self.scene.camera.z_near = near;
+                self.scene.camera.z_far = far;
+                if let Some(v) = args.f32_kw("k1") { self.scene.camera.distortion.k1 = v; }
+                if let Some(v) = args.f32_kw("k2") { self.scene.camera.distortion.k2 = v; }
+                if let Some(v) = args.f32_kw("k3") { self.scene.camera.distortion.k3 = v; }
+                if let Some(v) = args.f32_kw("k4") { self.scene.camera.distortion.k4 = v; }
+                if let Some(v) = args.f32_kw("p1") { self.scene.camera.distortion.p1 = v; }
+                if let Some(v) = args.f32_kw("p2") { self.scene.camera.distortion.p2 = v; }
                 Ok(PipeTarget::Camera)
             }
             "render" => {
@@ -1038,12 +1263,24 @@ impl Session {
                         _ => RenderEngineKind::Fast,
                     };
                 }
+                let mut res_changed = false;
                 if let Some(res) = args.vec2_kw("res") {
                     self.config.width = (res[0] as u32).clamp(32, 4096);
                     self.config.height = (res[1] as u32).clamp(32, 4096);
+                    res_changed = true;
                 }
-                if let Some(w) = args.f32_kw("w") { self.config.width = (w as u32).clamp(32, 4096); }
-                if let Some(h) = args.f32_kw("h") { self.config.height = (h as u32).clamp(32, 4096); }
+                if let Some(w) = args.f32_kw("w") {
+                    self.config.width = (w as u32).clamp(32, 4096);
+                    res_changed = true;
+                }
+                if let Some(h) = args.f32_kw("h") {
+                    self.config.height = (h as u32).clamp(32, 4096);
+                    res_changed = true;
+                }
+                if res_changed {
+                    let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+                    self.scene.camera.sync_lens_fov(aspect);
+                }
                 if let Some(spp) = args.f32_kw("spp") { self.config.spp = (spp as u32).clamp(1, 4096); }
                 if let Some(a) = args.f32_kw("adaptive") { self.config.adaptive_threshold = a.max(0.0); }
                 if let Some(taa) = args.f32_kw("taa") { self.config.taa_frames = (taa as u32).clamp(1, 32); }
@@ -1083,6 +1320,7 @@ impl Session {
                 if let Some(lod) = args.f32_kw("lod") { self.config.lod_level = lod as u8; }
                 if let Some(seed) = args.f32_kw("seed") { self.config.seed = seed as u32; }
                 if let Some(st) = args.bool_kw("strict") { self.config.strict = st; }
+                if let Some(aud) = args.bool_kw("audit") { self.config.skip_audit = !aud; }
                 *did_render = true;
                 Ok(PipeTarget::None)
             }
@@ -1105,6 +1343,9 @@ impl Session {
     }
 
     fn eval_pipe(&mut self, stage: &str, target: &mut PipeTarget) -> Result<(), String> {
+        if matches!(target, PipeTarget::Objects(_)) {
+            self.cached_import_gen = None;
+        }
         let (fname, args) = parse_call(stage)?;
         match (fname, target) {
             ("mat", PipeTarget::Objects(ids)) => {

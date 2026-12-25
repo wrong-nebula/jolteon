@@ -652,19 +652,116 @@ pub enum CameraProjection {
     Orthographic { ortho_scale: f32 },
 }
 
-/// Physical camera with Blender-exact lens/sensor/shift/DoF parity.
+/// Upper bound in meters for ray traversal when [`Camera::z_far`] is infinite.
+/// Large enough for city- and planetary-scale scenes while staying safely finite for BVH and GPU RT hardware.
+pub const MAX_FINITE_RAY_DIST: f32 = 1.0e7;
+
+/// Brown-Conrady radial (`k1`..`k4`) and tangential (`p1`, `p2`) lens distortion.
+///
+/// Evaluated in normalized image coordinates `(x, y) = (X/Z, Y/Z)` with `+x` right,
+/// `+y` up, and `r² = x² + y²`:
+/// - `radial = 1 + k1·r² + k2·r⁴ + k3·r⁶ + k4·r⁸`
+/// - `x_d = x·radial + 2·p1·x·y + p2·(r² + 2·x²)`
+/// - `y_d = y·radial + p1·(r² + 2·y²) + 2·p2·x·y`
+///
+/// Convention note: OpenCV uses `+y` pointing downward (`y_cv = -y`). To convert OpenCV
+/// calibration coefficients to Jolteon, keep `k1..k4` and `p2` unchanged and negate `p1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LensDistortion {
+    pub k1: f32,
+    pub k2: f32,
+    pub k3: f32,
+    pub k4: f32,
+    pub p1: f32,
+    pub p2: f32,
+}
+
+impl LensDistortion {
+    /// Returns `true` when all distortion coefficients are zero.
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.k1 == 0.0
+            && self.k2 == 0.0
+            && self.k3 == 0.0
+            && self.k4 == 0.0
+            && self.p1 == 0.0
+            && self.p2 == 0.0
+    }
+
+    /// Forward Brown-Conrady distortion mapping undistorted `(x, y) = (X/Z, Y/Z)` to `(x_d, y_d)`.
+    #[inline]
+    pub fn distort(&self, x: f32, y: f32) -> (f32, f32) {
+        if self.is_zero() {
+            return (x, y);
+        }
+        let x2 = x * x;
+        let y2 = y * y;
+        let xy = x * y;
+        let r2 = x2 + y2;
+        let radial = 1.0 + r2 * (self.k1 + r2 * (self.k2 + r2 * (self.k3 + r2 * self.k4)));
+        let xd = x * radial + 2.0 * self.p1 * xy + self.p2 * (r2 + 2.0 * x2);
+        let yd = y * radial + self.p1 * (r2 + 2.0 * y2) + 2.0 * self.p2 * xy;
+        (xd, yd)
+    }
+
+    /// Inverse Brown-Conrady distortion mapping distorted `(x_d, y_d)` back to pinhole `(x, y)`.
+    ///
+    /// Uses damped 2D Newton-Raphson with the exact analytic Jacobian; converges to `< 1e-6`
+    /// in a handful of iterations for realistic lenses.
+    #[inline]
+    pub fn undistort(&self, xd: f32, yd: f32) -> (f32, f32) {
+        if self.is_zero() {
+            return (xd, yd);
+        }
+        let mut x = xd;
+        let mut y = yd;
+        for _ in 0..12 {
+            let x2 = x * x;
+            let y2 = y * y;
+            let xy = x * y;
+            let r2 = x2 + y2;
+            let radial = 1.0 + r2 * (self.k1 + r2 * (self.k2 + r2 * (self.k3 + r2 * self.k4)));
+            let fx = x * radial + 2.0 * self.p1 * xy + self.p2 * (r2 + 2.0 * x2) - xd;
+            let fy = y * radial + self.p1 * (r2 + 2.0 * y2) + 2.0 * self.p2 * xy - yd;
+            if fx * fx + fy * fy < 1.0e-13 {
+                break;
+            }
+            let d_rad_dr2 =
+                self.k1 + r2 * (2.0 * self.k2 + r2 * (3.0 * self.k3 + 4.0 * self.k4 * r2));
+            let j00 = radial + 2.0 * x2 * d_rad_dr2 + 2.0 * self.p1 * y + 6.0 * self.p2 * x;
+            let j01 = 2.0 * xy * d_rad_dr2 + 2.0 * self.p1 * x + 2.0 * self.p2 * y;
+            let j11 = radial + 2.0 * y2 * d_rad_dr2 + 6.0 * self.p1 * y + 2.0 * self.p2 * x;
+            let det = j00 * j11 - j01 * j01;
+            if det.abs() < 1.0e-8 {
+                break;
+            }
+            let inv_det = 1.0 / det;
+            let dx = ((j11 * fx - j01 * fy) * inv_det).clamp(-0.5, 0.5);
+            let dy = ((-j01 * fx + j00 * fy) * inv_det).clamp(-0.5, 0.5);
+            x -= dx;
+            y -= dy;
+        }
+        (x, y)
+    }
+}
+
+/// Physical camera with Blender-exact lens/sensor/shift/DoF parity and optional Brown-Conrady lens distortion.
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
     pub pos: Vec3,
     pub target: Vec3,
     pub up: Vec3,
-    /// Vertical field of view in degrees (auto-computed if focal_length_mm is set via `from_lens`).
+    /// Vertical field of view in degrees (recomputed from `focal_length_mm` when `fov_from_lens` is set).
     pub fov_y_deg: f32,
     pub focal_length_mm: f32,
     pub sensor_width_mm: f32,
+    /// True when `fov_y_deg` was derived from `(focal_length_mm, sensor_width_mm)` and should track aspect changes.
+    pub fov_from_lens: bool,
     /// Architectural lens shift (fraction of sensor width/height; 0 = centered).
     pub shift_x: f32,
     pub shift_y: f32,
+    /// Brown-Conrady radial and tangential lens distortion (default zero = pinhole/thin-lens).
+    pub distortion: LensDistortion,
     /// Depth of field: `0.0` disables thin-lens aperture (pinhole).
     pub f_stop: f32,
     pub focus_distance: f32,
@@ -672,6 +769,7 @@ pub struct Camera {
     pub aperture_rotation: f32,
     pub aperture_ratio: f32,
     pub z_near: f32,
+    /// Far clip plane in meters (`f32::INFINITY` disables far clipping for ray-traced engines).
     pub z_far: f32,
     pub projection: CameraProjection,
 }
@@ -685,21 +783,33 @@ impl Default for Camera {
             fov_y_deg: 40.0,
             focal_length_mm: 50.0,
             sensor_width_mm: 36.0,
+            fov_from_lens: false,
             shift_x: 0.0,
             shift_y: 0.0,
+            distortion: LensDistortion::default(),
             f_stop: 0.0,
             focus_distance: 5.0,
             aperture_blades: 0,
             aperture_rotation: 0.0,
             aperture_ratio: 1.0,
             z_near: 0.05,
-            z_far: 1000.0,
+            z_far: f32::INFINITY,
             projection: CameraProjection::Perspective,
         }
     }
 }
 
 impl Camera {
+    /// Finite ray `t_max` derived from `z_far` (maps infinite far planes to [`MAX_FINITE_RAY_DIST`]).
+    #[inline]
+    pub fn ray_t_max(&self) -> f32 {
+        if self.z_far.is_finite() && self.z_far > self.z_near {
+            self.z_far
+        } else {
+            MAX_FINITE_RAY_DIST
+        }
+    }
+
     /// Radius in scene meters of the perspective camera's circular aperture.
     pub fn aperture_radius(&self) -> f32 {
         if matches!(self.projection, CameraProjection::Perspective)
@@ -719,12 +829,53 @@ impl Camera {
         (right, up, forward)
     }
 
+    /// Effective vertical field of view in degrees for the given viewport aspect ratio (`width / height`).
+    #[inline]
+    pub fn effective_fov_y_deg(&self, aspect: f32) -> f32 {
+        if self.fov_from_lens {
+            let half_tan_x = 0.5 * self.sensor_width_mm.max(1.0) / self.focal_length_mm.max(1.0);
+            let fov_y = 2.0 * (half_tan_x / aspect.max(0.01)).atan();
+            fov_y * (180.0 / PI)
+        } else {
+            self.fov_y_deg
+        }
+    }
+
+    /// Recomputes `fov_y_deg` for `aspect` when the camera was configured via `set_lens_mm`.
+    #[inline]
+    pub fn sync_lens_fov(&mut self, aspect: f32) {
+        if self.fov_from_lens {
+            self.fov_y_deg = self.effective_fov_y_deg(aspect);
+        }
+    }
+
+    /// Half-width and half-height tangent extents `(half_w, half_h)` at unit view depth for `aspect`.
+    #[inline]
+    pub fn half_extents(&self, aspect: f32) -> (f32, f32) {
+        let half_h = (self.effective_fov_y_deg(aspect) * 0.5 * PI / 180.0).tan();
+        (half_h * aspect, half_h)
+    }
+
     pub fn set_lens_mm(&mut self, focal_mm: f32, sensor_width_mm: f32, aspect: f32) {
         self.focal_length_mm = focal_mm.max(1.0);
         self.sensor_width_mm = sensor_width_mm.max(1.0);
-        let fov_x = 2.0 * (0.5 * self.sensor_width_mm / self.focal_length_mm).atan();
-        let fov_y = 2.0 * ((fov_x * 0.5).tan() / aspect.max(0.01)).atan();
-        self.fov_y_deg = fov_y * (180.0 / PI);
+        self.fov_from_lens = true;
+        self.fov_y_deg = self.effective_fov_y_deg(aspect);
+    }
+
+    /// World-space perspective primary ray direction for shifted NDC `(ndc_x, ndc_y)`,
+    /// applying inverse Brown-Conrady lens distortion when non-zero.
+    #[inline]
+    pub fn primary_perspective_dir(
+        &self,
+        ndc: Vec2,
+        basis: (Vec3, Vec3, Vec3),
+        half_extents: (f32, f32),
+    ) -> Vec3 {
+        let (r, u, f) = basis;
+        let (half_w, half_h) = half_extents;
+        let (x, y) = self.distortion.undistort(ndc.x * half_w, ndc.y * half_h);
+        (f + r * x + u * y).normalize()
     }
 
     /// Position camera to frame a world-space AABB at given azimuth/elevation (deg) and fill factor.
@@ -741,7 +892,7 @@ impl Camera {
             -az.cos() * el.cos(),
             el.sin(),
         ).normalize();
-        let half_fov_y = (self.fov_y_deg * 0.5 * PI / 180.0).max(0.05);
+        let half_fov_y = (self.effective_fov_y_deg(aspect) * 0.5 * PI / 180.0).max(0.05);
         let half_fov_x = (half_fov_y.tan() * aspect.max(0.1)).atan();
         let min_half_fov = half_fov_y.min(half_fov_x);
         let fill_clamped = fill.clamp(0.15, 3.0);
@@ -762,10 +913,10 @@ impl Camera {
         let y = rel.dot(up);
         match self.projection {
             CameraProjection::Perspective => {
-                let half_h = (self.fov_y_deg * 0.5 * PI / 180.0).tan();
-                let half_w = half_h * aspect;
-                let ndc_x = x / (z * half_w) - 2.0 * self.shift_x;
-                let ndc_y = y / (z * half_h) - 2.0 * self.shift_y;
+                let (half_w, half_h) = self.half_extents(aspect);
+                let (xd, yd) = self.distortion.distort(x / z, y / z);
+                let ndc_x = xd / half_w - 2.0 * self.shift_x;
+                let ndc_y = yd / half_h - 2.0 * self.shift_y;
                 Some((0.5 * (ndc_x + 1.0), 0.5 * (1.0 - ndc_y), z))
             }
             CameraProjection::Orthographic { ortho_scale } => {
@@ -1385,6 +1536,8 @@ pub struct RenderConfig {
     pub indirect_clamp: f32,
     /// Secondary-bounce glossy roughness clamping (Filter Glossy; `false` for unbiased verification).
     pub filter_glossy: bool,
+    /// Skip per-frame full-object audit evaluation (useful for large batch/flight-path renders).
+    pub skip_audit: bool,
 }
 
 impl Default for RenderConfig {
@@ -1421,6 +1574,7 @@ impl Default for RenderConfig {
             allow_crop: false,
             indirect_clamp: 10.0,
             filter_glossy: true,
+            skip_audit: false,
         }
     }
 }
@@ -1447,6 +1601,24 @@ pub struct ConvexEdgeSeg {
     pub a: Vec3,
     pub b: Vec3,
     pub strength: f32,
+}
+
+/// Convex ridge segments of one undisplaced mesh, extracted lazily on first use.
+/// Only CPU edge-wear BVH builds (`SceneBvh`) read them, so imports and GPU renders skip the work.
+#[derive(Clone, Debug, Default)]
+pub struct LazyConvexEdges {
+    source: std::sync::Arc<Mesh>,
+    segs: std::sync::OnceLock<Vec<ConvexEdgeSeg>>,
+}
+
+impl LazyConvexEdges {
+    pub fn new(source: std::sync::Arc<Mesh>) -> Self {
+        Self { source, segs: std::sync::OnceLock::new() }
+    }
+
+    pub fn get(&self) -> &[ConvexEdgeSeg] {
+        self.segs.get_or_init(|| self.source.extract_convex_edges())
+    }
 }
 
 /// Physical shading preset for OBB-projected vector/raster decals.
@@ -1504,7 +1676,7 @@ pub struct DecalLayer {
 #[derive(Clone, Debug)]
 pub struct Scene {
     pub meshes: Vec<std::sync::Arc<Mesh>>,
-    pub mesh_convex_edges: Vec<std::sync::Arc<Vec<ConvexEdgeSeg>>>,
+    pub mesh_convex_edges: Vec<std::sync::Arc<LazyConvexEdges>>,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture2D>,
     pub objects: Vec<SceneObject>,
@@ -1570,10 +1742,16 @@ impl Scene {
         mesh.ensure_uvs();
         mesh.ensure_tangents();
         mesh.recompute_bounds();
-        let edges = std::sync::Arc::new(mesh.extract_convex_edges());
+        self.add_prepared_mesh(mesh)
+    }
+
+    /// Insert a mesh whose normals, UVs, tangents, and bounds were already computed (e.g. in parallel).
+    pub fn add_prepared_mesh(&mut self, mesh: Mesh) -> usize {
+        let mesh = std::sync::Arc::new(mesh);
         let idx = self.meshes.len();
-        self.meshes.push(std::sync::Arc::new(mesh));
-        self.mesh_convex_edges.push(edges);
+        self.mesh_convex_edges
+            .push(std::sync::Arc::new(LazyConvexEdges::new(std::sync::Arc::clone(&mesh))));
+        self.meshes.push(mesh);
         idx
     }
 
@@ -1583,21 +1761,17 @@ impl Scene {
             .get(source_mesh_idx)
             .cloned()
             .unwrap_or_else(|| {
-                let fallback = self
-                    .meshes
-                    .get(source_mesh_idx)
-                    .map(|m| m.extract_convex_edges())
-                    .unwrap_or_default();
-                std::sync::Arc::new(fallback)
+                let source = self.meshes.get(source_mesh_idx).cloned().unwrap_or_default();
+                std::sync::Arc::new(LazyConvexEdges::new(source))
             });
         let idx = self.meshes.len();
         self.meshes.push(std::sync::Arc::new(mesh));
-        if self.mesh_convex_edges.len() == idx {
-            self.mesh_convex_edges.push(edges);
-        } else {
-            self.mesh_convex_edges.resize_with(idx, Default::default);
-            self.mesh_convex_edges.push(edges);
+        self.mesh_convex_edges.truncate(idx);
+        for m in &self.meshes[self.mesh_convex_edges.len()..idx] {
+            self.mesh_convex_edges
+                .push(std::sync::Arc::new(LazyConvexEdges::new(std::sync::Arc::clone(m))));
         }
+        self.mesh_convex_edges.push(edges);
         idx
     }
 

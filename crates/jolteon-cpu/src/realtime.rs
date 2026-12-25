@@ -75,7 +75,9 @@ pub fn halton_jitter_16(frame_idx: u32) -> (f32, f32) {
 fn cameras_equal(a: &Camera, b: &Camera) -> bool {
     (a.pos - b.pos).len_sq() < 1e-10
         && (a.target - b.target).len_sq() < 1e-10
+        && (a.up - b.up).len_sq() < 1e-10
         && (a.fov_y_deg - b.fov_y_deg).abs() < 1e-5
+        && a.distortion == b.distortion
 }
 
 
@@ -113,8 +115,7 @@ pub fn render_realtime_frame_into(
     let aspect = w as f32 / h.max(1) as f32;
     buf.reset_for_realtime(cfg.width, cfg.height, scene.lights.len());
     let (cam_r, cam_u, cam_f) = scene.camera.basis();
-    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
-    let half_w = half_h * aspect;
+    let (half_w, half_h) = scene.camera.half_extents(aspect);
 
     let frame_idx = history.frame_index;
     let (jit_px_x, jit_px_y) = if use_taa { halton_jitter_16(frame_idx) } else { (0.0, 0.0) };
@@ -188,16 +189,17 @@ pub fn render_realtime_frame_into(
                 let sx = (px as f32 + 0.5 + jit_px_x) / wf;
                 let ndc_x = 2.0 * sx - 1.0 + 2.0 * cam.shift_x;
 
+                let t_max = cam.ray_t_max();
                 let ray = match cam.projection {
                     CameraProjection::Perspective => {
-                        let dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
-                        Ray::new(cam.pos, dir, cam.z_near, cam.z_far)
+                        let dir = cam.primary_perspective_dir(Vec2::new(ndc_x, ndc_y), (cam_r, cam_u, cam_f), (half_w, half_h));
+                        Ray::new(cam.pos, dir, cam.z_near, t_max)
                     }
                     CameraProjection::Orthographic { ortho_scale } => {
                         let hw = ortho_scale * 0.5;
                         let hh = hw / aspect.max(0.01);
                         let origin = cam.pos + cam_r * (ndc_x * hw) + cam_u * (ndc_y * hh);
-                        Ray::new(origin, cam_f, cam.z_near, cam.z_far)
+                        Ray::new(origin, cam_f, cam.z_near, t_max)
                     }
                 };
 
@@ -472,8 +474,7 @@ pub(crate) fn apply_world_volume_raymarch(
     }
     let aspect = w as f32 / h.max(1) as f32;
     let (cam_r, cam_u, cam_f) = scene.camera.basis();
-    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
-    let half_w = half_h * aspect;
+    let (half_w, half_h) = scene.camera.half_extents(aspect);
     let max_d = vol.effective_max_distance();
     let g = vol.clamped_anisotropy();
     let albedo = vol.clamped_color();
@@ -506,7 +507,7 @@ pub(crate) fn apply_world_volume_raymarch(
                     (scene.camera.pos + cam_r * (ndc_x * hw) + cam_u * (ndc_y * hh), cam_f)
                 }
                 CameraProjection::Perspective => {
-                    let d = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
+                    let d = scene.camera.primary_perspective_dir(Vec2::new(ndc_x, ndc_y), (cam_r, cam_u, cam_f), (half_w, half_h));
                     (scene.camera.pos, d)
                 }
             };

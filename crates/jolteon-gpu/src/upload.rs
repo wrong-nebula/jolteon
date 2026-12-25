@@ -181,7 +181,7 @@ pub struct GpuEnvHeader {
 }
 const _: () = assert!(std::mem::size_of::<GpuEnvHeader>() == 240);
 
-/// 240-byte per-frame uniform block (matches `GpuFrameParams` in `shaders.metal`).
+/// 272-byte per-frame uniform block (matches `GpuFrameParams` in `shaders.metal`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuFrameParams {
@@ -200,8 +200,10 @@ pub struct GpuFrameParams {
     pub prev_fwd_still: [f32; 4],   // prev_cam_fwd.xyz, is_still (1.0 or 0.0)
     pub prev_right_hw: [f32; 4],    // prev_cam_right.xyz, prev_half_w
     pub prev_up_hh: [f32; 4],       // prev_cam_up.xyz, prev_half_h
+    pub dist_k: [f32; 4],           // Brown-Conrady radial distortion: k1, k2, k3, k4
+    pub dist_p: [f32; 4],           // Brown-Conrady tangential: p1, p2, active (1.0/0.0), 0.0
 }
-const _: () = assert!(std::mem::size_of::<GpuFrameParams>() == 240);
+const _: () = assert!(std::mem::size_of::<GpuFrameParams>() == 272);
 
 /// 32-byte parameter block for `MetalSR` v6 & `MetalRR` v7 passes.
 #[repr(C)]
@@ -247,6 +249,8 @@ pub struct PackedNonGeometryArrays {
     pub has_transmissive: bool,
     pub has_alpha_mask: bool,
     pub has_area_lights: bool,
+    pub has_collimated: bool,
+    pub has_surface_detail: bool,
 }
 
 #[inline(always)]
@@ -810,6 +814,8 @@ pub fn pack_scene_metadata_only(
     // 2. Materials
     let mut has_transmissive = plan_has_trans;
     let mut has_alpha_mask = plan_has_alpha;
+    let mut has_collimated = false;
+    let mut has_surface_detail = false;
     let mut shader_ops = Vec::new();
     let mut materials = Vec::with_capacity(scene.materials.len().max(1));
     for mat in &scene.materials {
@@ -826,6 +832,8 @@ pub fn pack_scene_metadata_only(
         let count = mat.svm.len().min(jolteon_ir::shader::MAX_OPS);
         shader_ops.extend_from_slice(&mat.svm[..count]);
         let det = &mat.detail;
+        has_collimated |= det.is_collimated();
+        has_surface_detail |= det.has_shader_detail();
         let grain_kind = match det.grain_kind {
             GrainKind::None => 0.0,
             GrainKind::CastStipple => 1.0,
@@ -1098,6 +1106,7 @@ pub fn pack_scene_metadata_only(
         });
     }
     let num_decals = decals.len() as u32;
+    has_surface_detail |= num_decals > 0;
     if decals.is_empty() {
         decals.push(GpuDecal::default());
     }
@@ -1117,6 +1126,8 @@ pub fn pack_scene_metadata_only(
         has_transmissive,
         has_alpha_mask,
         has_area_lights,
+        has_collimated,
+        has_surface_detail,
     }
 }
 
@@ -1126,9 +1137,7 @@ pub fn build_frame_params(
     cfg: &RenderConfig,
     root_node: u32,
     num_lights: u32,
-    has_transmissive: bool,
-    has_alpha_mask: bool,
-    has_area_lights: bool,
+    scene_opts_bits: u32,
     frame_idx: u32,
     jit_px: (f32, f32),
     prev_cam: Option<&Camera>,
@@ -1137,16 +1146,14 @@ pub fn build_frame_params(
 ) -> GpuFrameParams {
     let aspect = cfg.width as f32 / cfg.height.max(1) as f32;
     let (r, u, f) = cam.basis();
-    let half_h = (cam.fov_y_deg * 0.5 * PI / 180.0).tan();
-    let half_w = half_h * aspect;
+    let (half_w, half_h) = cam.half_extents(aspect);
     let (use_ortho, ortho_scale) = match cam.projection {
         CameraProjection::Perspective => (0u32, 1.0f32),
         CameraProjection::Orthographic { ortho_scale } => (1u32, ortho_scale),
     };
     let (p_pos, p_r, p_u, p_f, p_hw, p_hh) = if let Some(pc) = prev_cam {
         let (pr, pu, pf) = pc.basis();
-        let phh = (pc.fov_y_deg * 0.5 * PI / 180.0).tan();
-        let phw = phh * aspect;
+        let (phw, phh) = pc.half_extents(aspect);
         (pc.pos, pr, pu, pf, phw, phh)
     } else {
         (cam.pos, r, u, f, half_w, half_h)
@@ -1170,14 +1177,12 @@ pub fn build_frame_params(
         cam_pos_near: [cam.pos.x, cam.pos.y, cam.pos.z, cam.z_near],
         cam_right_hw: [r.x, r.y, r.z, half_w],
         cam_up_hh: [u.x, u.y, u.z, half_h],
-        cam_fwd_far: [f.x, f.y, f.z, cam.z_far],
+        cam_fwd_far: [f.x, f.y, f.z, cam.ray_t_max()],
         shift_jit: [cam.shift_x, cam.shift_y, jit_px.0, jit_px.1],
         dims_spp_bounces: [cfg.width, cfg.height, cfg.spp.max(1), cfg.max_bounces],
         flags_seed: [root_node, num_lights, cfg.seed, frame_idx],
         opts: [
-            u32::from(has_transmissive)
-                | (u32::from(has_alpha_mask) << 1)
-                | (u32::from(has_area_lights) << 2),
+            scene_opts_bits,
             u32::from(cfg.transparent_bg),
             use_ortho,
             ortho_scale.to_bits(),
@@ -1186,5 +1191,17 @@ pub fn build_frame_params(
         prev_fwd_still: [p_f.x, p_f.y, p_f.z, if is_still { 1.0 } else { 0.0 }],
         prev_right_hw: [p_r.x, p_r.y, p_r.z, p_hw],
         prev_up_hh: [p_u.x, p_u.y, p_u.z, p_hh],
+        dist_k: [
+            cam.distortion.k1,
+            cam.distortion.k2,
+            cam.distortion.k3,
+            cam.distortion.k4,
+        ],
+        dist_p: [
+            cam.distortion.p1,
+            cam.distortion.p2,
+            if cam.distortion.is_zero() { 0.0 } else { 1.0 },
+            0.0,
+        ],
     }
 }

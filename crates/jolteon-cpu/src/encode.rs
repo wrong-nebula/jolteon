@@ -12,8 +12,8 @@ use jolteon_ir::{cryptomatte_hash_f32, f32_to_f16, Scene};
 // CRC-32 & Adler-32
 // ─────────────────────────────────────────────────────────────────────────────
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut t = [0u32; 256];
+const CRC32_TABLES: [[u32; 256]; 4] = {
+    let mut t = [[0u32; 256]; 4];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -23,15 +23,34 @@ const CRC32_TABLE: [u32; 256] = {
             c = (c >> 1) ^ (0xEDB8_8320 & mask);
             k += 1;
         }
-        t[i] = c;
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = t[0][i];
+        let mut s = 1usize;
+        while s < 4 {
+            c = t[0][(c & 0xFF) as usize] ^ (c >> 8);
+            t[s][i] = c;
+            s += 1;
+        }
         i += 1;
     }
     t
 };
 
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize];
+    let mut chunks = data.chunks_exact(4);
+    for ch in &mut chunks {
+        crc ^= u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        crc = CRC32_TABLES[3][(crc & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((crc >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((crc >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][((crc >> 24) & 0xFF) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ b as u32) & 0xFF) as usize];
     }
     crc
 }
@@ -311,23 +330,40 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(&c.to_be_bytes());
 }
 
-/// Encode RGBA8 image to PNG bytes (zero dependencies, Paeth filtered + fast fixed-Huffman deflate).
+/// Encode RGBA8 image to PNG bytes (zero dependencies, parallel Paeth filter + fast fixed-Huffman deflate).
 pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
     let stride = w * 4;
-    let mut filtered = Vec::with_capacity((stride + 1) * h);
-    let mut prev_row = vec![0u8; stride];
-    for y in 0..h {
+    let row_bytes = stride + 1;
+    let mut filtered = vec![0u8; row_bytes * h];
+    let filt_ptr = filtered.as_mut_ptr() as usize;
+    let filter_row = |y: usize| {
         let row = &rgba[y * stride..(y + 1) * stride];
-        filtered.push(4); // Filter type 4: Paeth
-        for x in 0..stride {
-            let a = if x >= 4 { row[x - 4] } else { 0 };
-            let b = prev_row[x];
-            let c = if x >= 4 { prev_row[x - 4] } else { 0 };
-            filtered.push(row[x].wrapping_sub(paeth(a, b, c)));
+        // SAFETY: Each row `y` writes exclusively to `filtered[y*row_bytes .. (y+1)*row_bytes)`.
+        let dst = unsafe { std::slice::from_raw_parts_mut((filt_ptr as *mut u8).add(y * row_bytes), row_bytes) };
+        dst[0] = 4; // Filter type 4: Paeth
+        if y == 0 {
+            for x in 0..stride {
+                let a = if x >= 4 { row[x - 4] } else { 0 };
+                dst[1 + x] = row[x].wrapping_sub(paeth(a, 0, 0));
+            }
+        } else {
+            let prev = &rgba[(y - 1) * stride..y * stride];
+            for x in 0..stride.min(4) {
+                dst[1 + x] = row[x].wrapping_sub(paeth(0, prev[x], 0));
+            }
+            for x in 4..stride {
+                dst[1 + x] = row[x].wrapping_sub(paeth(row[x - 4], prev[x], prev[x - 4]));
+            }
         }
-        prev_row.copy_from_slice(row);
+    };
+    if h >= 32 {
+        crate::sampler::parallel_for_chunks(h, filter_row);
+    } else {
+        for y in 0..h {
+            filter_row(y);
+        }
     }
 
     let compressed = zlib_compress_fast(&filtered);

@@ -202,8 +202,29 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
     let aspect = w as f32 / h.max(1) as f32;
     let mut buf = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
     let (cam_r, cam_u, cam_f) = scene.camera.basis();
-    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
-    let half_w = half_h * aspect;
+    let (half_w, half_h) = scene.camera.half_extents(aspect);
+    let ortho_z_far = if scene.camera.z_far.is_finite() {
+        scene.camera.z_far
+    } else {
+        let mut max_d = 1000.0f32;
+        if bvh.bounds.is_valid() {
+            let b = bvh.bounds;
+            let corners = [
+                Vec3::new(b.min.x, b.min.y, b.min.z),
+                Vec3::new(b.max.x, b.min.y, b.min.z),
+                Vec3::new(b.min.x, b.max.y, b.min.z),
+                Vec3::new(b.max.x, b.max.y, b.min.z),
+                Vec3::new(b.min.x, b.min.y, b.max.z),
+                Vec3::new(b.max.x, b.min.y, b.max.z),
+                Vec3::new(b.min.x, b.max.y, b.max.z),
+                Vec3::new(b.max.x, b.max.y, b.max.z),
+            ];
+            for c in corners {
+                max_d = max_d.max((c - scene.camera.pos).dot(cam_f) + 1.0);
+            }
+        }
+        max_d
+    };
 
     // Pass 1: Tight-frustum Reverse-Z Shadow Map for primary key light (if any)
     let shadow_map = scene.lights.first().and_then(|l| ShadowMap::build(scene, bvh, l, 512));
@@ -225,7 +246,8 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
         let shift_x = scene.camera.shift_x;
         let shift_y = scene.camera.shift_y;
         let proj = scene.camera.projection;
-        let z_far = scene.camera.z_far;
+        let z_far = ortho_z_far;
+        let distortion = scene.camera.distortion;
         let wf = w as f32;
         let hf = h as f32;
 
@@ -237,8 +259,9 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
             let (ndc_x, ndc_y, rev_z) = match proj {
                 CameraProjection::Perspective => {
                     let iw = 1.0 / v.z.max(zn);
-                    let nx = v.x * iw / half_w - 2.0 * shift_x;
-                    let ny = v.y * iw / half_h - 2.0 * shift_y;
+                    let (xd, yd) = distortion.distort(v.x * iw, v.y * iw);
+                    let nx = xd / half_w - 2.0 * shift_x;
+                    let ny = yd / half_h - 2.0 * shift_y;
                     (nx, ny, (zn * iw).clamp(1e-7, 1.0))
                 }
                 CameraProjection::Orthographic { ortho_scale } => {
@@ -625,7 +648,7 @@ fn primary_ray_dir(
 ) -> Vec3 {
     let ndc_x = 2.0 * (px / w) - 1.0 + 2.0 * cam.shift_x;
     let ndc_y = 1.0 - 2.0 * (py / h) + 2.0 * cam.shift_y;
-    (f + r * (ndc_x * half_w) + u * (ndc_y * half_h)).normalize()
+    cam.primary_perspective_dir(Vec2::new(ndc_x, ndc_y), (r, u, f), (half_w, half_h))
 }
 
 /// Analytic V-Buffer ray-triangle reconstruction (exact perspective-correct barycentrics & depth).

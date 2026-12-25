@@ -51,8 +51,46 @@ pub struct RenderAudit {
 }
 
 impl RenderAudit {
+    /// Lightweight placeholder audit used when `RenderConfig::skip_audit` is enabled.
+    pub fn skipped(elapsed_ms: f64) -> Self {
+        Self {
+            strict_pass: true,
+            failures: Vec::new(),
+            hash: 0,
+            cam_clear_m: f32::INFINITY,
+            cam_inside: false,
+            nan_count: 0,
+            clip_border_px: 0,
+            y_p05: 0.0,
+            y_p50: 0.0,
+            y_p95: 0.0,
+            stdev: 0.0,
+            black_pct: 0.0,
+            blown_pct: 0.0,
+            furnace_range: (1.0, 1.0),
+            noise_p95: 0.0,
+            converged_pct: 100.0,
+            objects: Vec::new(),
+            light_shares: Vec::new(),
+            env_share: 0.0,
+            shadow_cov_pct: 0.0,
+            elapsed_ms,
+        }
+    }
+
     /// Format compact ~95-token photometric & spatial `inspect()` summary.
     pub fn format_summary(&self, scene: &Scene, cfg: &RenderConfig) -> String {
+        if cfg.skip_audit {
+            let mode = match cfg.engine {
+                RenderEngineKind::Fast => "cpu:fast".to_string(),
+                RenderEngineKind::Realtime => "cpu:realtime".to_string(),
+                RenderEngineKind::Path => format!("cpu:pt {}spp", cfg.spp),
+            };
+            return format!(
+                "OK [{:.1}ms {mode}] {}x{} audit=skipped\n",
+                self.elapsed_ms, cfg.width, cfg.height
+            );
+        }
         let mut s = String::with_capacity(512);
         let status = if self.strict_pass { "OK" } else { "FAIL" };
         let mode = match cfg.engine {
@@ -80,10 +118,11 @@ impl RenderAudit {
             if self.strict_pass { "PASS" } else { "FAIL" }
         );
         let c = &scene.camera;
+        let aspect = cfg.width as f32 / cfg.height.max(1) as f32;
         let _ = writeln!(
             s,
             "cam: pos=({:.2},{:.2},{:.2}) fov={:.0} clear={:.2}m clip={} nan={}",
-            c.pos.x, c.pos.y, c.pos.z, c.fov_y_deg, self.cam_clear_m, self.clip_border_px, self.nan_count
+            c.pos.x, c.pos.y, c.pos.z, c.effective_fov_y_deg(aspect), self.cam_clear_m, self.clip_border_px, self.nan_count
         );
         let _ = writeln!(
             s,
@@ -193,9 +232,14 @@ impl RenderAudit {
         }
         let _ = writeln!(s, " env={:.0}% (shadow_cov={:.0}%)", self.env_share * 100.0, self.shadow_cov_pct);
         if !self.failures.is_empty() {
-            let _ = writeln!(s, "strict_failures:");
-            for f in &self.failures {
+            const MAX_SUMMARY_FAILURES: usize = 8;
+            let _ = writeln!(s, "strict_failures({}):", self.failures.len());
+            for f in self.failures.iter().take(MAX_SUMMARY_FAILURES) {
                 let _ = writeln!(s, "  - {f}");
+            }
+            if self.failures.len() > MAX_SUMMARY_FAILURES {
+                let hidden = self.failures.len() - MAX_SUMMARY_FAILURES;
+                let _ = writeln!(s, "  ... (+{hidden} more failures)");
             }
         }
         for w in &scene.warnings {
@@ -485,12 +529,11 @@ fn raycast_scene_direct(
 /// Ray probe at normalized screen `(u, v)` (`[0,1]×[0,1]`, y=0 top) for agent `inspect(probe=(u,v))`.
 pub fn probe_pixel(scene: &Scene, bvh: &SceneBvh, u: f32, v: f32, aspect: f32) -> String {
     let (r, up, f) = scene.camera.basis();
-    let half_h = (scene.camera.fov_y_deg * 0.5 * std::f32::consts::PI / 180.0).tan();
-    let half_w = half_h * aspect;
+    let (half_w, half_h) = scene.camera.half_extents(aspect);
     let ndc_x = 2.0 * u.clamp(0.0, 1.0) - 1.0 + 2.0 * scene.camera.shift_x;
     let ndc_y = 1.0 - 2.0 * v.clamp(0.0, 1.0) + 2.0 * scene.camera.shift_y;
-    let dir = (f + r * (ndc_x * half_w) + up * (ndc_y * half_h)).normalize();
-    let ray = Ray::new(scene.camera.pos, dir, scene.camera.z_near, scene.camera.z_far);
+    let dir = scene.camera.primary_perspective_dir(jolteon_ir::Vec2::new(ndc_x, ndc_y), (r, up, f), (half_w, half_h));
+    let ray = Ray::new(scene.camera.pos, dir, scene.camera.z_near, scene.camera.ray_t_max());
     match bvh.intersect_closest(&ray) {
         Some(hit) => {
             let tri = &bvh.tris[hit.tri_idx as usize];
@@ -584,8 +627,7 @@ pub fn probe_audit(
     let h = cfg.height.max(1);
     let aspect = w as f32 / h as f32;
     let (cam_r, cam_u, cam_f) = scene.camera.basis();
-    let half_h = (scene.camera.fov_y_deg * 0.5 * std::f32::consts::PI / 180.0).tan();
-    let half_w = half_h * aspect;
+    let (half_w, half_h) = scene.camera.half_extents(aspect);
     let exp_scale = 2.0f32.powf(cfg.exposure_ev);
 
     let mut failures = Vec::new();
@@ -623,11 +665,12 @@ pub fn probe_audit(
     }
 
     // Helper: generate primary camera ray at normalized UV (u, v) in [0,1]^2
+    let t_max = scene.camera.ray_t_max();
     let make_ray = |u: f32, v: f32| -> Ray {
         let ndc_x = 2.0 * u - 1.0 + 2.0 * scene.camera.shift_x;
         let ndc_y = 1.0 - 2.0 * v + 2.0 * scene.camera.shift_y;
-        let dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
-        Ray::new(scene.camera.pos, dir, scene.camera.z_near, scene.camera.z_far)
+        let dir = scene.camera.primary_perspective_dir(jolteon_ir::Vec2::new(ndc_x, ndc_y), (cam_r, cam_u, cam_f), (half_w, half_h));
+        Ray::new(scene.camera.pos, dir, scene.camera.z_near, t_max)
     };
 
     // 2. 4,096 Halton(2,3)-stratified survey rays in parallel chunks of 256

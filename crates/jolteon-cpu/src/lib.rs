@@ -132,14 +132,16 @@ pub fn render_scene_with_cache(
     let elapsed_ms = 0.0;
 
     // Audit uses buffers dimensions (avoid cloning rgba8 when scale=1.0!)
-    let mut audit_cfg = *cfg;
-    let audit = if buffers.width != cfg.width || buffers.height != cfg.height {
+    let audit = if cfg.skip_audit {
+        oracle::RenderAudit::skipped(elapsed_ms)
+    } else if buffers.width != cfg.width || buffers.height != cfg.height {
+        let mut audit_cfg = *cfg;
         audit_cfg.width = buffers.width;
         audit_cfg.height = buffers.height;
         let scaled_rgba = postfx::resolve_to_rgba8(&buffers, cfg.tonemap, cfg.exposure_ev, cfg.auto_exposure, cfg.transparent_bg);
         oracle::audit_render(scene, bvh, &buffers, &scaled_rgba, &audit_cfg, elapsed_ms)
     } else {
-        oracle::audit_render(scene, bvh, &buffers, &rgba8, &audit_cfg, elapsed_ms)
+        oracle::audit_render(scene, bvh, &buffers, &rgba8, cfg, elapsed_ms)
     };
     let mut summary = audit.format_summary(scene, cfg);
     if let Some(f) = buffers.focus {
@@ -271,7 +273,7 @@ pub fn render_scene_streaming_png<W: std::io::Write>(
     use crate::bsdf::{intersect_closest_alpha, SurfacePoint};
     use crate::postfx::fast_linear_to_srgb;
     use crate::sampler::{interleaved_gradient_noise, parallel_for_chunks};
-    use jolteon_ir::{CameraProjection, Ray, Vec3, INV_PI, LOBE_ALPHA_MASK, PI};
+    use jolteon_ir::{CameraProjection, Ray, Vec3, INV_PI, LOBE_ALPHA_MASK};
 
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();
@@ -282,8 +284,8 @@ pub fn render_scene_streaming_png<W: std::io::Write>(
     let hf = h as f32;
     let aspect = wf / hf.max(1.0);
     let (cam_r, cam_u, cam_f) = scene.camera.basis();
-    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
-    let half_w = half_h * aspect;
+    let (half_w, half_h) = scene.camera.half_extents(aspect);
+    let ray_t_max = scene.camera.ray_t_max();
     let has_alpha_mask = scene
         .materials
         .iter()
@@ -296,8 +298,8 @@ pub fn render_scene_streaming_png<W: std::io::Write>(
             let ndc_y = 1.0 - 2.0 * ((py as f32 + 0.5) / 64.0) + 2.0 * scene.camera.shift_y;
             for px in 0..64usize {
                 let ndc_x = 2.0 * ((px as f32 + 0.5) / 64.0) - 1.0 + 2.0 * scene.camera.shift_x;
-                let dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
-                let ray = Ray::new(scene.camera.pos, dir, scene.camera.z_near, scene.camera.z_far);
+                let dir = scene.camera.primary_perspective_dir(jolteon_ir::Vec2::new(ndc_x, ndc_y), (cam_r, cam_u, cam_f), (half_w, half_h));
+                let ray = Ray::new(scene.camera.pos, dir, scene.camera.z_near, ray_t_max);
                 let col = if let Some(hit) = intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask) {
                     let tri = &bvh.tris[hit.tri_idx as usize];
                     let pos = ray.at(hit.t);
@@ -408,14 +410,14 @@ pub fn render_scene_streaming_png<W: std::io::Write>(
                     let ndc_x = 2.0 * ((px as f32 + 0.5) / wf) - 1.0 + 2.0 * scene.camera.shift_x;
                     let ray = match scene.camera.projection {
                         CameraProjection::Perspective => {
-                            let dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
-                            Ray::new(scene.camera.pos, dir, scene.camera.z_near, scene.camera.z_far)
+                            let dir = scene.camera.primary_perspective_dir(jolteon_ir::Vec2::new(ndc_x, ndc_y), (cam_r, cam_u, cam_f), (half_w, half_h));
+                            Ray::new(scene.camera.pos, dir, scene.camera.z_near, ray_t_max)
                         }
                         CameraProjection::Orthographic { ortho_scale } => {
                             let hw = ortho_scale * 0.5;
                             let hh = hw / aspect.max(0.01);
                             let origin = scene.camera.pos + cam_r * (ndc_x * hw) + cam_u * (ndc_y * hh);
-                            Ray::new(origin, cam_f, scene.camera.z_near, scene.camera.z_far)
+                            Ray::new(origin, cam_f, scene.camera.z_near, ray_t_max)
                         }
                     };
 

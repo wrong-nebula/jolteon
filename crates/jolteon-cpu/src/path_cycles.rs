@@ -473,15 +473,16 @@ fn generate_camera_ray(
     let ndc_x = 2.0 * sx - 1.0 + 2.0 * cam.shift_x;
     let ndc_y = 1.0 - 2.0 * sy + 2.0 * cam.shift_y;
 
+    let t_max = cam.ray_t_max();
     match cam.projection {
         CameraProjection::Orthographic { ortho_scale } => {
             let hw = ortho_scale * 0.5;
             let hh = hw / aspect.max(0.01);
             let origin = cam.pos + r * (ndc_x * hw) + u * (ndc_y * hh);
-            Ray::new(origin, f, cam.z_near, cam.z_far)
+            Ray::new(origin, f, cam.z_near, t_max)
         }
         CameraProjection::Perspective => {
-            let mut dir = (f + r * (ndc_x * half_w) + u * (ndc_y * half_h)).normalize();
+            let mut dir = cam.primary_perspective_dir(Vec2::new(ndc_x, ndc_y), (r, u, f), (half_w, half_h));
             let mut origin = cam.pos;
             let aperture_r = cam.aperture_radius();
             if aperture_r > 0.0 {
@@ -503,7 +504,7 @@ fn generate_camera_ray(
                 origin += r * disk.x + u * disk.y;
                 dir = (focus_pt - origin).normalize();
             }
-            Ray::new(origin, dir, cam.z_near, cam.z_far)
+            Ray::new(origin, dir, cam.z_near, t_max)
         }
     }
 }
@@ -572,8 +573,7 @@ pub fn render_path_cycles_with_mode(
     let aspect = w as f32 / h.max(1) as f32;
     let mut buf = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
     let (cam_r, cam_u, cam_f) = scene.camera.basis();
-    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
-    let half_w = half_h * aspect;
+    let (half_w, half_h) = scene.camera.half_extents(aspect);
 
     let spp = cfg.spp.max(1);
     let log2_spp = (spp.next_power_of_two().trailing_zeros()).min(12);
@@ -804,8 +804,7 @@ fn render_path_cycles_focused(
     let aspect = w as f32 / h.max(1) as f32;
     let mut buf = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
     let (cam_r, cam_u, cam_f) = scene.camera.basis();
-    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
-    let half_w = half_h * aspect;
+    let (half_w, half_h) = scene.camera.half_extents(aspect);
 
     let spp = cfg.spp.max(1);
     let context_spp = spec.context_spp.clamp(1, spp);
@@ -1010,8 +1009,7 @@ pub(crate) fn render_path_cycles_band(
     let band_h = y1 - y0;
     let aspect = w as f32 / h.max(1) as f32;
     let (cam_r, cam_u, cam_f) = scene.camera.basis();
-    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
-    let half_w = half_h * aspect;
+    let (half_w, half_h) = scene.camera.half_extents(aspect);
     let spp = cfg.spp.max(1);
     let log2_spp = (spp.next_power_of_two().trailing_zeros()).min(12);
     let has_aperture = scene.camera.aperture_radius() > 0.0;
