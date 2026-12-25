@@ -159,12 +159,12 @@ Render options:
   --taa N                  Real-Time mode Halton-jittered TAA accumulation frames (default: 1 = FXAA)
   --shadow-samples N       Real-Time / Fast stratified soft shadow rays per light 1..16 (default: auto)
   --csm N                  Real-Time mode Cascaded Shadow Map splits 1..4 (default: 3)
-  --rt-scale FLOAT         Real-Time internal render scale 0.5..1.0 (Schuiten pattern, default: 1.0)
+  --rt-scale FLOAT         Real-Time internal render scale 0.34..1.0 (0.5..1.0 for MetalSR, up to 3x for oidn3_temporal; default: 1.0)
   --sharpen FLOAT          Real-Time Contrast-Adaptive Sharpening 0.0..1.0 (CAS, default: 0.35)
   --no-fxaa                Disable FXAA 3.11 in Real-Time mode
   --turntable-bench N      Benchmark N consecutive Real-Time orbit frames (reusing BVH/IBL + TAA)
   --tone agx|agx_punchy|pbr_neutral|aces|filmic|standard  Tone mapper (default: agx)
-  --denoise atrous|fast|off  Zero-ML À-Trous denoiser (default: atrous)
+  --denoise atrous|fast|oidn3|oidn3_temporal|off  Denoiser (default: atrous; oidn3/oidn3_temporal load .tza weights at runtime)
   --env PRESET|path.exr|hdr|png|jpg  studio_soft|studio_3point|product_dark_rim|arch_overcast|clear_day_sky|golden_hour_sky|sky or custom map
   --env-rot DEG            Environment HDRI azimuth rotation in degrees (default: 0.0)
   --env-ev FLOAT           Environment HDRI exposure EV offset (default: 0.0)
@@ -193,7 +193,9 @@ Render options:
   --sheet turn6|4view      Write 1-call contact sheet PNG to --out
   --dump-aov DIR           Dump raw GPU pre-denoise/post-denoise AOV tensors for autoresearch
   --rr-weights FILE        Override embedded 1,416 B MetalRR KPCN fp16 weights at runtime
-  --sr-weights FILE        Override embedded 552 B MetalSR controller fp16 weights at runtime"#
+  --sr-weights FILE        Override embedded 552 B MetalSR controller fp16 weights at runtime
+  --oidn3-weights PATH     Path to OIDN 3 spatial .tza weights file or directory (env: JOLTEON_OIDN3_WEIGHTS)
+  --oidn3-temporal-weights PATH  Path to OIDN 3 temporal .tza weights file or directory (env: JOLTEON_OIDN3_TEMPORAL_WEIGHTS)"#
     );
 }
 
@@ -259,7 +261,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
             "--taa" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<u32>() { cfg.taa_frames = v.clamp(1, 32); } }
             "--shadow-samples" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<u32>() { cfg.shadow_samples = v.clamp(1, 16); } }
             "--csm" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<u32>() { cfg.csm_cascades = v.clamp(1, 4); } }
-            "--rt-scale" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<f32>() { cfg.rt_render_scale = v.clamp(0.5, 1.0); } }
+            "--rt-scale" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<f32>() { cfg.rt_render_scale = v.clamp(1.0 / 3.0, 1.0); } }
             "--sharpen" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse::<f32>() { cfg.rt_sharpen = v.clamp(0.0, 1.0); } }
             "--no-fxaa" => cfg.fxaa_enabled = false,
             "--turntable-bench" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { turntable_bench = v; } }
@@ -269,10 +271,12 @@ fn cmd_render(args: &[String]) -> ExitCode {
             }
             "--denoise" if i + 1 < args.len() => {
                 i += 1;
-                cfg.denoise = match args[i].as_str() {
-                    "off" => DenoiseMode::Off,
-                    "fast" => DenoiseMode::Fast3x3,
-                    _ => DenoiseMode::Atrous5x5,
+                cfg.denoise = match DenoiseMode::from_str_opt(&args[i]) {
+                    Some(m) => m,
+                    None => {
+                        eprintln!("ERR: unknown --denoise '{}' (choose atrous, fast, oidn3, oidn3_temporal, or off)", args[i]);
+                        return ExitCode::from(2);
+                    }
                 };
             }
             "--env" if i + 1 < args.len() => { i += 1; env_name = args[i].clone(); }
@@ -315,6 +319,8 @@ fn cmd_render(args: &[String]) -> ExitCode {
             "--dump-aov" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_DUMP_AOV", &args[i]); }
             "--rr-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_RR_WEIGHTS", &args[i]); }
             "--sr-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_SR_WEIGHTS", &args[i]); }
+            "--oidn3-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_OIDN3_WEIGHTS", &args[i]); }
+            "--oidn3-temporal-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_OIDN3_TEMPORAL_WEIGHTS", &args[i]); }
             "--lod" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { cfg.lod_level = v; } }
             "--seed" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { cfg.seed = v; } }
             "--eval-blender" => eval_blender = true,
@@ -330,6 +336,19 @@ fn cmd_render(args: &[String]) -> ExitCode {
 
     let mut session = Session::new();
     session.config = cfg;
+
+    // Preflight OIDN 3 weights early so all render paths fail cleanly with setup instructions.
+    if session.config.denoise.is_oidn3() {
+        let kind = if session.config.denoise == DenoiseMode::Oidn3Temporal {
+            jolteon_cpu::oidn3::Oidn3ModelKind::Temporal
+        } else {
+            jolteon_cpu::oidn3::Oidn3ModelKind::Spatial
+        };
+        if let Err(e) = jolteon_cpu::oidn3::resolve_weights_path(kind) {
+            eprintln!("ERR [oidn3]: {e}");
+            return ExitCode::from(2);
+        }
+    }
 
     let load_and_setup = |session: &mut Session| -> Result<(), ExitCode> {
         if input == "-" {
@@ -546,7 +565,12 @@ fn cmd_render(args: &[String]) -> ExitCode {
                         Err(e) => { eprintln!("ERR [gpu]: {e}"); return ExitCode::from(1); }
                     };
                     let upload_ms = t_up.elapsed().as_secs_f64() * 1000.0;
-                    let scale = session.config.rt_render_scale.clamp(0.5, 1.0);
+                    let min_scale = if session.config.denoise == DenoiseMode::Oidn3Temporal {
+                        1.0 / 3.0
+                    } else {
+                        0.5
+                    };
+                    let scale = session.config.rt_render_scale.clamp(min_scale, 1.0);
                     let rw = ((((session.config.width as f32 * scale + 0.5) as u32) + 1) & !1).max(32);
                     let rh = ((((session.config.height as f32 * scale + 0.5) as u32) + 1) & !1).max(32);
                     let mut gpu_sess = match jolteon_gpu::GpuRealtimeSession::new(&ctx, rw, rh, session.scene.lights.len()) {
@@ -621,6 +645,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
 
     // Constant-memory (<32 MB) tiled streaming PNG path for >2MP CPU renders (e.g. 4K)
     if backend == BackendPref::Cpu
+        && !session.config.denoise.is_oidn3()
         && out_png.is_some()
         && out_exr.is_none()
         && sheet_kind.is_none()
@@ -716,6 +741,8 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             "--dump-aov" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_DUMP_AOV", &args[i]); }
             "--rr-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_RR_WEIGHTS", &args[i]); }
             "--sr-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_SR_WEIGHTS", &args[i]); }
+            "--oidn3-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_OIDN3_WEIGHTS", &args[i]); }
+            "--oidn3-temporal-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_OIDN3_TEMPORAL_WEIGHTS", &args[i]); }
             other if !other.starts_with('-') => script_path = Some(other.to_string()),
             _ => {}
         }

@@ -501,6 +501,15 @@ impl MetalDevice {
         Ok(MetalBuffer { raw, len })
     }
 
+    /// Allocate GPU-only private buffer (`MTLResourceStorageModePrivate = 32`) enabling lossless compression.
+    pub fn new_private_buffer_empty(&self, len_bytes: usize) -> Result<MetalBuffer, String> {
+        let len = len_bytes.max(16);
+        let f: extern "C" fn(Id, Sel, usize, usize) -> Id = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        let raw = f(self.raw, sel("newBufferWithLength:options:"), len, 32);
+        if raw.is_null() { return Err(format!("Metal: failed to allocate {len} B private buffer")); }
+        Ok(MetalBuffer { raw, len })
+    }
+
     pub(crate) fn new_readback_buffer(&self, len: usize) -> Result<MetalBuffer, String> {
         self.new_buffer_empty(len)
     }
@@ -727,7 +736,146 @@ unsafe fn bind_metal_args(enc: Id, args: &[MetalArg<'_>]) {
     }
 }
 
+/// Explicit Metal compute dispatch specification (threadgrid or threadgroup grid).
+pub struct MetalDispatch<'a> {
+    pub pso: &'a MetalComputePipeline,
+    pub args: &'a [MetalArg<'a>],
+    pub grid: MTLSize,
+    pub threadgroup: MTLSize,
+    /// When `true`, `grid` is threadgroup counts (`dispatchThreadgroups:threadsPerThreadgroup:`);
+    /// when `false`, `grid` is total thread counts (`dispatchThreads:threadsPerThreadgroup:`).
+    pub by_threadgroups: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSRange {
+    location: usize,
+    length: usize,
+}
+
 impl MetalCommandQueue {
+    /// Blit-copy a batch of `(src_shared, dst_private, byte_len)` buffers in ONE command buffer.
+    pub fn blit_copy_batch_sync(&self, copies: &[(&MetalBuffer, &MetalBuffer, usize)]) -> Result<(), String> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Valid Metal command queue and source/destination buffers within bounds.
+        unsafe {
+            let cmd = msg0_id(self.raw, sel("commandBuffer"));
+            if cmd.is_null() {
+                return Err("Metal: commandBuffer returned nil".into());
+            }
+            let blit = msg0_id(cmd, sel("blitCommandEncoder"));
+            if blit.is_null() {
+                return Err("Metal: blitCommandEncoder returned nil".into());
+            }
+            let copy_fn: extern "C" fn(Id, Sel, Id, usize, Id, usize, usize) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            for &(src, dst, len) in copies {
+                if len > 0 {
+                    copy_fn(
+                        blit,
+                        sel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"),
+                        src.raw,
+                        0,
+                        dst.raw,
+                        0,
+                        len,
+                    );
+                }
+            }
+            msg0_void(blit, sel("endEncoding"));
+            msg0_void(cmd, sel("commit"));
+            msg0_void(cmd, sel("waitUntilCompleted"));
+            let error = msg0_id(cmd, sel("error"));
+            if !error.is_null() {
+                return Err(format!("Metal blit copy failed: {}", nserror_to_string(error)));
+            }
+            Ok(())
+        }
+    }
+
+    /// Zero-fill a batch of GPU buffers (works on both `Private` and `Shared`) in ONE command buffer.
+    pub fn blit_zero_batch_sync(&self, bufs: &[(&MetalBuffer, usize)]) -> Result<(), String> {
+        if bufs.is_empty() {
+            return Ok(());
+        }
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Valid Metal command queue and buffers with `len <= buf.len_bytes()`.
+        unsafe {
+            let cmd = msg0_id(self.raw, sel("commandBuffer"));
+            if cmd.is_null() {
+                return Err("Metal: commandBuffer returned nil".into());
+            }
+            let blit = msg0_id(cmd, sel("blitCommandEncoder"));
+            if blit.is_null() {
+                return Err("Metal: blitCommandEncoder returned nil".into());
+            }
+            let fill_fn: extern "C" fn(Id, Sel, Id, NSRange, u8) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            for &(buf, len) in bufs {
+                if len > 0 {
+                    fill_fn(
+                        blit,
+                        sel("fillBuffer:range:value:"),
+                        buf.raw,
+                        NSRange { location: 0, length: len },
+                        0u8,
+                    );
+                }
+            }
+            msg0_void(blit, sel("endEncoding"));
+            msg0_void(cmd, sel("commit"));
+            msg0_void(cmd, sel("waitUntilCompleted"));
+            let error = msg0_id(cmd, sel("error"));
+            if !error.is_null() {
+                return Err(format!("Metal blit fill failed: {}", nserror_to_string(error)));
+            }
+            Ok(())
+        }
+    }
+
+    /// Dispatch a sequence of heterogeneous compute passes in ONE Metal command buffer.
+    pub fn dispatch_custom_chain_sync(&self, passes: &[MetalDispatch<'_>]) -> Result<(), String> {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Valid Metal command queue, compute pipelines, and bound buffers.
+        unsafe {
+            let cmd = msg0_id(self.raw, sel("commandBuffer"));
+            if cmd.is_null() {
+                return Err("Metal: commandBuffer returned nil".into());
+            }
+            let enc = msg0_id(cmd, sel("computeCommandEncoder"));
+            if enc.is_null() {
+                return Err("Metal: computeCommandEncoder returned nil".into());
+            }
+
+            let dispatch: extern "C" fn(Id, Sel, MTLSize, MTLSize) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+
+            for pass in passes {
+                msg1_void(enc, sel("setComputePipelineState:"), pass.pso.raw);
+                bind_metal_args(enc, pass.args);
+                let sel_name = if pass.by_threadgroups {
+                    "dispatchThreadgroups:threadsPerThreadgroup:"
+                } else {
+                    "dispatchThreads:threadsPerThreadgroup:"
+                };
+                dispatch(enc, sel(sel_name), pass.grid, pass.threadgroup);
+            }
+
+            msg0_void(enc, sel("endEncoding"));
+            msg0_void(cmd, sel("commit"));
+            msg0_void(cmd, sel("waitUntilCompleted"));
+            let error = msg0_id(cmd, sel("error"));
+            if !error.is_null() {
+                return Err(format!("Metal compute failed: {}", nserror_to_string(error)));
+            }
+            Ok(())
+        }
+    }
+
     /// Dispatch a 2D compute kernel with bound buffers/acceleration structures and block until completion.
     pub fn dispatch_2d_args_sync(
         &self,

@@ -14,8 +14,8 @@ use crate::postfx::RenderBuffers;
 use crate::sampler::{interleaved_gradient_noise, morton2d, parallel_for_chunks};
 use jolteon_bvh::SceneBvh;
 use jolteon_ir::{
-    Camera, CameraProjection, Light, LightKind, Ray, RenderConfig, Scene, Vec2, Vec3, INV_PI,
-    LOBE_ALPHA_MASK, PI,
+    Camera, CameraProjection, DenoiseMode, Light, LightKind, Ray, RenderConfig, Scene, Vec2, Vec3,
+    INV_PI, LOBE_ALPHA_MASK, PI,
 };
 
 const RT_RAY_TILE: usize = 32;
@@ -36,6 +36,10 @@ pub struct TemporalHistory {
     pub scratch_z: Vec<f32>,
     pub scratch_taa: Vec<Vec3>,
     pub scratch_buf: Option<RenderBuffers>,
+    /// Last applied Halton sub-pixel camera jitter in input pixels.
+    pub last_jitter: [f32; 2],
+    /// Persistent OIDN 3 `RTViewportTemporalDenoiseUpscale` recurrent state.
+    pub oidn3_temporal: Option<crate::oidn3::CpuTemporalState>,
 }
 
 impl TemporalHistory {
@@ -47,6 +51,10 @@ impl TemporalHistory {
         self.prev_cam = None;
         self.prev_hdr.clear();
         self.prev_depth.clear();
+        self.last_jitter = [0.0, 0.0];
+        if let Some(ref mut st) = self.oidn3_temporal {
+            st.reset();
+        }
     }
 
     pub fn is_valid_for(&self, w: u32, h: u32) -> bool {
@@ -117,10 +125,27 @@ pub fn render_realtime_frame_into(
     let half_w = half_h * aspect;
 
     let frame_idx = history.frame_index;
-    let (jit_px_x, jit_px_y) = if use_taa { halton_jitter_16(frame_idx) } else { (0.0, 0.0) };
+    let want_oidn3_temp = cfg.denoise == DenoiseMode::Oidn3Temporal;
+    let (jit_px_x, jit_px_y) = if use_taa || want_oidn3_temp {
+        halton_jitter_16(frame_idx)
+    } else {
+        (0.0, 0.0)
+    };
+    history.last_jitter = [jit_px_x, jit_px_y];
 
     history.scratch_pos.resize(n_px, Vec3::ZERO);
     history.scratch_z.resize(n_px, f32::INFINITY);
+    if want_oidn3_temp {
+        buf.diffuse_albedo.resize(n_px, Vec3::ZERO);
+        buf.specular_albedo.resize(n_px, Vec3::ZERO);
+        buf.motion.resize(n_px, [0.0; 3]);
+    }
+    let prev_cam_proj = history.prev_cam.map(|pc| {
+        let (pr, pu, pf) = pc.basis();
+        let phh = (pc.fov_y_deg * 0.5 * PI / 180.0).tan().max(1e-5);
+        let phw = (phh * aspect).max(1e-5);
+        (pc, pr, pu, pf, phw, phh)
+    });
 
     let has_alpha_mask = scene
         .materials
@@ -148,6 +173,9 @@ pub fn render_realtime_frame_into(
     let roughness_plane = PixelPlane::new(&mut buf.roughness);
     let wp_slice_plane = PixelPlane::new(&mut history.scratch_pos);
     let vz_slice_plane = PixelPlane::new(&mut history.scratch_z);
+    let dalb_plane = want_oidn3_temp.then(|| PixelPlane::new(&mut buf.diffuse_albedo));
+    let salb_plane = want_oidn3_temp.then(|| PixelPlane::new(&mut buf.specular_albedo));
+    let motion_plane = want_oidn3_temp.then(|| PixelPlane::new(&mut buf.motion));
     let stats = Mutex::new(Vec::<(Vec<f64>, f64, u64, u64)>::new());
 
     let wf = w.max(1) as f32;
@@ -181,6 +209,9 @@ pub fn render_realtime_frame_into(
             let roughness = unsafe { roughness_plane.span(start, len) };
             let wp_slice = unsafe { wp_slice_plane.span(start, len) };
             let vz_slice = unsafe { vz_slice_plane.span(start, len) };
+            let mut dalb_slice = dalb_plane.as_ref().map(|p| unsafe { p.span(start, len) });
+            let mut salb_slice = salb_plane.as_ref().map(|p| unsafe { p.span(start, len) });
+            let mut mv_slice = motion_plane.as_ref().map(|p| unsafe { p.span(start, len) });
             let sy = (py as f32 + 0.5 + jit_px_y) / hf;
             let ndc_y = 1.0 - 2.0 * sy + 2.0 * cam.shift_y;
             for px in x0..x1 {
@@ -204,10 +235,34 @@ pub fn render_realtime_frame_into(
                 let Some(hit) = intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask) else {
                     let bg = env.eval_background(ray.dir);
                     beauty[column] = bg;
+                    albedo[column] = Vec3::ONE;
+                    normal[column] = Vec3::ZERO;
+                    roughness[column] = 1.0;
                     obj_id[column] = 0;
                     depth[column] = f32::INFINITY;
                     vz_slice[column] = f32::INFINITY;
                     alpha[column] = if cfg.transparent_bg { 0.0 } else { 1.0 };
+                    if let Some(ref mut da) = dalb_slice { da[column] = Vec3::ZERO; }
+                    if let Some(ref mut sa) = salb_slice { sa[column] = Vec3::ZERO; }
+                    if let Some(ref mut mv) = mv_slice {
+                        mv[column] = match prev_cam_proj {
+                            Some((pc, pr, pu, pf, phw, phh)) => {
+                                let far_p = ray.origin + ray.dir * 1000.0;
+                                let rel = far_p - pc.pos;
+                                let pz = rel.dot(pf);
+                                if pz > 1e-4 {
+                                    let p_nx = rel.dot(pr) / (pz * phw) - 2.0 * pc.shift_x;
+                                    let p_ny = rel.dot(pu) / (pz * phh) - 2.0 * pc.shift_y;
+                                    let p_px = 0.5 * (p_nx + 1.0) * wf - 0.5;
+                                    let p_py = 0.5 * (1.0 - p_ny) * hf - 0.5;
+                                    [p_px - px as f32, p_py - py as f32, 0.0]
+                                } else {
+                                    [0.0; 3]
+                                }
+                            }
+                            None => [0.0; 3],
+                        };
+                    }
                     tile_env += bg.luminance() as f64;
                     continue;
                 };
@@ -369,6 +424,31 @@ pub fn render_realtime_frame_into(
                 let ibl = (diff_ibl + spec_ibl + sheen_ibl + trans_ibl) * sp.baked_ao;
                 tile_env += ibl.luminance() as f64;
 
+                if let Some(ref mut da) = dalb_slice {
+                    da[column] = (sp.base_color * ((1.0 - sp.metalness) * (1.0 - sp.transmission_weight))).clamp(0.0, 1.0);
+                }
+                if let Some(ref mut sa) = salb_slice {
+                    sa[column] = (f_spec * ess).clamp(0.0, 1.0);
+                }
+                if let Some(ref mut mv) = mv_slice {
+                    mv[column] = match prev_cam_proj {
+                        Some((pc, pr, pu, pf, phw, phh)) => {
+                            let rel = pos - pc.pos;
+                            let pz = rel.dot(pf);
+                            if pz > 1e-4 {
+                                let p_nx = rel.dot(pr) / (pz * phw) - 2.0 * pc.shift_x;
+                                let p_ny = rel.dot(pu) / (pz * phh) - 2.0 * pc.shift_y;
+                                let p_px = 0.5 * (p_nx + 1.0) * wf - 0.5;
+                                let p_py = 0.5 * (1.0 - p_ny) * hf - 0.5;
+                                [p_px - px as f32, p_py - py as f32, pz - z_dist]
+                            } else {
+                                [0.0; 3]
+                            }
+                        }
+                        None => [0.0; 3],
+                    };
+                }
+
                 if tri.is_shadow_catcher(scene) {
                     let ratio = if unocc_lum > 1e-5 { (occ_lum / unocc_lum).clamp(0.0, 1.0) } else { 1.0 };
                     let bg = env.eval_background(ray.dir);
@@ -403,8 +483,13 @@ pub fn render_realtime_frame_into(
         apply_world_volume_raymarch(scene, bvh, env, buf, w, h, frame_idx, false);
     }
 
-    // Pass 3: Snow-grade Real-Time TAA (4-tap depth-validated + negative-lobe Catmull-Rom + YCoCg + still avg)
-    if use_taa {
+    // Pass 3: Snow-grade Real-Time TAA (skipped when OIDN 3 Temporal handles temporal accumulation)
+    if want_oidn3_temp {
+        history.width = cfg.width;
+        history.height = cfg.height;
+        history.frame_index = history.frame_index.wrapping_add(1);
+        history.prev_cam = Some(scene.camera);
+    } else if use_taa {
         let is_still = history
             .prev_cam
             .as_ref()
