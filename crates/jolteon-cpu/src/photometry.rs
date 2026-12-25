@@ -135,7 +135,7 @@ pub fn incident(
                         continue;
                     }
                     let t = trace_shadow_transmittance(
-                        scene, bvh, has_tr, has_alpha, origin, ls.wi, ls.dist,
+                        scene, bvh, has_tr, has_alpha, None, origin, ls.wi, ls.dist,
                     );
                     acc += ls.radiance * t * (cos / ls.pdf.max(1e-12));
                 }
@@ -161,7 +161,7 @@ pub fn incident(
                     (j as f32 + 0.5) / strata as f32,
                 );
                 let wi = to_world(sample_cosine_hemisphere(u)).normalize();
-                let t = trace_shadow_transmittance(scene, bvh, has_tr, has_alpha, origin, wi, 1e6);
+                let t = trace_shadow_transmittance(scene, bvh, has_tr, has_alpha, None, origin, wi, 1e6);
                 acc += env.eval_dir(wi) * t;
             }
         }

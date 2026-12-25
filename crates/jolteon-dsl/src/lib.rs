@@ -8,6 +8,7 @@ use jolteon_cpu::encode::{encode_openexr, encode_png_rgba};
 use jolteon_cpu::fixtures::{
     make_box, make_cylinder, make_plane, make_sphere, make_studio_cyclorama, make_torus,
 };
+use jolteon_cpu::loaders::decode_image_rgba;
 use jolteon_cpu::loaders::load_scene_bytes;
 #[cfg(not(target_arch = "wasm32"))]
 use jolteon_cpu::loaders::load_scene_path;
@@ -15,8 +16,10 @@ use jolteon_cpu::oracle::probe_pixel;
 use jolteon_cpu::realtime::TemporalHistory;
 use jolteon_cpu::{render_contact_sheet, RenderOutput};
 use jolteon_ir::{
-    kelvin_to_rgb, DenoiseMode, EnvPreset, Light, LightKind, Mat4, Material, OpenPbrParams,
-    RenderConfig, RenderEngineKind, Scene, SceneObject, ToneMapper, Vec3, PI,
+    kelvin_to_rgb, DecalAnchor, DecalLayer, DecalPreset, DenoiseMode, DisplaceSpec, EnvPreset,
+    GrainKind, Light, LightKind, Mat4, Material, OpenPbrParams, RenderConfig, RenderEngineKind,
+    Scene, SceneObject, SurfaceDetail, Texture2D, TextureMapping, ToneMapper, UvTransform, Vec3,
+    WearSubstrate, PI,
 };
 use std::collections::BTreeMap;
 
@@ -26,15 +29,17 @@ pub fn spec_text() -> &'static str {
 Sources:
   import("path.glb|obj|stl|usda|blend", as="hero")
   box(sx, sy, sz, z0=) | sphere(r, z0=) | cyl(r, h, z0=) | torus(R, r, z0=) | plane(size)
-  studio_cyclorama(size=20, color=(0.14,0.15,0.17), rough=0.85)
+  studio_cyclorama(size=20, color=(0.14,0.15,0.17), rough=0.85) | flag_card("neg", size=(0.4,0.4)) | aim(hero, az=-90, el=20, dist=0.18)
 Object Pipe (|):
-  mat("preset_or_name", from="existing_material", base=(r,g,b), metallic=, rough=, aniso=, ior=, trans=, dispersion=, shader="..." or shader_file="path.surface", coat=, coat_rough=, fuzz=, irid=, emission=)
+  mat("preset_or_name", from="existing_material", base=(r,g,b), metallic=, rough=, aniso=, ior=, trans=, dispersion=, bevel_mm=, finish="cast_stipple"|"bead_blast"|"foil_crinkle", bump_mm=, grain_mm=, smudge=, edge_wear=, wear_mm=, wear_bias=(x,y,z), substrate="auto"|"metal"|"polymer", cavity=, joint_grime=, joint_mm=, dust=, dust_color=, scratches=, scratch_mm=, collimated=(ax,ay,az), eyebox_deg=, speckle=, speckle_mm=, normal_map=, disp_map=, disp_mm=, triplanar_mm=, shader="..." or shader_file="path.surface", coat=, coat_rough=, fuzz=, irid=, emission=)
+  displace(mm=0.03, finish="cast_stipple", grain_mm=0.32, map="height.png", edge_mm=0.6, max_tris=180000)
+  decal("anchor_name", map="art.png", preset="foil_sticker"|"silkscreen", peel=0.35, scuff=0.45, crinkle=0.45, thickness_mm=0.08, rough=0.32, opacity=1.0)
   Surface shaders: assignments to base, rough, metallic, coat, ior, dispersion, trans_color, emission; inputs pos, normal, uv. Example: grain=noise(pos*6); rough=0.1+0.5*grain
   place(x=, y=, z=) | ground(z=0) | move(x,y,z) | rot(rx,ry,rz) | scale(s)
-  shadow_catcher(true|false) | hero(true|false)
+  shadow_catcher(true|false) | hero(true|false) | camera_visible(true|false)
 Lighting & Environment:
   env("studio_soft"|"studio_3point"|"product_dark_rim"|"arch_overcast"|"clear_day_sky"|"golden_hour_sky"|"sky"|"path.exr|.hdr|.png|.jpg", ev=0, rot=0, bg_blur=0, bg_ev=0, sun_el=42, sun_az=35)
-  area_light("key", size=(2.5,1.5), ev=4.2 | power=W | lumens=lm | cd=cd, temp=5600, color=(r,g,b), pos=(x,y,z)) | aim(target, az=38, el=42, dist=5)
+  area_light("key", size=(2.5,1.5), ev=4.2 | power=W | lumens=lm | cd=cd, feather=0.6, spread=75, temp=5600, color=(r,g,b), pos=(x,y,z)) | aim(target, az=38, el=42, dist=5)
   sun_light("sun", az=35, el=42, power=5.0 | lux=lx, temp=5800, angle=0.53)
   point_light("fill", pos=(x,y,z), power=100 | lumens=lm | cd=cd, temp=6500, radius=0.1)
   clear_lights()
@@ -43,8 +48,9 @@ Meter:
   incident("name", pos=(x,y,z) | obj, normal=(nx,ny,nz) | facing="light"|"camera"|(x,y,z), bounce=false|true|rays, strata=64)
   -> lux per light + env (+ bounce), EV100 (ISO 2720 flat, C=250), ev_hint (render ev putting 18% grey at 0.18)
 Camera & Render:
-  camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22)
-  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"oidn3"|"oidn3_temporal"|"off", ev=0, auto_ev=false, bloom=0.03, ssr=true, ssilvb=true, transparent=false, include_hulls=false, lod=0, seed=42, strict=true)"#
+  focus(parts="a,b", tags="top,side", lineage=(3,7), context_spp=4, dilate=1) | focus(off)  # pt only: full spp where paths touch the focus (Sculta --provenance .glb)
+  camera(fov=45, lens=, sensor=36, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z), up=(0,0,1), near=0.05, far=, k1=0, k2=0, k3=0, k4=0, p1=0, p2=0) | frame(hero, fill=0.72, az=32, el=22) | focus_on(part)
+  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"oidn3"|"oidn3_temporal"|"off", ev=0, auto_ev=false, bloom=0.03, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, strict=true, audit=true)"#
 }
 
 /// GBNF grammar for constrained decoding (`jolteon spec --gbnf`).
@@ -78,6 +84,62 @@ pub struct EvalResult {
     pub rendered: bool,
 }
 
+/// The last asset imported into an empty scene, kept between independent scripts of one process.
+/// `Scene::clone()` shares meshes and textures via `Arc`, so reuse costs only the object list.
+/// Also assigns a monotonic generation id so workers can keep a resident GPU acceleration structure
+/// when subsequent scripts only change camera or render settings.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, Default)]
+pub struct ImportCache {
+    next_gen: u64,
+    last: Option<CachedImport>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+struct CachedImport {
+    key: (std::path::PathBuf, String, u64, Option<std::time::SystemTime>),
+    generation: u64,
+    scene: Scene,
+    objects: Vec<usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ImportCache {
+    fn load(
+        &mut self,
+        scene: &mut Scene,
+        path: &std::path::Path,
+        alias: &str,
+    ) -> Result<(Vec<usize>, Option<u64>), String> {
+        let empty = scene.meshes.is_empty() && scene.objects.is_empty() && scene.textures.is_empty();
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) if empty => meta,
+            _ => return load_scene_path(scene, path, alias).map(|objs| (objs, None)),
+        };
+        let key = (path.to_path_buf(), alias.to_string(), meta.len(), meta.modified().ok());
+        if let Some(hit) = self.last.as_ref().filter(|c| c.key == key) {
+            let env = std::mem::take(&mut scene.env);
+            let vol = scene.volume;
+            *scene = hit.scene.clone();
+            scene.env = env;
+            scene.volume = vol;
+            return Ok((hit.objects.clone(), Some(hit.generation)));
+        }
+        self.last = None;
+        let objects = load_scene_path(scene, path, alias)?;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let generation = self.next_gen;
+        self.last = Some(CachedImport {
+            key,
+            generation,
+            scene: scene.clone(),
+            objects: objects.clone(),
+        });
+        Ok((objects, Some(generation)))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Session {
     pub scene: Scene,
@@ -92,6 +154,11 @@ pub struct Session {
     checkpoints: BTreeMap<String, SessionSnapshot>,
     #[cfg(not(target_arch = "wasm32"))]
     pub base_dir: Option<std::path::PathBuf>,
+    /// Set by long-running workers to reuse the previous import; `None` always reads the file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub import_cache: Option<ImportCache>,
+    /// Generation of the clean cached import if geometry/materials/textures have not been mutated since.
+    cached_import_gen: Option<u64>,
     /// `incident()` readings taken by the script being evaluated, appended to its summary.
     meter_notes: Vec<String>,
 }
@@ -174,6 +241,66 @@ fn scene_env_fingerprint(scene: &Scene) -> u64 {
     h
 }
 
+fn scene_lights_and_decals_fingerprint(scene: &Scene) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x1000_0000_01b3);
+    };
+    mix(&mut h, scene.lights.len() as u64);
+    for l in &scene.lights {
+        mix(&mut h, l.mesh_emitter as u64);
+        mix(&mut h, l.visible_camera as u64);
+        if let Some((tid, scale)) = l.angular_profile {
+            mix(&mut h, tid as u64);
+            mix(&mut h, scale.to_bits() as u64);
+        } else {
+            mix(&mut h, u64::MAX);
+        }
+        match l.kind {
+            LightKind::AreaRect { size_x, size_y, spread_rad } => {
+                mix(&mut h, 1);
+                for f in [size_x, size_y, spread_rad] { mix(&mut h, f.to_bits() as u64); }
+            }
+            LightKind::AreaDisk { radius, spread_rad } => {
+                mix(&mut h, 2);
+                for f in [radius, spread_rad] { mix(&mut h, f.to_bits() as u64); }
+            }
+            LightKind::Sun { angular_diameter_rad } => {
+                mix(&mut h, 3);
+                mix(&mut h, angular_diameter_rad.to_bits() as u64);
+            }
+            LightKind::Point { radius } => {
+                mix(&mut h, 4);
+                mix(&mut h, radius.to_bits() as u64);
+            }
+            LightKind::Spot { radius, outer_angle_rad, blend } => {
+                mix(&mut h, 5);
+                for f in [radius, outer_angle_rad, blend] { mix(&mut h, f.to_bits() as u64); }
+            }
+        }
+        for f in [
+            l.pos.x, l.pos.y, l.pos.z,
+            l.dir.x, l.dir.y, l.dir.z,
+            l.up.x, l.up.y, l.up.z,
+            l.color.x, l.color.y, l.color.z,
+            l.power, l.falloff_smooth, l.feather,
+        ] {
+            mix(&mut h, f.to_bits() as u64);
+        }
+    }
+    mix(&mut h, scene.decals.len() as u64);
+    for d in &scene.decals {
+        mix(&mut h, d.anchor_idx as u64);
+        mix(&mut h, d.texture_id as u64);
+        mix(&mut h, d.preset as u64);
+        for f in [d.opacity, d.thickness_m, d.crinkle, d.peel, d.scuff, d.roughness] {
+            mix(&mut h, f.to_bits() as u64);
+        }
+    }
+    h
+}
+
 impl Default for Session {
     fn default() -> Self { Self::new() }
 }
@@ -194,7 +321,29 @@ impl Session {
             checkpoints: BTreeMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             base_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            import_cache: None,
+            cached_import_gen: None,
         }
+    }
+
+    /// O(1) cache key for reusing an uploaded GPU scene across frames when geometry, materials,
+    /// and textures came from a cached import and were not modified afterwards.
+    /// Changes to lights, environment, volume, decals, LOD, or collision hulls change the key;
+    /// camera and render setting changes keep the same key.
+    pub fn gpu_scene_cache_key(&self) -> Option<u64> {
+        let generation = self.cached_import_gen?;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x1000_0000_01b3);
+        };
+        mix(&mut h, generation);
+        mix(&mut h, self.config.include_collision_hulls as u64);
+        mix(&mut h, self.config.lod_level as u64);
+        mix(&mut h, scene_env_fingerprint(&self.scene));
+        mix(&mut h, scene_lights_and_decals_fingerprint(&self.scene));
+        Some(h)
     }
 
     /// Return a cached `SceneBvh`, rebuilding only when geometry/transforms/LOD change.
@@ -243,6 +392,8 @@ impl Session {
 
     /// Take an incident meter reading at `pos` facing `normal` with the current scene.
     pub fn incident(&mut self, pos: Vec3, normal: Vec3, opts: jolteon_cpu::photometry::MeterOptions) -> jolteon_cpu::photometry::IncidentReading {
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
         jolteon_cpu::photometry::incident(&self.scene, &bvh, &env, &self.config, pos, normal, opts)
@@ -256,6 +407,7 @@ impl Session {
         self.scene = snap.scene;
         self.config = snap.config;
         self.vars = snap.vars;
+        self.cached_import_gen = None;
     }
 
     pub fn checkpoint(&mut self, tag: &str) {
@@ -290,6 +442,7 @@ impl Session {
         self.last_probe_summary = None;
         self.cached_bvh = None;
         self.cached_env = None;
+        self.cached_import_gen = None;
         self.temporal.reset();
         self.history.clear();
         self.checkpoints.clear();
@@ -349,6 +502,8 @@ impl Session {
             }
         }
 
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
         let out = jolteon_cpu::render_scene_with_cache(&self.scene, &bvh, &env, &self.config, &mut self.temporal);
@@ -441,6 +596,8 @@ impl Session {
             self.exec_stmt(&stmt, &mut did_render, preload).map_err(|e| format!("ERR [dsl] {e}"))?;
         }
 
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
         let audit = jolteon_cpu::oracle::probe_audit(&self.scene, &bvh, &env, &self.config);
@@ -477,9 +634,12 @@ impl Session {
         }
 
         let px = self.config.width as u64 * self.config.height as u64;
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
-        if px > 2_000_000 && !self.config.denoise.is_oidn3() {
+        // Focused path tracing and OIDN 3 need the whole frame, so they skip streaming.
+        if px > 2_000_000 && self.scene.focus.is_none() && !self.config.denoise.is_oidn3() {
             let f = std::fs::File::create(out_path)
                 .map_err(|e| format!("create '{}': {e}", out_path.display()))?;
             let writer = std::io::BufWriter::with_capacity(65_536, f);
@@ -530,6 +690,14 @@ impl Session {
     where
         F: FnOnce(&Scene, &RenderConfig, &mut TemporalHistory) -> Result<RenderOutput, String>,
     {
+        self.try_eval_with_key(code, strict, |scene, cfg, history, _| render_fn(scene, cfg, history))
+    }
+
+    /// Evaluate with a fallible renderer that also receives an optional O(1) GPU-scene cache key.
+    pub fn try_eval_with_key<F>(&mut self, code: &str, strict: bool, render_fn: F) -> EvalResult
+    where
+        F: FnOnce(&Scene, &RenderConfig, &mut TemporalHistory, Option<u64>) -> Result<RenderOutput, String>,
+    {
         let prev = self.snapshot();
         self.history.push(prev.clone());
         self.config.strict = strict;
@@ -547,7 +715,10 @@ impl Session {
             }
         }
 
-        let out = match render_fn(&self.scene, &self.config, &mut self.temporal) {
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
+        let cache_key = self.gpu_scene_cache_key();
+        let out = match render_fn(&self.scene, &self.config, &mut self.temporal, cache_key) {
             Ok(out) => out,
             Err(summary) => {
                 if strict {
@@ -577,7 +748,9 @@ impl Session {
         } else if let Some(ref s) = self.last_probe_summary {
             s.clone()
         } else {
-            let bvh = self.get_or_build_bvh();
+            let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
+        let bvh = self.get_or_build_bvh();
             let env = self.get_or_build_env();
             let audit = jolteon_cpu::oracle::probe_audit(&self.scene, &bvh, &env, &self.config);
             let s = audit.format_summary(&self.scene, &self.config);
@@ -585,7 +758,9 @@ impl Session {
             s
         };
         if let Some((u, v)) = probe_uv {
-            let bvh = self.get_or_build_bvh();
+            let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
+        let bvh = self.get_or_build_bvh();
             let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
             text.push_str(&probe_pixel(&self.scene, &bvh, u, v, aspect));
             text.push('\n');
@@ -598,6 +773,8 @@ impl Session {
     pub fn export_png_to_path(&mut self, path: &std::path::Path) -> Result<usize, String> {
         let px = self.config.width as u64 * self.config.height as u64;
         if px > 2_000_000 && self.last_render.is_none() && !self.config.denoise.is_oidn3() {
+            let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+            self.scene.camera.sync_lens_fov(aspect);
             let bvh = self.get_or_build_bvh();
             let env = self.get_or_build_env();
             let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
@@ -617,7 +794,9 @@ impl Session {
 
     pub fn export_png(&mut self) -> Vec<u8> {
         if self.last_render.is_none() {
-            let bvh = self.get_or_build_bvh();
+            let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
+        let bvh = self.get_or_build_bvh();
             let env = self.get_or_build_env();
             self.last_render = Some(jolteon_cpu::render_scene_with_cache(
                 &self.scene, &bvh, &env, &self.config, &mut self.temporal,
@@ -629,7 +808,9 @@ impl Session {
 
     pub fn export_exr(&mut self) -> Vec<u8> {
         if self.last_render.is_none() {
-            let bvh = self.get_or_build_bvh();
+            let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        self.scene.camera.sync_lens_fov(aspect);
+        let bvh = self.get_or_build_bvh();
             let env = self.get_or_build_env();
             self.last_render = Some(jolteon_cpu::render_scene_with_cache(
                 &self.scene, &bvh, &env, &self.config, &mut self.temporal,
@@ -691,6 +872,24 @@ impl Session {
         let (fname, args) = parse_call(expr)?;
         let alias = args.str_kw("as").or(lhs_var).unwrap_or(fname).to_string();
 
+        if !matches!(
+            fname,
+            "import"
+                | "load"
+                | "env"
+                | "sun_light"
+                | "area_light"
+                | "point_light"
+                | "spot_light"
+                | "clear_lights"
+                | "incident"
+                | "focus"
+                | "camera"
+                | "render"
+        ) {
+            self.cached_import_gen = None;
+        }
+
         match fname {
             "import" | "load" => {
                 let path = args.str_pos(0).or_else(|| args.str_kw("path")).ok_or("import: missing path")?;
@@ -710,7 +909,11 @@ impl Session {
                             return Err(format!("'{path}' is already in load_path; omit load_path and retry the import"));
                         }
                     }
-                    let objs = load_scene_path(&mut self.scene, &resolved, &alias)?;
+                    let (objs, generation) = match self.import_cache.as_mut() {
+                        Some(cache) => cache.load(&mut self.scene, &resolved, &alias)?,
+                        None => (load_scene_path(&mut self.scene, &resolved, &alias)?, None),
+                    };
+                    self.cached_import_gen = generation;
                     self.vars.insert(alias.clone(), objs.clone());
                     Ok(PipeTarget::Objects(objs))
                 }
@@ -769,6 +972,27 @@ impl Session {
                 let mut obj = SceneObject::new(0, &alias, mid);
                 obj.material_override = Some(mat_id);
                 obj.is_hero = false;
+                let oi = self.scene.add_object(obj);
+                Ok(PipeTarget::Objects(vec![oi]))
+            }
+            "flag_card" | "black_flag" => {
+                let sz = args.vec2_kw("size").unwrap_or([0.40, 0.40]);
+                let col = args.vec3_kw("color").unwrap_or([0.001, 0.001, 0.001]);
+                let rough = args.f32_kw("rough").unwrap_or(0.99);
+                let mut pbr = OpenPbrParams::default();
+                pbr.base_color = col;
+                pbr.specular_roughness = rough.clamp(0.05, 1.0);
+                pbr.specular_weight = 0.0;
+                let mat_id = self.scene.add_material(Material::from_pbr(&format!("{alias}_flag"), pbr));
+                let mid = self.scene.add_mesh(make_box(&alias, sz[0].max(0.01), sz[1].max(0.01), 0.002));
+                let mut obj = SceneObject::new(0, &alias, mid);
+                obj.material_override = Some(mat_id);
+                obj.is_hero = false;
+                obj.visible_camera = args.bool_kw("camera_visible").unwrap_or(false);
+                obj.casts_shadow = args.bool_kw("casts_shadow").unwrap_or(true);
+                if let Some(at) = args.vec3_kw("pos").or_else(|| args.vec3_kw("at")) {
+                    obj.set_transform(Mat4::from_translation(Vec3::from_array(at)));
+                }
                 let oi = self.scene.add_object(obj);
                 Ok(PipeTarget::Objects(vec![oi]))
             }
@@ -861,6 +1085,17 @@ impl Session {
                 let pos = Vec3::from_array(args.vec3_kw("pos").unwrap_or([3.0, -3.0, 4.0]));
                 let target = Vec3::from_array(args.vec3_kw("target").unwrap_or([0.0, 0.0, 0.5]));
                 let mut light = Light::area_rect(lname, pos, target, sz[0], sz[1], col, power);
+                if let Some(f) = args.f32_kw("feather") {
+                    light.feather = f.clamp(0.0, 0.98);
+                }
+                if let Some(sp_deg) = args.f32_kw("spread").or_else(|| args.f32_kw("spread_deg")) {
+                    if let LightKind::AreaRect { ref mut spread_rad, .. } = light.kind {
+                        *spread_rad = sp_deg.clamp(5.0, 180.0) * (PI / 180.0);
+                    }
+                }
+                if let Some(vc) = args.bool_kw("camera_visible") {
+                    light.visible_camera = vc;
+                }
                 apply_photometric(&mut light, &args, &["power", "ev", "lumens", "cd"])?;
                 let li = self.scene.lights.len();
                 self.scene.lights.push(light);
@@ -944,8 +1179,43 @@ impl Session {
                 self.scene.lights.clear();
                 Ok(PipeTarget::None)
             }
+            "decal" => {
+                self.apply_decal_call(&args, None)?;
+                Ok(PipeTarget::None)
+            }
+            "focus" => {
+                if matches!(args.pos.first(), Some(ArgVal::Bool(false))) || args.ident_pos(0) == Some("off") {
+                    self.scene.focus = None;
+                    return Ok(PipeTarget::None);
+                }
+                let list = |k: &str| -> Vec<String> {
+                    args.str_kw(k)
+                        .map(|s| s.split([',', ' ']).map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect())
+                        .unwrap_or_default()
+                };
+                let mut spec = jolteon_ir::FocusSpec { parts: list("parts"), tags: list("tags"), ..Default::default() };
+                spec.lineages = match args.kw.get("lineage") {
+                    Some(ArgVal::Tuple(v)) => v.iter().map(|&x| x.max(0.0) as u64).collect(),
+                    Some(ArgVal::Num(x)) => vec![x.max(0.0) as u64],
+                    _ => Vec::new(),
+                };
+                if spec.parts.is_empty() && spec.tags.is_empty() && spec.lineages.is_empty() {
+                    return Err("focus() needs parts=, tags= or lineage= (or focus(off))".into());
+                }
+                if let Some(c) = args.f32_kw("context_spp") { spec.context_spp = (c as u32).clamp(1, 4096); }
+                if let Some(d) = args.f32_kw("dilate") { spec.dilate = (d as u32).min(16); }
+                self.scene.focus = Some(spec);
+                Ok(PipeTarget::None)
+            }
             "camera" => {
-                if let Some(fov) = args.f32_kw("fov") { self.scene.camera.fov_y_deg = fov.clamp(5.0, 140.0); }
+                if let Some(fov) = args.f32_kw("fov") {
+                    let clamped = fov.clamp(5.0, 140.0);
+                    self.scene.camera.fov_y_deg = clamped;
+                    self.scene.camera.fov_from_lens = false;
+                    let half_rad = (clamped * 0.5) * (PI / 180.0);
+                    let sensor_h = self.scene.camera.sensor_width_mm.max(1.0);
+                    self.scene.camera.focal_length_mm = (0.5 * sensor_h / half_rad.tan()).max(1.0);
+                }
                 if let Some(lens) = args.f32_kw("lens") {
                     let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
                     self.scene.camera.set_lens_mm(lens, args.f32_kw("sensor").unwrap_or(36.0), aspect);
@@ -954,7 +1224,35 @@ impl Session {
                 if let Some(sh) = args.vec2_kw("shift") { self.scene.camera.shift_x = sh[0]; self.scene.camera.shift_y = sh[1]; }
                 if let Some(p) = args.vec3_kw("pos") { self.scene.camera.pos = Vec3::from_array(p); }
                 if let Some(t) = args.vec3_kw("target") { self.scene.camera.target = Vec3::from_array(t); }
+                if let Some(u) = args.vec3_kw("up") {
+                    let up = Vec3::from_array(u);
+                    if up.len_sq() > 1e-8 {
+                        self.scene.camera.up = up.normalize();
+                    }
+                }
                 if let Some(fd) = args.f32_kw("focus") { self.scene.camera.focus_distance = fd; }
+                let near = args.f32_kw("near").unwrap_or(self.scene.camera.z_near);
+                let far = if let Some(raw_far) = args.kw.get("far") {
+                    match raw_far {
+                        ArgVal::Num(v) => *v,
+                        ArgVal::Str(s) if s.eq_ignore_ascii_case("inf") || s.eq_ignore_ascii_case("infinity") => f32::INFINITY,
+                        ArgVal::Ident(s) if s.eq_ignore_ascii_case("inf") || s.eq_ignore_ascii_case("infinity") => f32::INFINITY,
+                        _ => return Err("camera: far= expects a positive number or \"inf\"".into()),
+                    }
+                } else {
+                    self.scene.camera.z_far
+                };
+                if !(near.is_finite() && near > 0.0 && (far.is_infinite() || (far.is_finite() && far > near))) {
+                    return Err(format!("camera: need 0 < near < far, got near={near} far={far}"));
+                }
+                self.scene.camera.z_near = near;
+                self.scene.camera.z_far = far;
+                if let Some(v) = args.f32_kw("k1") { self.scene.camera.distortion.k1 = v; }
+                if let Some(v) = args.f32_kw("k2") { self.scene.camera.distortion.k2 = v; }
+                if let Some(v) = args.f32_kw("k3") { self.scene.camera.distortion.k3 = v; }
+                if let Some(v) = args.f32_kw("k4") { self.scene.camera.distortion.k4 = v; }
+                if let Some(v) = args.f32_kw("p1") { self.scene.camera.distortion.p1 = v; }
+                if let Some(v) = args.f32_kw("p2") { self.scene.camera.distortion.p2 = v; }
                 Ok(PipeTarget::Camera)
             }
             "render" => {
@@ -965,13 +1263,26 @@ impl Session {
                         _ => RenderEngineKind::Fast,
                     };
                 }
+                let mut res_changed = false;
                 if let Some(res) = args.vec2_kw("res") {
                     self.config.width = (res[0] as u32).clamp(32, 4096);
                     self.config.height = (res[1] as u32).clamp(32, 4096);
+                    res_changed = true;
                 }
-                if let Some(w) = args.f32_kw("w") { self.config.width = (w as u32).clamp(32, 4096); }
-                if let Some(h) = args.f32_kw("h") { self.config.height = (h as u32).clamp(32, 4096); }
+                if let Some(w) = args.f32_kw("w") {
+                    self.config.width = (w as u32).clamp(32, 4096);
+                    res_changed = true;
+                }
+                if let Some(h) = args.f32_kw("h") {
+                    self.config.height = (h as u32).clamp(32, 4096);
+                    res_changed = true;
+                }
+                if res_changed {
+                    let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+                    self.scene.camera.sync_lens_fov(aspect);
+                }
                 if let Some(spp) = args.f32_kw("spp") { self.config.spp = (spp as u32).clamp(1, 4096); }
+                if let Some(a) = args.f32_kw("adaptive") { self.config.adaptive_threshold = a.max(0.0); }
                 if let Some(taa) = args.f32_kw("taa") { self.config.taa_frames = (taa as u32).clamp(1, 32); }
                 if let Some(ss) = args.f32_kw("shadow_samples") { self.config.shadow_samples = (ss as u32).clamp(1, 16); }
                 if let Some(csm) = args.f32_kw("csm") { self.config.csm_cascades = (csm as u32).clamp(1, 4); }
@@ -990,13 +1301,22 @@ impl Session {
                 if let Some(ev) = args.f32_kw("ev") { self.config.exposure_ev = ev; }
                 if let Some(ae) = args.bool_kw("auto_ev") { self.config.auto_exposure = ae; }
                 if let Some(bl) = args.f32_kw("bloom") { self.config.bloom_strength = bl; }
+                if let Some(ld) = args.f32_kw("lens_dirt") { self.config.lens_dirt = ld.clamp(0.0, 1.5); }
+                if let Some(ca) = args.f32_kw("dispersion").or_else(|| args.f32_kw("ca")) {
+                    self.config.lens_dispersion = ca.clamp(0.0, 1.5);
+                }
                 if let Some(ssr) = args.bool_kw("ssr") { self.config.ssr_enabled = ssr; }
                 if let Some(ss) = args.bool_kw("ssilvb") { self.config.ssilvb_enabled = ss; }
                 if let Some(tr) = args.bool_kw("transparent") { self.config.transparent_bg = tr; }
+                if let Some(df) = args.bool_kw("dark_field") { self.config.dark_field = df; }
+                if let Some(cr) = args.bool_kw("crop").or_else(|| args.bool_kw("allow_crop")) {
+                    self.config.allow_crop = cr;
+                }
                 if let Some(ih) = args.bool_kw("include_hulls") { self.config.include_collision_hulls = ih; }
                 if let Some(lod) = args.f32_kw("lod") { self.config.lod_level = lod as u8; }
                 if let Some(seed) = args.f32_kw("seed") { self.config.seed = seed as u32; }
                 if let Some(st) = args.bool_kw("strict") { self.config.strict = st; }
+                if let Some(aud) = args.bool_kw("audit") { self.config.skip_audit = !aud; }
                 *did_render = true;
                 Ok(PipeTarget::None)
             }
@@ -1019,6 +1339,9 @@ impl Session {
     }
 
     fn eval_pipe(&mut self, stage: &str, target: &mut PipeTarget) -> Result<(), String> {
+        if matches!(target, PipeTarget::Objects(_)) {
+            self.cached_import_gen = None;
+        }
         let (fname, args) = parse_call(stage)?;
         match (fname, target) {
             ("mat", PipeTarget::Objects(ids)) => {
@@ -1071,6 +1394,155 @@ impl Session {
                     let ArgVal::Str(source) = arg else { return Err("shader requires a quoted surface program".into()); };
                     mat.svm = shader::compile(source)?;
                 }
+
+                if let Some(b_mm) = args.f32_kw("bevel_mm") {
+                    mat.detail.bevel_radius = (b_mm * 0.001).max(0.0);
+                } else if let Some(b_m) = args.f32_kw("bevel") {
+                    mat.detail.bevel_radius = b_m.max(0.0);
+                }
+                if let Some(fin) = args.str_kw("finish") {
+                    mat.detail.grain_kind = parse_grain_kind(fin)?;
+                    if mat.detail.grain_kind != GrainKind::None && mat.detail.bump_amplitude == 0.0
+                    {
+                        mat.detail.bump_amplitude = match mat.detail.grain_kind {
+                            GrainKind::CastStipple => 0.000_038,
+                            GrainKind::BeadBlast => 0.000_018,
+                            GrainKind::FoilCrinkle => 0.000_022,
+                            GrainKind::None => 0.0,
+                        };
+                    }
+                }
+                if let Some(bump_mm) = args.f32_kw("bump_mm") {
+                    mat.detail.bump_amplitude = bump_mm * 0.001;
+                }
+                if let Some(g_mm) = args.f32_kw("grain_mm") {
+                    if g_mm > 1e-4 {
+                        mat.detail.grain_scale = 1000.0 / g_mm;
+                    }
+                } else if let Some(gs) = args.f32_kw("grain_scale") {
+                    mat.detail.grain_scale = gs.max(1e-3);
+                }
+                if let Some(sm) = args.f32_kw("smudge") {
+                    mat.detail.smudge_roughness = sm.clamp(0.0, 0.6);
+                }
+                if let Some(sm_mm) = args.f32_kw("smudge_mm") {
+                    if sm_mm > 1e-3 {
+                        mat.detail.smudge_scale = 1000.0 / sm_mm;
+                    }
+                }
+                if let Some(ew) = args.f32_kw("edge_wear") {
+                    mat.detail.edge_wear = ew.clamp(0.0, 1.5);
+                }
+                if let Some(w_mm) = args.f32_kw("wear_mm") {
+                    mat.detail.wear_radius = (w_mm * 0.001).max(1e-5);
+                }
+                if let Some(wc) = args.vec3_kw("wear_color") {
+                    mat.detail.wear_color = wc;
+                }
+                if let Some(wr) = args.f32_kw("wear_rough") {
+                    mat.detail.wear_roughness = wr.clamp(0.02, 1.0);
+                }
+                if let Some(sub) = args.str_kw("substrate") {
+                    mat.detail.wear_substrate = parse_wear_substrate(sub)?;
+                }
+                if let Some(wb) = args.vec3_kw("wear_bias") {
+                    mat.detail.wear_bias = wb;
+                }
+                if let Some(cav) = args
+                    .f32_kw("cavity")
+                    .or_else(|| args.f32_kw("cavity_dirt"))
+                {
+                    mat.detail.cavity_dirt = cav.clamp(0.0, 1.5);
+                }
+                if let Some(jg) = args
+                    .f32_kw("joint_grime")
+                    .or_else(|| args.f32_kw("joint"))
+                {
+                    mat.detail.joint_grime = jg.clamp(0.0, 1.5);
+                }
+                if let Some(j_mm) = args.f32_kw("joint_mm") {
+                    mat.detail.joint_radius = (j_mm * 0.001).max(1e-5);
+                }
+                if let Some(du) = args.f32_kw("dust") {
+                    mat.detail.dust = du.clamp(0.0, 1.5);
+                }
+                if let Some(dc) = args.vec3_kw("dust_color") {
+                    mat.detail.dust_color = dc;
+                }
+                if let Some(sc) = args.f32_kw("scratches") {
+                    mat.detail.scratches = sc.clamp(0.0, 2.0);
+                }
+                if let Some(sc_mm) = args.f32_kw("scratch_mm") {
+                    mat.detail.scratch_depth = (sc_mm * 0.001).max(0.0);
+                }
+                if let Some(col_ax) = args.vec3_kw("collimated") {
+                    mat.detail.collimated_axis = col_ax;
+                }
+                if let Some(eb_deg) = args.f32_kw("eyebox_deg") {
+                    mat.detail.eyebox_cos = (eb_deg.clamp(0.5, 89.0) * (PI / 180.0)).cos();
+                }
+                if let Some(spk) = args.f32_kw("speckle").or_else(|| args.f32_kw("laser_speckle")) {
+                    mat.detail.laser_speckle = spk.clamp(0.0, 1.0);
+                }
+                if let Some(spk_mm) = args.f32_kw("speckle_mm") {
+                    if spk_mm > 1e-4 {
+                        mat.detail.speckle_scale = 1000.0 / spk_mm;
+                    }
+                }
+
+                if let Some(uv_s) = args.f32_kw("uv_scale") {
+                    mat.textures.uv_transform.scale = [uv_s, uv_s];
+                }
+                if let Some(tp_mm) = args.f32_kw("triplanar_mm") {
+                    if tp_mm > 1e-3 {
+                        mat.textures.mapping = TextureMapping::Triplanar {
+                            scale: 1000.0 / tp_mm,
+                        };
+                    }
+                } else if let Some(tp_s) = args.f32_kw("triplanar_scale") {
+                    mat.textures.mapping = TextureMapping::Triplanar {
+                        scale: tp_s.max(1e-4),
+                    };
+                } else if args.bool_kw("triplanar") == Some(true) {
+                    mat.textures.mapping = TextureMapping::Triplanar { scale: 40.0 };
+                }
+                if let Some(ns) = args.f32_kw("normal_scale") {
+                    mat.textures.normal_scale = ns;
+                }
+                if let Some(os) = args.f32_kw("ao_strength") {
+                    mat.textures.occlusion_strength = os.clamp(0.0, 1.0);
+                }
+                if let Some(p_base) = args.str_kw("base_map") {
+                    mat.textures.base_color = Some(self.load_image_texture(p_base, true)?);
+                }
+                if let Some(p_nrm) = args.str_kw("normal_map") {
+                    mat.textures.normal = Some(self.load_image_texture(p_nrm, false)?);
+                }
+                if let Some(p_mr) = args
+                    .str_kw("mr_map")
+                    .or_else(|| args.str_kw("rough_map"))
+                {
+                    mat.textures.metallic_roughness = Some(self.load_image_texture(p_mr, false)?);
+                }
+                if let Some(p_ao) = args.str_kw("ao_map") {
+                    mat.textures.occlusion = Some(self.load_image_texture(p_ao, false)?);
+                }
+                let mut auto_disp_tex: Option<u32> = None;
+                if let Some(p_disp) = args.str_kw("disp_map") {
+                    let tid = self.load_image_texture(p_disp, false)?;
+                    mat.textures.displacement = Some(tid);
+                    auto_disp_tex = Some(tid);
+                }
+                if let Some(d_mm) = args.f32_kw("disp_mm") {
+                    mat.textures.displacement_scale = d_mm * 0.001;
+                }
+
+                let mat_detail = mat.detail;
+                let mat_mapping = mat.textures.mapping;
+                let mat_uv_xform = mat.textures.uv_transform;
+                let disp_amp = mat.textures.displacement_scale;
+                let disp_edge_m = args.f32_kw("disp_edge_mm").unwrap_or(0.65) * 0.001;
+
                 mat.pbr.recompute_flags();
                 let mid = self.scene.add_material(mat);
                 for &oi in ids.iter() {
@@ -1078,6 +1550,79 @@ impl Session {
                         o.material_override = Some(mid);
                     }
                 }
+                if auto_disp_tex.is_some() && disp_amp.abs() > 1e-8 {
+                    self.apply_displacement_to_objects(
+                        ids,
+                        disp_edge_m,
+                        200_000,
+                        SurfaceDetail::default(),
+                        auto_disp_tex,
+                        disp_amp,
+                        mat_mapping,
+                        mat_uv_xform,
+                    );
+                } else if args.bool_kw("displace_grain") == Some(true)
+                    && mat_detail.has_procedural_grain()
+                {
+                    self.apply_displacement_to_objects(
+                        ids,
+                        disp_edge_m,
+                        200_000,
+                        mat_detail,
+                        None,
+                        0.0,
+                        mat_mapping,
+                        mat_uv_xform,
+                    );
+                }
+                Ok(())
+            }
+            ("displace", PipeTarget::Objects(ids)) => {
+                let mut det = SurfaceDetail::default();
+                if let Some(fin) = args.str_kw("finish").or_else(|| args.str_pos(0)) {
+                    det.grain_kind = parse_grain_kind(fin)?;
+                }
+                let amp_m = args
+                    .f32_kw("mm")
+                    .or_else(|| args.f32_kw("disp_mm"))
+                    .map(|v| v * 0.001)
+                    .or_else(|| args.f32_kw("amp"))
+                    .unwrap_or(0.000_035);
+                if det.grain_kind != GrainKind::None {
+                    det.bump_amplitude = amp_m;
+                }
+                if let Some(g_mm) = args.f32_kw("grain_mm") {
+                    if g_mm > 1e-4 {
+                        det.grain_scale = 1000.0 / g_mm;
+                    }
+                } else if let Some(gs) = args.f32_kw("scale") {
+                    det.grain_scale = gs.max(1e-3);
+                }
+                let tex_id =
+                    if let Some(p_map) = args.str_kw("map").or_else(|| args.str_kw("disp_map")) {
+                        Some(self.load_image_texture(p_map, false)?)
+                    } else {
+                        None
+                    };
+                let mapping = if let Some(tp_mm) = args.f32_kw("triplanar_mm") {
+                    TextureMapping::Triplanar {
+                        scale: 1000.0 / tp_mm.max(1e-3),
+                    }
+                } else if args.bool_kw("triplanar") == Some(true) {
+                    TextureMapping::Triplanar { scale: 40.0 }
+                } else {
+                    TextureMapping::Uv
+                };
+                let mut uv_xform = UvTransform::default();
+                if let Some(us) = args.f32_kw("uv_scale") {
+                    uv_xform.scale = [us, us];
+                }
+                let edge_m = args.f32_kw("edge_mm").unwrap_or(0.65) * 0.001;
+                let max_tris = args.f32_kw("max_tris").unwrap_or(200_000.0).max(100.0) as usize;
+                let tex_amp = if tex_id.is_some() { amp_m } else { 0.0 };
+                self.apply_displacement_to_objects(
+                    ids, edge_m, max_tris, det, tex_id, tex_amp, mapping, uv_xform,
+                );
                 Ok(())
             }
             ("place" | "ground", PipeTarget::Objects(ids)) => {
@@ -1153,9 +1698,50 @@ impl Session {
                 }
                 Ok(())
             }
+            ("camera_visible", PipeTarget::Objects(ids)) => {
+                let flag = args.bool_pos(0).unwrap_or(true);
+                for &oi in ids.iter() {
+                    if let Some(o) = self.scene.objects.get_mut(oi) { o.visible_camera = flag; }
+                }
+                Ok(())
+            }
+            ("aim", PipeTarget::Objects(ids)) => {
+                let target_b = self.resolve_bounds(args.ident_pos(0));
+                let base_c = if target_b.is_valid() { target_b.center() } else { Vec3::ZERO };
+                let center = base_c + Vec3::from_array(args.vec3_kw("offset").unwrap_or([0.0; 3]));
+                let az = args.f32_kw("az").unwrap_or(38.0) * (PI / 180.0);
+                let el = args.f32_kw("el").unwrap_or(42.0) * (PI / 180.0);
+                let dist = args.f32_kw("dist").unwrap_or((target_b.extent().len() * 1.2).max(0.25));
+                let offset = Vec3::new(az.sin() * el.cos(), -az.cos() * el.cos(), el.sin()) * dist;
+                let pos = center + offset;
+                let n = (center - pos).try_normalize().unwrap_or(-Vec3::Z);
+                let ref_up = if n.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
+                let right = ref_up.cross(n).normalize();
+                let up = n.cross(right).normalize();
+                let m = Mat4 {
+                    cols: [
+                        [right.x, right.y, right.z, 0.0],
+                        [up.x, up.y, up.z, 0.0],
+                        [n.x, n.y, n.z, 0.0],
+                        [pos.x, pos.y, pos.z, 1.0],
+                    ],
+                };
+                for &oi in ids.iter() {
+                    if let Some(o) = self.scene.objects.get_mut(oi) {
+                        o.set_transform(m);
+                    }
+                }
+                Ok(())
+            }
+            ("decal", PipeTarget::Objects(ids)) => {
+                let hint_obj = ids.first().copied();
+                self.apply_decal_call(&args, hint_obj)?;
+                Ok(())
+            }
             ("aim", PipeTarget::Light(li)) => {
                 let target_b = self.resolve_bounds(args.ident_pos(0));
-                let center = if target_b.is_valid() { target_b.center() } else { Vec3::ZERO };
+                let base_c = if target_b.is_valid() { target_b.center() } else { Vec3::ZERO };
+                let center = base_c + Vec3::from_array(args.vec3_kw("offset").unwrap_or([0.0; 3]));
                 let az = args.f32_kw("az").unwrap_or(38.0) * (PI / 180.0);
                 let el = args.f32_kw("el").unwrap_or(42.0) * (PI / 180.0);
                 let dist = args.f32_kw("dist").unwrap_or((target_b.extent().len() * 2.2).max(4.0));
@@ -1176,10 +1762,250 @@ impl Session {
                 let el = args.f32_kw("el").unwrap_or(22.0);
                 let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
                 self.scene.camera.frame_aabb(target_b, fill, az, el, aspect);
+                if let Some(focus_target) = args.str_kw("focus_on") {
+                    self.focus_camera_on(focus_target, args.f32_kw("focus_offset").unwrap_or(0.0))?;
+                }
+                Ok(())
+            }
+            ("focus_on" | "focus", PipeTarget::Camera) => {
+                let target_name = args
+                    .ident_pos(0)
+                    .or_else(|| args.str_kw("target"))
+                    .ok_or_else(|| "focus_on() requires a target object or variable name".to_string())?;
+                let offset = args.f32_kw("offset").unwrap_or(0.0);
+                self.focus_camera_on(target_name, offset)?;
                 Ok(())
             }
             _ => Err(format!("pipe stage '{fname}' not applicable to target")),
         }
+    }
+
+    fn focus_camera_on(&mut self, name: &str, offset_m: f32) -> Result<(), String> {
+        let b = self.resolve_bounds(Some(name));
+        if !b.is_valid() {
+            return Err(format!("focus_on: unknown target '{name}'"));
+        }
+        let (_, _, cam_fwd) = self.scene.camera.basis();
+        let proj = (b.center() - self.scene.camera.pos).dot(cam_fwd) + offset_m;
+        self.scene.camera.focus_distance = proj.max(0.003);
+        Ok(())
+    }
+
+    fn load_image_texture(&mut self, rel_path: &str, is_srgb: bool) -> Result<u32, String> {
+        let key = format!("{rel_path}#srgb={is_srgb}");
+        if let Some((idx, _)) = self
+            .scene
+            .textures
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.name == key)
+        {
+            return Ok(idx as u32);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let p = std::path::Path::new(rel_path);
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.base_dir
+                    .as_deref()
+                    .unwrap_or(std::path::Path::new("."))
+                    .join(p)
+            };
+            let bytes = std::fs::read(&full)
+                .map_err(|e| format!("read texture '{}': {e}", full.display()))?;
+            let (w, h, rgba) = decode_image_rgba(&bytes)
+                .map_err(|e| format!("decode texture '{}': {e}", full.display()))?;
+            let tid = self.scene.textures.len() as u32;
+            self.scene
+                .textures
+                .push(Texture2D::from_rgba8(key, w, h, rgba, is_srgb));
+            Ok(tid)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (rel_path, is_srgb);
+            Err("external file textures require a native filesystem".into())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_displacement_to_objects(
+        &mut self,
+        ids: &[usize],
+        max_edge_m: f32,
+        max_tris: usize,
+        detail: SurfaceDetail,
+        tex_id: Option<u32>,
+        tex_amplitude_m: f32,
+        mapping: TextureMapping,
+        uv_transform: UvTransform,
+    ) {
+        let tex_clone = tex_id.and_then(|id| self.scene.textures.get(id as usize).cloned());
+        for &oi in ids {
+            let Some(old_mesh_idx) = self.scene.objects.get(oi).map(|o| o.mesh_idx) else {
+                continue;
+            };
+            let world_from_local = self.scene.objects[oi].transform;
+            let mut new_mesh = (*self.scene.meshes[old_mesh_idx]).clone();
+            let spec = DisplaceSpec {
+                max_edge_m,
+                max_tris,
+                world_from_local,
+                detail,
+                height_tex: tex_clone.as_ref(),
+                tex_amplitude_m,
+                mapping,
+                uv_transform,
+            };
+            new_mesh.displace_crack_free(&spec);
+            let new_idx = self.scene.add_displaced_mesh_from(old_mesh_idx, new_mesh);
+            self.scene.objects[oi].mesh_idx = new_idx;
+        }
+    }
+
+    fn apply_decal_call(
+        &mut self,
+        args: &CallArgs,
+        piped_obj_idx: Option<usize>,
+    ) -> Result<(), String> {
+        let anchor_name = args
+            .str_pos(0)
+            .or_else(|| args.ident_pos(0))
+            .or_else(|| args.str_kw("anchor"))
+            .or_else(|| args.str_kw("name"))
+            .ok_or_else(|| "decal() requires an anchor name as first argument".to_string())?
+            .to_string();
+        let map_path = args
+            .str_kw("map")
+            .or_else(|| args.str_pos(1))
+            .ok_or_else(|| format!("decal('{anchor_name}'): missing map=\"path.png\""))?;
+        let tex_id = self.load_image_texture(map_path, true)?;
+
+        if let Some(at) = args.vec3_kw("at") {
+            let sz = if let Some(s3) = args.vec3_kw("size") {
+                Vec3::from_array(s3)
+            } else if let Some(s2) = args.vec2_kw("size") {
+                Vec3::new(s2[0], s2[1], 0.002)
+            } else {
+                return Err(format!(
+                    "decal('{anchor_name}'): inline at=(...) also requires size=(w, h[, d])"
+                ));
+            };
+            let normal = args
+                .vec3_kw("normal")
+                .map(Vec3::from_array)
+                .unwrap_or(Vec3::Z)
+                .try_normalize()
+                .ok_or_else(|| format!("decal('{anchor_name}'): zero normal"))?;
+            let up_hint = args
+                .vec3_kw("up")
+                .map(Vec3::from_array)
+                .unwrap_or_else(|| if normal.z.abs() < 0.99 { Vec3::Z } else { Vec3::Y });
+            let right = up_hint
+                .cross(normal)
+                .try_normalize()
+                .ok_or_else(|| format!("decal('{anchor_name}'): up parallel to normal"))?;
+            let up = normal.cross(right).normalize();
+            let target_part = args.str_kw("part").map(ToString::to_string).or_else(|| {
+                piped_obj_idx.and_then(|oi| self.scene.objects.get(oi).map(|o| o.name.clone()))
+            });
+            let bind_obj_idx = piped_obj_idx.or_else(|| {
+                target_part
+                    .as_deref()
+                    .and_then(|n| self.scene.find_object(n))
+            });
+            let bind_world_from_local = bind_obj_idx
+                .and_then(|oi| self.scene.objects.get(oi).map(|o| o.transform))
+                .unwrap_or(Mat4::IDENTITY);
+            let inline_preset = args
+                .str_kw("preset")
+                .or_else(|| args.str_kw("mode"))
+                .and_then(DecalPreset::from_str_opt)
+                .unwrap_or(DecalPreset::Silkscreen);
+            let anc = DecalAnchor {
+                name: anchor_name.clone(),
+                target_part,
+                bind_obj_idx,
+                bind_world_from_local,
+                origin: Vec3::from_array(at),
+                right,
+                up,
+                normal,
+                size: sz,
+                default_preset: inline_preset,
+            };
+            if let Some(ex) = self
+                .scene
+                .decal_anchors
+                .iter_mut()
+                .find(|a| a.name == anchor_name)
+            {
+                *ex = anc;
+            } else {
+                self.scene.decal_anchors.push(anc);
+            }
+        }
+
+        let Some(anchor_idx) = self
+            .scene
+            .decal_anchors
+            .iter()
+            .position(|a| a.name == anchor_name)
+        else {
+            let known: Vec<&str> = self
+                .scene
+                .decal_anchors
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect();
+            return Err(format!(
+                "decal: unknown anchor '{anchor_name}' (available anchors: {:?})",
+                known
+            ));
+        };
+        if let Some(oi) = piped_obj_idx {
+            if let Some(anc) = self.scene.decal_anchors.get_mut(anchor_idx) {
+                anc.bind_obj_idx = Some(oi);
+                anc.bind_world_from_local = self.scene.objects[oi].transform;
+            }
+        }
+        let default_preset = self.scene.decal_anchors[anchor_idx].default_preset;
+        let preset = match args.str_kw("preset").or_else(|| args.str_kw("mode")) {
+            Some(s) => DecalPreset::from_str_opt(s).ok_or_else(|| {
+                format!("decal('{anchor_name}'): unknown preset '{s}' (expected foil_sticker or silkscreen)")
+            })?,
+            None => default_preset,
+        };
+
+        let (def_thick_mm, def_crinkle, def_rough) = match preset {
+            DecalPreset::FoilSticker => (0.085, 0.45, 0.30),
+            DecalPreset::Silkscreen => (0.0, 0.0, 0.44),
+        };
+        let layer = DecalLayer {
+            anchor_name: anchor_name.clone(),
+            anchor_idx,
+            texture_id: tex_id,
+            preset,
+            opacity: args.f32_kw("opacity").unwrap_or(1.0).clamp(0.0, 1.0),
+            thickness_m: (args.f32_kw("thickness_mm").unwrap_or(def_thick_mm) * 0.001).max(0.0),
+            crinkle: args.f32_kw("crinkle").unwrap_or(def_crinkle).clamp(0.0, 2.0),
+            peel: args.f32_kw("peel").unwrap_or(0.0).clamp(0.0, 2.0),
+            scuff: args.f32_kw("scuff").unwrap_or(0.0).clamp(0.0, 2.0),
+            roughness: args.f32_kw("rough").unwrap_or(def_rough).clamp(0.03, 1.0),
+        };
+        if let Some(ex) = self
+            .scene
+            .decals
+            .iter_mut()
+            .find(|d| d.anchor_name == anchor_name)
+        {
+            *ex = layer;
+        } else {
+            self.scene.decals.push(layer);
+        }
+        Ok(())
     }
 
     fn resolve_bounds(&self, ident: Option<&str>) -> jolteon_ir::Aabb {
@@ -1212,6 +2038,29 @@ enum PipeTarget {
 // ─────────────────────────────────────────────────────────────────────────────
 // Lightweight Zero-Dep DSL Parser Helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+fn parse_grain_kind(s: &str) -> Result<GrainKind, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "smooth" => Ok(GrainKind::None),
+        "cast_stipple" | "stipple" | "cast" | "edm" | "polymer" => Ok(GrainKind::CastStipple),
+        "bead_blast" | "bead" | "anodized" | "matte_metal" => Ok(GrainKind::BeadBlast),
+        "foil_crinkle" | "crinkle" | "foil" | "sticker" => Ok(GrainKind::FoilCrinkle),
+        other => Err(format!(
+            "unknown finish '{other}' (expected cast_stipple, bead_blast, foil_crinkle, or none)"
+        )),
+    }
+}
+
+fn parse_wear_substrate(s: &str) -> Result<WearSubstrate, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(WearSubstrate::Auto),
+        "metal" | "alloy" | "aluminum" | "steel" | "anodized" => Ok(WearSubstrate::Metal),
+        "polymer" | "dielectric" | "plastic" | "composite" => Ok(WearSubstrate::Dielectric),
+        other => Err(format!(
+            "unknown substrate '{other}' (expected auto, metal, or polymer)"
+        )),
+    }
+}
 
 fn merge_multiline_statements(code: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();

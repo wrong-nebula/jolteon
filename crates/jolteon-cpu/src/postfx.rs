@@ -61,6 +61,32 @@ pub struct RenderBuffers {
     pub env_energy: f32,
     pub shadow_hits: u64,
     pub shadow_tests: u64,
+    /// Set when a question-focused path trace (`focus(...)`) produced this buffer.
+    pub focus: Option<FocusReport>,
+    /// Per-pixel focus flags from a focused path trace (empty otherwise): `FOCUS_SEEN` when the
+    /// camera saw the focus, `FOCUS_LIT` when it lit or shadowed the pixel, `FOCUS_GROWN` when
+    /// dilation added it. Any non-zero pixel received the full `spp`.
+    pub focus_mask: Vec<u8>,
+}
+
+pub const FOCUS_SEEN: u8 = 1;
+pub const FOCUS_LIT: u8 = 2;
+pub const FOCUS_GROWN: u8 = 4;
+
+/// Where a focused path trace spent its samples.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FocusReport {
+    /// Triangles selected by the focus.
+    pub focus_tris: u32,
+    /// Pixels whose first `context_spp` paths touched a focus triangle, before dilation.
+    pub touched_pixels: u32,
+    /// Pixels that received the full `spp` (after dilation).
+    pub focus_pixels: u32,
+    pub total_pixels: u32,
+    /// Camera samples actually traced.
+    pub samples: u64,
+    /// Camera samples a uniform render at the same `spp` would trace without early stopping.
+    pub uniform_samples: u64,
 }
 
 impl RenderBuffers {
@@ -87,6 +113,8 @@ impl RenderBuffers {
             env_energy: 0.0,
             shadow_hits: 0,
             shadow_tests: 0,
+            focus: None,
+            focus_mask: Vec::new(),
         }
     }
 
@@ -114,6 +142,8 @@ impl RenderBuffers {
             env_energy: 0.0,
             shadow_hits: 0,
             shadow_tests: 0,
+            focus: None,
+            focus_mask: Vec::new(),
         }
     }
 
@@ -142,6 +172,13 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
     let n = w * h;
     if n == 0 { return; }
 
+    // Focus guard: after a focused path trace, a full-spp focus pixel only gathers from other
+    // focus pixels, so the noisy context samples around it cannot drag it down. Context pixels
+    // may still gather from focus pixels. Without a focus mask this never blocks anything.
+    let focus = std::mem::take(&mut buf.focus_mask);
+    let guarded = focus.len() == n;
+    let blocked = |p: usize, q: usize| guarded && focus[p] != 0 && focus[q] == 0;
+
     // 1. Pre-denoise 3×3 cross-bilateral firefly luminance clamp (also catches dark/glossy speckles)
     let mut clamped = buf.beauty.clone();
     for y in 0..h {
@@ -155,7 +192,7 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
                 for dx in -1i32..=1 {
                     let nx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
                     let ni = ny * w + nx;
-                    if buf.obj_id[ni] == buf.obj_id[idx] {
+                    if buf.obj_id[ni] == buf.obj_id[idx] && !blocked(idx, ni) {
                         lums[cnt] = buf.beauty[ni].luminance();
                         cnt += 1;
                     }
@@ -223,7 +260,7 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
                     for dx in -1i32..=1 {
                         let nx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
                         let ni = ny * w + nx;
-                        if buf.obj_id[ni] == id_p {
+                        if buf.obj_id[ni] == id_p && !blocked(idx, ni) {
                             let kw = H3[(dx + 1) as usize] * H3[(dy + 1) as usize];
                             v_est += var_ping[ni] * kw;
                             v_w += kw;
@@ -250,7 +287,7 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
                         if nx < 0 || nx >= w as i32 { continue; }
                         let ni = ny as usize * w + nx as usize;
                         // CAD/Forma part-ID guard: zero color bleed across parts!
-                        if buf.obj_id[ni] != id_p || buf.bypass_denoise[ni] { continue; }
+                        if buf.obj_id[ni] != id_p || buf.bypass_denoise[ni] || blocked(idx, ni) { continue; }
 
                         let hx = if is_3x3 { H3[(kx + 1) as usize] } else { H5[(kx + 2) as usize] };
                         let cq = ping[ni];
@@ -289,93 +326,361 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
             buf.beauty[i] = ping[i] * alb;
         }
     }
+    buf.focus_mask = focus;
 }
 
-/// Dual Kawase physical bloom with Karis firefly-free average on Mip 0→1.
-pub fn apply_dual_kawase_bloom(beauty: &mut [Vec3], w: usize, h: usize, strength: f32) {
-    if strength <= 1e-4 || w < 16 || h < 16 { return; }
+/// Sub-texel clamped bilinear RGB fetch at normalized UV `(u, v)` in `[0, 1]^2`.
+#[inline(always)]
+fn sample_bloom_bilinear(buf: &[Vec3], bw: usize, bh: usize, u: f32, v: f32) -> Vec3 {
+    let fx = (u * bw as f32 - 0.5).clamp(0.0, (bw - 1) as f32);
+    let fy = (v * bh as f32 - 0.5).clamp(0.0, (bh - 1) as f32);
+    let x0 = (fx.floor() as usize).min(bw - 1);
+    let y0 = (fy.floor() as usize).min(bh - 1);
+    let x1 = (x0 + 1).min(bw - 1);
+    let y1 = (y0 + 1).min(bh - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let c00 = buf[y0 * bw + x0];
+    let c10 = buf[y0 * bw + x1];
+    let c01 = buf[y1 * bw + x0];
+    let c11 = buf[y1 * bw + x1];
+    let c0 = c00 + (c10 - c00) * tx;
+    let c1 = c01 + (c11 - c01) * tx;
+    c0 + (c1 - c0) * ty
+}
 
-    let mut mips: Vec<(usize, usize, Vec<Vec3>)> = Vec::with_capacity(5);
-    // Mip 0->1: Karis-weighted 2×2 downsample (kills specular fireflies!)
-    let (mut cw, mut ch) = (w / 2, h / 2);
-    let mut mip1 = vec![Vec3::ZERO; cw * ch];
-    for y in 0..ch {
-        for x in 0..cw {
-            let mut sum = Vec3::ZERO;
-            let mut wsum = 0.0f32;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let c = beauty[(y * 2 + dy) * w + (x * 2 + dx)].max(Vec3::ZERO);
-                    // Soft knee above 0.85 so bloom glows naturally without washing out midtones
-                    let lum = c.luminance();
-                    let knee = ((lum - 0.85).max(0.0) / (lum + 1e-5)).min(1.0);
-                    let cb = c * knee;
-                    let kw = 1.0 / (1.0 + cb.max_elem());
-                    sum += cb * kw;
-                    wsum += kw;
+#[inline]
+fn hash_u32_2d(ix: i32, iy: i32, seed: u32) -> u32 {
+    let mut h = (ix as u32).wrapping_mul(0x9E37_79B1)
+        ^ (iy as u32).wrapping_mul(0x85EB_CA77)
+        ^ seed;
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^ (h >> 16)
+}
+
+#[inline]
+fn value_noise_2d(x: f32, y: f32, seed: u32) -> f32 {
+    let i0 = x.floor() as i32;
+    let j0 = y.floor() as i32;
+    let fx = x - i0 as f32;
+    let fy = y - j0 as f32;
+    let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+    let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
+    let h = |dx: i32, dy: i32| (hash_u32_2d(i0 + dx, j0 + dy, seed) & 0xFFFF) as f32 * (1.0 / 65535.0);
+    let c0 = h(0, 0) + (h(1, 0) - h(0, 0)) * ux;
+    let c1 = h(0, 1) + (h(1, 1) - h(0, 1)) * ux;
+    c0 + (c1 - c0) * uy
+}
+
+/// Procedural optical lens-dirt & combiner-glass micro-dust mask:
+/// combines soft lens-wipe haze, defocused bokeh condensation/oil rings, and tiny sunlit dust specks.
+#[inline]
+fn eval_lens_dirt_mask(u: f32, v: f32) -> f32 {
+    // 1. Soft defocused optical coating smudge + subtle diagonal cloth-wipe streak
+    let haze = 0.60 * value_noise_2d(u * 5.2 + 1.3, v * 5.2 - 0.7, 0x3141_5926)
+        + 0.40 * value_noise_2d(u * 11.4 - 2.1, v * 11.4 + 3.4, 0x2718_2818);
+    let diag = value_noise_2d((u * 0.85 + v * 0.52) * 3.8, (-u * 0.52 + v * 0.85) * 18.0, 0x1618_0339);
+    let film = ((haze - 0.34).max(0.0) * 1.15 + (diag - 0.55).max(0.0) * 0.55).min(0.85);
+
+    // 2. Defocused circular bokeh spots with subtle Airy outer rim (two physical dust/droplet scales)
+    let bokeh_layer = |grid: f32, prob: f32, r_min: f32, r_max: f32, ring_boost: f32, seed: u32| -> f32 {
+        let gx = u * grid;
+        let gy = v * grid;
+        let i0 = gx.floor() as i32;
+        let j0 = gy.floor() as i32;
+        let mut acc = 0.0f32;
+        for dj in -1..=1 {
+            for di in -1..=1 {
+                let cx = i0 + di;
+                let cy = j0 + dj;
+                let h0 = hash_u32_2d(cx, cy, seed);
+                if (h0 & 0xFFFF) as f32 * (1.0 / 65535.0) > prob {
+                    continue;
+                }
+                let h1 = hash_u32_2d(cx, cy, seed ^ 0x9E37_79B9);
+                let px = cx as f32 + 0.15 + 0.70 * ((h0 >> 16) & 0xFF) as f32 * (1.0 / 255.0);
+                let py = cy as f32 + 0.15 + 0.70 * ((h0 >> 24) & 0xFF) as f32 * (1.0 / 255.0);
+                let rad = r_min + (r_max - r_min) * (h1 & 0xFF) as f32 * (1.0 / 255.0);
+                let inten = 0.38 + 0.62 * ((h1 >> 8) & 0xFF) as f32 * (1.0 / 255.0);
+                let dx = gx - px;
+                let dy = gy - py;
+                let d = (dx * dx + dy * dy).sqrt() / rad.max(1e-4);
+                if d < 1.0 {
+                    let edge = ((1.0 - d) / 0.24).clamp(0.0, 1.0);
+                    let soft_disc = edge * edge * (3.0 - 2.0 * edge);
+                    let rim_t = ((d - 0.58) / 0.30).clamp(0.0, 1.0);
+                    let airy = 1.0 + ring_boost * rim_t * rim_t * (1.0 - 0.4 * rim_t);
+                    acc += soft_disc * airy * inten;
                 }
             }
-            mip1[y * cw + x] = sum / wsum.max(1e-6);
         }
-    }
-    mips.push((cw, ch, mip1));
+        acc
+    };
 
-    // Downsample 5-tap Kawase chain
-    for _ in 0..3 {
-        let nw = (cw / 2).max(2);
-        let nh = (ch / 2).max(2);
-        let prev = &mips.last().unwrap().2;
-        let mut next = vec![Vec3::ZERO; nw * nh];
-        let sample = |buf: &[Vec3], bw: usize, bh: usize, x: i32, y: i32| {
-            buf[y.clamp(0, bh as i32 - 1) as usize * bw + x.clamp(0, bw as i32 - 1) as usize]
-        };
-        for y in 0..nh {
-            for x in 0..nw {
-                let cx = (x * 2) as i32;
-                let cy = (y * 2) as i32;
-                let c = sample(prev, cw, ch, cx, cy) * 4.0
-                    + sample(prev, cw, ch, cx - 1, cy - 1)
-                    + sample(prev, cw, ch, cx + 1, cy - 1)
-                    + sample(prev, cw, ch, cx - 1, cy + 1)
-                    + sample(prev, cw, ch, cx + 1, cy + 1);
-                next[y * nw + x] = c * (1.0 / 8.0);
+    let b_med = bokeh_layer(11.0, 0.34, 0.22, 0.58, 0.55, 0x517C_C1B7);
+    let b_fine = bokeh_layer(24.0, 0.30, 0.14, 0.42, 0.35, 0x85EB_CA6B);
+    let specks = bokeh_layer(54.0, 0.22, 0.08, 0.22, 0.0, 0xC2B2_AE35);
+
+    (film * 0.45 + b_med * 0.62 + b_fine * 0.52 + specks * 0.68).clamp(0.0, 2.2)
+}
+
+/// Jimenez (SIGGRAPH 2014) 13-tap bilinear downsample + `3×3` (`[1,2,1; 2,4,2; 1,2,1]/16`) bilinear
+/// tent upsample physical bloom with Karis firefly suppression on Mip 0→1.
+pub fn apply_dual_kawase_bloom(beauty: &mut [Vec3], w: usize, h: usize, strength: f32) {
+    apply_optical_glare_and_dispersion(beauty, w, h, strength, 0.0, 0.0);
+}
+
+/// Physical multi-scale optical glare with optional combiner-lens dirt scattering (`lens_dirt`)
+/// and spectral optical dispersion (`lens_dispersion`: radial RGB glare shift + quadratic lateral lens CA).
+pub fn apply_optical_glare_and_dispersion(
+    beauty: &mut [Vec3],
+    w: usize,
+    h: usize,
+    strength: f32,
+    lens_dirt: f32,
+    lens_dispersion: f32,
+) {
+    if (strength <= 1e-4 && lens_dispersion <= 1e-4) || w < 16 || h < 16 {
+        return;
+    }
+
+    let disp = lens_dispersion.clamp(0.0, 1.5);
+    let dirt = lens_dirt.clamp(0.0, 1.5);
+
+    // 1. Subtle physical quadratic lateral chromatic aberration on the primary linear HDR frame
+    // (0.0 px shift at optical axis center, delicate ~0.4-1.4 px R/B fringe toward hood edges & rails).
+    if disp > 1e-4 {
+        let src = beauty.to_vec();
+        let ca_k = 0.0028 * disp;
+        let b_ptr = beauty.as_mut_ptr() as usize;
+        parallel_for_chunks(h, |y| {
+            let v = (y as f32 + 0.5) / h as f32;
+            let dv = v - 0.5;
+            // SAFETY: Each row `y` writes exclusively to `beauty[y*w .. (y+1)*w)`.
+            let row = unsafe { std::slice::from_raw_parts_mut((b_ptr as *mut Vec3).add(y * w), w) };
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / w as f32;
+                let du = u - 0.5;
+                let r2 = du * du + dv * dv;
+                let sh = ca_k * r2;
+                if sh > 1e-5 {
+                    let cr = sample_bloom_bilinear(&src, w, h, u + du * sh, v + dv * sh).x;
+                    let cg = src[y * w + x].y;
+                    let cb = sample_bloom_bilinear(&src, w, h, u - du * sh, v - dv * sh).z;
+                    row[x] = Vec3::new(cr, cg, cb);
+                }
+            }
+        });
+    }
+
+    if strength <= 1e-4 {
+        return;
+    }
+
+    let mut bright0 = vec![Vec3::ZERO; w * h];
+    let bright_ptr = bright0.as_mut_ptr() as usize;
+    let beauty_ref: &[Vec3] = beauty;
+    parallel_for_chunks(h, |y| {
+        let off = y * w;
+        // SAFETY: Each row `y` writes exclusively to `bright0[y*w .. (y+1)*w)`.
+        let dst = unsafe { std::slice::from_raw_parts_mut((bright_ptr as *mut Vec3).add(off), w) };
+        let src = &beauty_ref[off..off + w];
+        for x in 0..w {
+            let c = src[x].max(Vec3::ZERO);
+            let lum = c.luminance();
+            if lum > 0.72 {
+                let excess = lum - 0.72;
+                let soft = (excess * excess) / (excess + 0.30);
+                dst[x] = c * (soft / lum.max(1e-5));
             }
         }
+    });
+
+    let downsample_13tap =
+        |src: &[Vec3], sw: usize, sh: usize, dw: usize, dh: usize, karis: bool| -> Vec<Vec3> {
+            let mut dst = vec![Vec3::ZERO; dw * dh];
+            let du = 1.0 / sw as f32;
+            let dv = 1.0 / sh as f32;
+            let dst_ptr = dst.as_mut_ptr() as usize;
+            let run_row = |y: usize| {
+                let v = (y as f32 + 0.5) / dh as f32;
+                // SAFETY: Each row `y` writes exclusively to `dst[y*dw .. (y+1)*dw)`.
+                let row = unsafe { std::slice::from_raw_parts_mut((dst_ptr as *mut Vec3).add(y * dw), dw) };
+                for x in 0..dw {
+                    let u = (x as f32 + 0.5) / dw as f32;
+                    let a = sample_bloom_bilinear(src, sw, sh, u - 2.0 * du, v - 2.0 * dv);
+                    let b = sample_bloom_bilinear(src, sw, sh, u, v - 2.0 * dv);
+                    let c = sample_bloom_bilinear(src, sw, sh, u + 2.0 * du, v - 2.0 * dv);
+                    let d = sample_bloom_bilinear(src, sw, sh, u - du, v - dv);
+                    let e = sample_bloom_bilinear(src, sw, sh, u + du, v - dv);
+                    let f = sample_bloom_bilinear(src, sw, sh, u - 2.0 * du, v);
+                    let g = sample_bloom_bilinear(src, sw, sh, u, v);
+                    let h_tap = sample_bloom_bilinear(src, sw, sh, u + 2.0 * du, v);
+                    let i_tap = sample_bloom_bilinear(src, sw, sh, u - du, v + dv);
+                    let j = sample_bloom_bilinear(src, sw, sh, u + du, v + dv);
+                    let k = sample_bloom_bilinear(src, sw, sh, u - 2.0 * du, v + 2.0 * dv);
+                    let l = sample_bloom_bilinear(src, sw, sh, u, v + 2.0 * dv);
+                    let m = sample_bloom_bilinear(src, sw, sh, u + 2.0 * du, v + 2.0 * dv);
+
+                    row[x] = if karis {
+                        let g0 = (d + e + i_tap + j) * 0.25;
+                        let g1 = (a + b + g + f) * 0.25;
+                        let g2 = (b + c + h_tap + g) * 0.25;
+                        let g3 = (f + g + l + k) * 0.25;
+                        let g4 = (g + h_tap + m + l) * 0.25;
+                        let kw = |v: Vec3| 1.0 / (1.0 + v.luminance());
+                        let (w0, w1, w2, w3, w4) = (
+                            kw(g0) * 0.5,
+                            kw(g1) * 0.125,
+                            kw(g2) * 0.125,
+                            kw(g3) * 0.125,
+                            kw(g4) * 0.125,
+                        );
+                        let wsum = (w0 + w1 + w2 + w3 + w4).max(1e-6);
+                        (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) * (1.0 / wsum)
+                    } else {
+                        (d + e + i_tap + j) * (0.5 * 0.25)
+                            + (a + c + k + m) * (0.125 * 0.25)
+                            + (b + f + h_tap + l) * (0.25 * 0.25)
+                            + g * 0.125
+                    };
+                }
+            };
+            if dh >= 32 {
+                parallel_for_chunks(dh, run_row);
+            } else {
+                for y in 0..dh {
+                    run_row(y);
+                }
+            }
+            dst
+        };
+
+    let mut mips: Vec<(usize, usize, Vec<Vec3>)> = Vec::with_capacity(6);
+    let (mut cw, mut ch) = ((w / 2).max(2), (h / 2).max(2));
+    let mip1 = downsample_13tap(&bright0, w, h, cw, ch, true);
+    drop(bright0);
+    mips.push((cw, ch, mip1));
+
+    for _ in 0..5 {
+        if cw <= 4 || ch <= 4 {
+            break;
+        }
+        let nw = (cw / 2).max(2);
+        let nh = (ch / 2).max(2);
+        let next = {
+            let prev = &mips.last().expect("mip1 pushed").2;
+            downsample_13tap(prev, cw, ch, nw, nh, false)
+        };
         mips.push((nw, nh, next));
         cw = nw;
         ch = nh;
     }
 
-    // Upsample 8-tap Kawase chain back to Mip 1
-    for level in (1..mips.len()).rev() {
-        let (sw, sh, src) = mips[level].clone();
-        let (dw, dh, ref mut dst) = mips[level - 1];
-        let sample = |x: i32, y: i32| {
-            src[y.clamp(0, sh as i32 - 1) as usize * sw + x.clamp(0, sw as i32 - 1) as usize]
+    let tent_upsample_sample =
+        |src: &[Vec3], sw: usize, sh: usize, u: f32, v: f32, radius: f32| -> Vec3 {
+            let du = radius / sw as f32;
+            let dv = radius / sh as f32;
+            let s00 = sample_bloom_bilinear(src, sw, sh, u - du, v - dv);
+            let s10 = sample_bloom_bilinear(src, sw, sh, u, v - dv);
+            let s20 = sample_bloom_bilinear(src, sw, sh, u + du, v - dv);
+            let s01 = sample_bloom_bilinear(src, sw, sh, u - du, v);
+            let s11 = sample_bloom_bilinear(src, sw, sh, u, v);
+            let s21 = sample_bloom_bilinear(src, sw, sh, u + du, v);
+            let s02 = sample_bloom_bilinear(src, sw, sh, u - du, v + dv);
+            let s12 = sample_bloom_bilinear(src, sw, sh, u, v + dv);
+            let s22 = sample_bloom_bilinear(src, sw, sh, u + du, v + dv);
+            ((s00 + s20 + s02 + s22) + (s10 + s01 + s21 + s12) * 2.0 + s11 * 4.0) * (1.0 / 16.0)
         };
-        for y in 0..dh {
+
+    // Keep copies of wide optical-veil mips (level 2 & 3) before tent accumulation so lens dirt
+    // catches broad forward Mie scattering across the combiner lens without hard edges.
+    let wide_veil = if dirt > 1e-4 && mips.len() >= 4 {
+        Some((mips[2].clone(), mips[3].clone()))
+    } else {
+        None
+    };
+
+    for level in (1..mips.len()).rev() {
+        let (lo, hi) = mips.split_at_mut(level);
+        let (sw, sh, ref src) = hi[0];
+        let (dw, dh, ref mut dst) = lo[level - 1];
+        let dst_ptr = dst.as_mut_ptr() as usize;
+        let run_row = |y: usize| {
+            let v = (y as f32 + 0.5) / dh as f32;
+            // SAFETY: Each row `y` writes exclusively to `dst[y*dw .. (y+1)*dw)`.
+            let row = unsafe { std::slice::from_raw_parts_mut((dst_ptr as *mut Vec3).add(y * dw), dw) };
             for x in 0..dw {
-                let sx = (x / 2) as i32;
-                let sy = (y / 2) as i32;
-                let up = (sample(sx - 1, sy) + sample(sx + 1, sy) + sample(sx, sy - 1) + sample(sx, sy + 1)) * 2.0
-                    + sample(sx - 1, sy - 1) + sample(sx + 1, sy - 1)
-                    + sample(sx - 1, sy + 1) + sample(sx + 1, sy + 1);
-                dst[y * dw + x] = dst[y * dw + x] * 0.5 + up * (0.5 / 12.0);
+                let u = (x as f32 + 0.5) / dw as f32;
+                let up = tent_upsample_sample(src, sw, sh, u, v, 1.0);
+                row[x] = row[x] * 0.52 + up * 0.68;
+            }
+        };
+        if dh >= 32 {
+            parallel_for_chunks(dh, run_row);
+        } else {
+            for y in 0..dh {
+                run_row(y);
             }
         }
     }
 
-    // Blend Mip 1 back into full-res beauty
-    let (bw, bh, ref bloom) = mips[0];
-    let s = strength.clamp(0.0, 0.5);
-    for y in 0..h {
-        let by = (y / 2).min(bh - 1);
+    let (bw, bh, ref bloom1) = mips[0];
+    let s = strength.clamp(0.0, 0.8) * 0.55;
+    let disp_glare = 0.016 * disp;
+    let b_ptr = beauty.as_mut_ptr() as usize;
+    let wide_veil_ref = wide_veil.as_ref();
+    parallel_for_chunks(h, |y| {
+        let v = (y as f32 + 0.5) / h as f32;
+        let dv = v - 0.5;
+        // SAFETY: Each row `y` writes exclusively to `beauty[y*w .. (y+1)*w)`.
+        let row = unsafe { std::slice::from_raw_parts_mut((b_ptr as *mut Vec3).add(y * w), w) };
         for x in 0..w {
-            let bx = (x / 2).min(bw - 1);
-            let idx = y * w + x;
-            beauty[idx] = beauty[idx].lerp(beauty[idx] + bloom[by * bw + bx], s);
+            let u = (x as f32 + 0.5) / w as f32;
+            let du = u - 0.5;
+            let glow = if disp > 1e-4 {
+                // Spectral optical glare dispersion: red expands outward, blue contracts slightly inward
+                let ur = 0.5 + du * (1.0 - disp_glare);
+                let vr = 0.5 + dv * (1.0 - disp_glare);
+                let ub = 0.5 + du * (1.0 + disp_glare);
+                let vb = 0.5 + dv * (1.0 + disp_glare);
+                let gr = tent_upsample_sample(bloom1, bw, bh, ur, vr, 1.0);
+                let gg = tent_upsample_sample(bloom1, bw, bh, u, v, 1.0);
+                let gb = tent_upsample_sample(bloom1, bw, bh, ub, vb, 1.0);
+                Vec3::new(gr.x * 1.04, gg.y, gb.z * 1.06 + gg.x * (0.035 * disp))
+            } else {
+                tent_upsample_sample(bloom1, bw, bh, u, v, 1.0)
+            };
+
+            let mut total_glare = glow * s;
+            if let Some(((w2, h2, ref m2), (w3, h3, ref m3))) = wide_veil_ref {
+                let veil = tent_upsample_sample(m2, *w2, *h2, u, v, 1.2) * 0.58
+                    + tent_upsample_sample(m3, *w3, *h3, u, v, 1.4) * 0.42;
+                let veil_luma = veil.x.max(veil.y).max(veil.z);
+                if veil_luma > 1e-4 {
+                    let d_mask = eval_lens_dirt_mask(u, v);
+                    let dirt_col = if disp > 1e-4 {
+                        // Subtle chromatic diffraction tint on defocused lens-dust bokeh spots
+                        let d_r = eval_lens_dirt_mask(u + du * 0.012 * disp, v + dv * 0.012 * disp);
+                        let d_b = eval_lens_dirt_mask(u - du * 0.012 * disp, v - dv * 0.012 * disp);
+                        Vec3::new(
+                            veil.x * (0.55 * d_mask + 0.45 * d_r),
+                            veil.y * d_mask,
+                            (veil.z + veil.x * 0.08 * disp) * (0.55 * d_mask + 0.45 * d_b),
+                        )
+                    } else {
+                        veil * d_mask
+                    };
+                    total_glare += dirt_col * (dirt * s * 2.15);
+                }
+            }
+
+            row[x] += total_glare;
         }
-    }
+    });
 }
 
 /// 256-bin log2 luminance histogram auto-exposure (trims bottom 10% and top 5%).
@@ -436,15 +741,15 @@ pub fn tonemap_pbr_neutral(c: Vec3) -> Vec3 {
 
 /// 257-entry runtime-built LUT for the EaryChow AgX sigmoid curve (0 KB binary, eliminates 6× powf/px!).
 #[inline(always)]
-fn agx_sigmoid_lut(x: f32) -> f32 {
+fn agx_sigmoid_table() -> &'static [f32; 257] {
     static LUT: std::sync::OnceLock<[f32; 257]> = std::sync::OnceLock::new();
-    let tbl = LUT.get_or_init(|| {
+    LUT.get_or_init(|| {
         const XP: f32 = 0.60606061;
         const YP: f32 = 0.48943709;
         const D: f32 = -1.45454545;
         const E: f32 = 2.4;
         let mut a = [0.0f32; 257];
-        for i in 0..=256 {
+        for (i, slot) in a.iter_mut().enumerate() {
             let t = i as f32 * (1.0 / 256.0);
             let (ca, cb, cc) = if t < XP {
                 (-1.144175_f32, 35.355953_f32, -58.337322_f32)
@@ -454,10 +759,14 @@ fn agx_sigmoid_lut(x: f32) -> f32 {
             let denom = (1.0 + ca * (t - XP) * (cb + cc * t).abs().sqrt()).abs().max(1e-6).powf(1.0 / 1.5);
             let y = (YP + (D + E * t) / denom).clamp(0.0, 1.0);
             // Quantize to 1/65536 so arm64/x86_64/wasm32 produce bit-identical AgX output
-            a[i] = (y.powf(2.4) * 65536.0).round() * (1.0 / 65536.0);
+            *slot = (y.powf(2.4) * 65536.0).round() * (1.0 / 65536.0);
         }
         a
-    });
+    })
+}
+
+#[inline(always)]
+fn agx_sigmoid_eval(tbl: &[f32; 257], x: f32) -> f32 {
     let f = x * 256.0;
     let i0 = (f as usize).min(255);
     let frac = f - i0 as f32;
@@ -467,6 +776,11 @@ fn agx_sigmoid_lut(x: f32) -> f32 {
 /// EaryChow Blender-Exact Analytical AgX (2025, 0 KB LUT) + optional Punchy / High Contrast look.
 #[inline]
 pub fn tonemap_agx(c: Vec3, look: ToneMapper) -> Vec3 {
+    tonemap_agx_with_lut(c, look, agx_sigmoid_table())
+}
+
+#[inline(always)]
+fn tonemap_agx_with_lut(c: Vec3, look: ToneMapper, tbl: &[f32; 257]) -> Vec3 {
     const M_IN: [[f32; 3]; 3] = [
         [0.544814746, 0.373787398, 0.081397855],
         [0.140416948, 0.754137555, 0.105445497],
@@ -485,7 +799,7 @@ pub fn tonemap_agx(c: Vec3, look: ToneMapper) -> Vec3 {
     ];
     let sigmoid = |val: f32| -> f32 {
         let x = ((val.max(2e-10).log2() + 12.4739312) * (1.0 / 16.5)).clamp(0.0, 1.0);
-        agx_sigmoid_lut(x)
+        agx_sigmoid_eval(tbl, x)
     };
     let s = [sigmoid(v[0]), sigmoid(v[1]), sigmoid(v[2])];
     let mut out = Vec3::new(
@@ -579,18 +893,42 @@ pub fn resolve_to_rgba8(
     auto_exposure: bool,
     transparent_bg: bool,
 ) -> Vec<u8> {
-    let w = buf.width as usize;
-    let h = buf.height as usize;
+    resolve_slices_to_rgba8(
+        &buf.beauty,
+        &buf.alpha,
+        &buf.obj_id,
+        buf.width,
+        buf.height,
+        tm,
+        exposure_ev,
+        auto_exposure,
+        transparent_bg,
+    )
+}
+
+/// Convert linear HDR slices directly to display-referred 8-bit sRGB RGBA with 1-LSB dithering (parallel rows).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_slices_to_rgba8(
+    beauty: &[Vec3],
+    alpha: &[f32],
+    obj_id: &[u32],
+    width: u32,
+    height: u32,
+    tm: ToneMapper,
+    exposure_ev: f32,
+    auto_exposure: bool,
+    transparent_bg: bool,
+) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
     let exp_scale = if auto_exposure {
-        compute_auto_exposure_scale(&buf.beauty) * 2.0f32.powf(exposure_ev)
+        compute_auto_exposure_scale(beauty) * 2.0f32.powf(exposure_ev)
     } else {
         2.0f32.powf(exposure_ev)
     };
     let mut out = vec![0u8; w * h * 4];
     let out_ptr = out.as_mut_ptr() as usize;
-    let beauty = &buf.beauty;
-    let alpha = &buf.alpha;
-    let obj_id = &buf.obj_id;
+    let agx_tbl = agx_sigmoid_table();
 
     parallel_for_chunks(h, |y| {
         let row = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut u8).add(y * w * 4), w * 4) };
@@ -598,13 +936,21 @@ pub fn resolve_to_rgba8(
             let idx = y * w + x;
             let raw = beauty[idx];
             let lin = if raw.is_finite() { raw * exp_scale } else { Vec3::ZERO };
-            let mapped = apply_tonemap(lin, tm);
+            let mapped = match tm {
+                ToneMapper::Agx | ToneMapper::AgxPunchy | ToneMapper::AgxHighContrast => {
+                    tonemap_agx_with_lut(lin, tm, agx_tbl)
+                }
+                _ => apply_tonemap(lin, tm),
+            };
             let d1 = interleaved_gradient_noise(x as u32, y as u32);
             let d2 = interleaved_gradient_noise(x as u32 + 17, y as u32 + 31);
-            let dither = (d1 - d2) * (0.5 / 255.0);
-            let r = (fast_linear_to_srgb(mapped.x) + dither).clamp(0.0, 1.0);
-            let g = (fast_linear_to_srgb(mapped.y) + dither).clamp(0.0, 1.0);
-            let b = (fast_linear_to_srgb(mapped.z) + dither).clamp(0.0, 1.0);
+            let tpdf = (d1 - d2) * (1.0 / 255.0);
+            let sr = fast_linear_to_srgb(mapped.x);
+            let sg = fast_linear_to_srgb(mapped.y);
+            let sb = fast_linear_to_srgb(mapped.z);
+            let r = (sr + tpdf * (sr * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let g = (sg + tpdf * (sg * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let b = (sb + tpdf * (sb * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
             let a = if transparent_bg && obj_id[idx] == 0 {
                 0.0
             } else {

@@ -83,7 +83,9 @@ pub fn halton_jitter_16(frame_idx: u32) -> (f32, f32) {
 fn cameras_equal(a: &Camera, b: &Camera) -> bool {
     (a.pos - b.pos).len_sq() < 1e-10
         && (a.target - b.target).len_sq() < 1e-10
+        && (a.up - b.up).len_sq() < 1e-10
         && (a.fov_y_deg - b.fov_y_deg).abs() < 1e-5
+        && a.distortion == b.distortion
 }
 
 
@@ -121,8 +123,7 @@ pub fn render_realtime_frame_into(
     let aspect = w as f32 / h.max(1) as f32;
     buf.reset_for_realtime(cfg.width, cfg.height, scene.lights.len());
     let (cam_r, cam_u, cam_f) = scene.camera.basis();
-    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
-    let half_w = half_h * aspect;
+    let (half_w, half_h) = scene.camera.half_extents(aspect);
 
     let frame_idx = history.frame_index;
     let want_oidn3_temp = cfg.denoise == DenoiseMode::Oidn3Temporal;
@@ -219,20 +220,42 @@ pub fn render_realtime_frame_into(
                 let sx = (px as f32 + 0.5 + jit_px_x) / wf;
                 let ndc_x = 2.0 * sx - 1.0 + 2.0 * cam.shift_x;
 
+                let t_max = cam.ray_t_max();
                 let ray = match cam.projection {
                     CameraProjection::Perspective => {
-                        let dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
-                        Ray::new(cam.pos, dir, cam.z_near, cam.z_far)
+                        let dir = cam.primary_perspective_dir(Vec2::new(ndc_x, ndc_y), (cam_r, cam_u, cam_f), (half_w, half_h));
+                        Ray::new(cam.pos, dir, cam.z_near, t_max)
                     }
                     CameraProjection::Orthographic { ortho_scale } => {
                         let hw = ortho_scale * 0.5;
                         let hh = hw / aspect.max(0.01);
                         let origin = cam.pos + cam_r * (ndc_x * hw) + cam_u * (ndc_y * hh);
-                        Ray::new(origin, cam_f, cam.z_near, cam.z_far)
+                        Ray::new(origin, cam_f, cam.z_near, t_max)
                     }
                 };
 
-                let Some(hit) = intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask) else {
+                let mut cur_ray = ray;
+                let mut hit_opt = None;
+                for _ in 0..16 {
+                    let Some(h) = intersect_closest_alpha(scene, bvh, &cur_ray, has_alpha_mask) else {
+                        break;
+                    };
+                    let t_cand = &bvh.tris[h.tri_idx as usize];
+                    let m_cand = &scene.materials[t_cand.mat_idx as usize];
+                    if !scene.objects[t_cand.obj_idx as usize].visible_camera
+                        || (m_cand.detail.is_collimated()
+                            && m_cand.detail.collimated_eyebox_weight(-cur_ray.dir) <= 1e-4)
+                    {
+                        cur_ray.t_min = h.t + 1.5e-4;
+                        if cur_ray.t_min >= cur_ray.t_max {
+                            break;
+                        }
+                        continue;
+                    }
+                    hit_opt = Some(h);
+                    break;
+                }
+                let Some(hit) = hit_opt else {
                     let bg = env.eval_background(ray.dir);
                     beauty[column] = bg;
                     albedo[column] = Vec3::ONE;
@@ -308,7 +331,12 @@ pub fn render_realtime_frame_into(
                 let frame_f = (frame_idx & 31) as f32;
                 let ign1 = (52.9829189f32 * (0.06711056f32 * px as f32 + 0.00583715f32 * py as f32 + 0.137f32 * frame_f).fract()).fract();
                 let ign2 = (52.9829189f32 * (0.06711056f32 * (px + 17) as f32 + 0.00583715f32 * (py + 31) as f32 + 0.293f32 * frame_f).fract()).fract();
-                let mut direct = sp.emission;
+                let em_gain = if mat.detail.is_collimated() || mat.detail.laser_speckle > 1e-4 {
+                    mat.detail.eval_laser_speckle_gain(pos, wo)
+                } else {
+                    1.0
+                };
+                let mut direct = sp.emission * em_gain;
                 let mut unocc_lum = 0.0f32;
                 let mut occ_lum = 0.0f32;
                 for (li, light) in cached_lights.iter().enumerate() {
@@ -531,8 +559,7 @@ pub(crate) fn apply_world_volume_raymarch(
     }
     let aspect = w as f32 / h.max(1) as f32;
     let (cam_r, cam_u, cam_f) = scene.camera.basis();
-    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
-    let half_w = half_h * aspect;
+    let (half_w, half_h) = scene.camera.half_extents(aspect);
     let max_d = vol.effective_max_distance();
     let g = vol.clamped_anisotropy();
     let albedo = vol.clamped_color();
@@ -565,7 +592,7 @@ pub(crate) fn apply_world_volume_raymarch(
                     (scene.camera.pos + cam_r * (ndc_x * hw) + cam_u * (ndc_y * hh), cam_f)
                 }
                 CameraProjection::Perspective => {
-                    let d = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
+                    let d = scene.camera.primary_perspective_dir(Vec2::new(ndc_x, ndc_y), (cam_r, cam_u, cam_f), (half_w, half_h));
                     (scene.camera.pos, d)
                 }
             };
@@ -1279,7 +1306,12 @@ pub fn shade_bvh_hit_fast(
     sp.clamp_view_normal(wo);
 
     let shadow_origin = pos + sp.geom_n * 2e-4;
-    let mut color = sp.emission;
+    let em_gain = if mat.detail.is_collimated() || mat.detail.laser_speckle > 1e-4 {
+        mat.detail.eval_laser_speckle_gain(pos, wo)
+    } else {
+        1.0
+    };
+    let mut color = sp.emission * em_gain;
 
     // 1. Direct analytical lights with exact BVH shadow rays
     for (li, light) in scene.lights.iter().enumerate() {

@@ -202,8 +202,29 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
     let aspect = w as f32 / h.max(1) as f32;
     let mut buf = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
     let (cam_r, cam_u, cam_f) = scene.camera.basis();
-    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
-    let half_w = half_h * aspect;
+    let (half_w, half_h) = scene.camera.half_extents(aspect);
+    let ortho_z_far = if scene.camera.z_far.is_finite() {
+        scene.camera.z_far
+    } else {
+        let mut max_d = 1000.0f32;
+        if bvh.bounds.is_valid() {
+            let b = bvh.bounds;
+            let corners = [
+                Vec3::new(b.min.x, b.min.y, b.min.z),
+                Vec3::new(b.max.x, b.min.y, b.min.z),
+                Vec3::new(b.min.x, b.max.y, b.min.z),
+                Vec3::new(b.max.x, b.max.y, b.min.z),
+                Vec3::new(b.min.x, b.min.y, b.max.z),
+                Vec3::new(b.max.x, b.min.y, b.max.z),
+                Vec3::new(b.min.x, b.max.y, b.max.z),
+                Vec3::new(b.max.x, b.max.y, b.max.z),
+            ];
+            for c in corners {
+                max_d = max_d.max((c - scene.camera.pos).dot(cam_f) + 1.0);
+            }
+        }
+        max_d
+    };
 
     // Pass 1: Tight-frustum Reverse-Z Shadow Map for primary key light (if any)
     let shadow_map = scene.lights.first().and_then(|l| ShadowMap::build(scene, bvh, l, 512));
@@ -225,7 +246,8 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
         let shift_x = scene.camera.shift_x;
         let shift_y = scene.camera.shift_y;
         let proj = scene.camera.projection;
-        let z_far = scene.camera.z_far;
+        let z_far = ortho_z_far;
+        let distortion = scene.camera.distortion;
         let wf = w as f32;
         let hf = h as f32;
 
@@ -237,8 +259,9 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
             let (ndc_x, ndc_y, rev_z) = match proj {
                 CameraProjection::Perspective => {
                     let iw = 1.0 / v.z.max(zn);
-                    let nx = v.x * iw / half_w - 2.0 * shift_x;
-                    let ny = v.y * iw / half_h - 2.0 * shift_y;
+                    let (xd, yd) = distortion.distort(v.x * iw, v.y * iw);
+                    let nx = xd / half_w - 2.0 * shift_x;
+                    let ny = yd / half_h - 2.0 * shift_y;
                     (nx, ny, (zn * iw).clamp(1e-7, 1.0))
                 }
                 CameraProjection::Orthographic { ortho_scale } => {
@@ -254,7 +277,20 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
         };
 
         for ti in start..end {
-            let (p0, p1, p2) = bvh.tris[ti].positions(scene);
+            let tri = &bvh.tris[ti];
+            if !scene.objects[tri.obj_idx as usize].visible_camera {
+                continue;
+            }
+            let mat = &scene.materials[tri.mat_idx as usize];
+            if mat.detail.is_collimated() {
+                let (p0, p1, p2) = tri.positions(scene);
+                let centroid = (p0 + p1 + p2) * (1.0 / 3.0);
+                let wo = (cam_pos - centroid).try_normalize().unwrap_or(-cam_f);
+                if mat.detail.collimated_eyebox_weight(wo) <= 1e-4 {
+                    continue;
+                }
+            }
+            let (p0, p1, p2) = tri.positions(scene);
             let poly_in = [to_view(p0), to_view(p1), to_view(p2)];
             // Fast all-behind-near rejection
             if poly_in[0].z < zn && poly_in[1].z < zn && poly_in[2].z < zn {
@@ -446,7 +482,19 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                     scene, tri, scene.camera.pos, ray_dir, cam_f,
                 );
                 let mat = &scene.materials[tri.mat_idx as usize];
-                let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, tri.geom_normal(), interp_n, tan, uv, front);
+                let mut sp = SurfacePoint::resolve_with_bvh(
+                    scene,
+                    bvh,
+                    tri.obj_idx,
+                    0,
+                    mat,
+                    pos,
+                    tri.geom_normal(),
+                    interp_n,
+                    tan,
+                    uv,
+                    front,
+                );
                 let wo = (-ray_dir).normalize();
                 sp.clamp_view_normal(wo);
 
@@ -459,7 +507,12 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                 obj_id[x] = scene.objects[tri.obj_idx as usize].id;
 
                 // Direct Lighting: LTC Area Lights + Sun/Point/Spot + PCSS + Shadow Terminator Bias
-                let mut direct = sp.emission;
+                let em_gain = if mat.detail.is_collimated() || mat.detail.laser_speckle > 1e-4 {
+                    mat.detail.eval_laser_speckle_gain(pos, wo)
+                } else {
+                    1.0
+                };
+                let mut direct = sp.emission * em_gain;
                 let mut unocc_lum = 0.0f32;
                 let mut occ_lum = 0.0f32;
                 for (li, light) in scene.lights.iter().enumerate() {
@@ -518,7 +571,12 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                     Vec3::ZERO
                 };
 
-                let ibl_total = (diff_ibl + spec_ibl + trans_ibl + coat_ibl) * sp.baked_ao;
+                let spec_ao = jolteon_ir::specular_ao_lagarde(nov, sp.baked_ao, sp.roughness);
+                let coat_ao = jolteon_ir::specular_ao_lagarde(nov, sp.baked_ao, sp.coat_roughness);
+                let ibl_total = diff_ibl * sp.ao_tint
+                    + spec_ibl * spec_ao
+                    + trans_ibl * sp.baked_ao
+                    + coat_ibl * coat_ao;
                 row_env += ibl_total.luminance() as f64;
 
                 if tri.is_shadow_catcher(scene) {
@@ -590,7 +648,7 @@ fn primary_ray_dir(
 ) -> Vec3 {
     let ndc_x = 2.0 * (px / w) - 1.0 + 2.0 * cam.shift_x;
     let ndc_y = 1.0 - 2.0 * (py / h) + 2.0 * cam.shift_y;
-    (f + r * (ndc_x * half_w) + u * (ndc_y * half_h)).normalize()
+    cam.primary_perspective_dir(Vec2::new(ndc_x, ndc_y), (r, u, f), (half_w, half_h))
 }
 
 /// Analytic V-Buffer ray-triangle reconstruction (exact perspective-correct barycentrics & depth).
@@ -654,7 +712,7 @@ pub(crate) fn eval_fast_light(sp: &SurfacePoint, light: &Light, wo: Vec3) -> Vec
             let term = shadow_terminator_factor(sp.geom_n, sp.shading_n, wi);
             eval_bsdf(sp, wo, wi) * (light.radiance() / dist2) * (ndl * spot * spot * term)
         }
-        LightKind::AreaRect { size_x, size_y, .. } => {
+        LightKind::AreaRect { size_x, size_y, spread_rad } => {
             // Heitz & Hill (SIGGRAPH 2016) LTC Vector Form Factor + Proxy-Sphere Horizon Clip
             let (lr, lu, ln) = light.area_frame();
             let hx = lr * (size_x * 0.5);
@@ -666,7 +724,8 @@ pub(crate) fn eval_fast_light(sp: &SurfacePoint, light: &Light, wo: Vec3) -> Vec
                 light.pos - hx + hy - sp.pos,
             ];
             let to_c = light.pos - sp.pos;
-            if (-to_c).dot(ln) <= 0.0 { return Vec3::ZERO; }
+            let cos_c = (-to_c.try_normalize().unwrap_or(Vec3::ZERO)).dot(ln);
+            if cos_c <= 0.0 { return Vec3::ZERO; }
 
             // Exact cosine irradiance via polygonal vector form factor F = sum (theta/sin(theta)) (v1 x v2)
             let mut f_vec = Vec3::ZERO;
@@ -687,20 +746,27 @@ pub(crate) fn eval_fast_light(sp: &SurfacePoint, light: &Light, wo: Vec3) -> Vec
             // Closest representative point on rectangle for crisp specular softbox highlight
             let r_dir = (-wo).reflect(sp.shading_n).normalize();
             let denom = r_dir.dot(ln);
-            let rep_pt = if denom.abs() > 1e-4 {
+            let (rep_pt, u_norm, v_norm) = if denom.abs() > 1e-4 {
                 let t = (light.pos - sp.pos).dot(ln) / denom;
                 let hit = sp.pos + r_dir * t.max(0.0);
                 let rel = hit - light.pos;
                 let cx = rel.dot(lr).clamp(-size_x * 0.5, size_x * 0.5);
                 let cy = rel.dot(lu).clamp(-size_y * 0.5, size_y * 0.5);
-                light.pos + lr * cx + lu * cy
+                (
+                    light.pos + lr * cx + lu * cy,
+                    (cx / (size_x * 0.5).max(1e-5)).clamp(-1.0, 1.0),
+                    (cy / (size_y * 0.5).max(1e-5)).clamp(-1.0, 1.0),
+                )
             } else {
-                light.pos
+                (light.pos, 0.0, 0.0)
             };
             let wi_spec = (rep_pt - sp.pos).normalize();
             let ndl_s = sp.shading_n.dot(wi_spec).max(0.0);
+            let cos_rep = (-wi_spec).dot(ln).max(0.0);
             let solid_ang = (form_diff * PI).min(2.0 * PI);
             let rad = light.radiance();
+            let diff_shape = Light::eval_spread_shaping(spread_rad, cos_c);
+            let spec_shape = light.eval_rect_shaping(spread_rad, u_norm, v_norm, cos_rep);
 
             // Karis (UE4 2013) roughness-broadened representative-point energy conservation:
             // prevents smooth clearcoat/metal lobes from exploding when multiplied by area solid_ang!
@@ -715,19 +781,19 @@ pub(crate) fn eval_fast_light(sp: &SurfacePoint, light: &Light, wo: Vec3) -> Vec
             sp_area.coat_roughness = sp.coat_roughness.max(a_eff.sqrt() * 0.65);
 
             // Combine analytical LTC diffuse + energy-normalized softbox specular
-            let diff_c = sp.base_color * ((1.0 - sp.metalness) * (1.0 - sp.transmission_weight) * form_diff);
-            let full_spec = if ndl_s > 1e-4 {
+            let diff_c = sp.base_color * ((1.0 - sp.metalness) * (1.0 - sp.transmission_weight) * form_diff * diff_shape);
+            let full_spec = if ndl_s > 1e-4 && spec_shape > 1e-5 {
                 let total_f = eval_bsdf(&sp_area, wo, wi_spec);
                 let pure_diff = sp.base_color * ((1.0 - sp.metalness) * (1.0 - sp.transmission_weight) * INV_PI);
                 let norm = (a_base / a_eff).clamp(0.05, 1.0);
                 // Specular integral over area light cannot exceed 1.0 * Fresnel * rad
-                ((total_f - pure_diff).max(Vec3::ZERO) * (ndl_s * solid_ang * norm.sqrt())).min(Vec3::splat(1.2))
+                ((total_f - pure_diff).max(Vec3::ZERO) * (ndl_s * solid_ang * norm.sqrt())).min(Vec3::splat(1.2)) * spec_shape
             } else {
                 Vec3::ZERO
             };
             (diff_c + full_spec) * rad
         }
-        LightKind::AreaDisk { radius, .. } => {
+        LightKind::AreaDisk { radius, spread_rad } => {
             let (_lr, _lu, ln) = light.area_frame();
             let to_c = light.pos - sp.pos;
             let dist2 = to_c.len_sq().max(1e-4);
@@ -736,7 +802,8 @@ pub(crate) fn eval_fast_light(sp: &SurfacePoint, light: &Light, wo: Vec3) -> Vec
             let cos_l = (-wi).dot(ln).max(0.0);
             if ndl <= 0.0 || cos_l <= 0.0 { return Vec3::ZERO; }
             let solid_ang = (PI * radius * radius * cos_l / (dist2 + radius * radius)).min(2.0 * PI);
-            eval_bsdf(sp, wo, wi) * light.radiance() * (ndl * solid_ang)
+            let shape = Light::eval_spread_shaping(spread_rad, cos_l);
+            eval_bsdf(sp, wo, wi) * light.radiance() * (ndl * solid_ang * shape)
         }
     }
 }

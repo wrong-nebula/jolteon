@@ -8,8 +8,12 @@ inline float3 project_prev_mv3(float3 pos, uint2 gid, float curr_z, thread const
     float3 rel = pos - fp.prev_pos_taa.xyz;
     float pz = dot(rel, fp.prev_fwd_still.xyz);
     if (pz <= 1e-4f) return float3(0.0f);
-    float ndc_x = dot(rel, fp.prev_right_hw.xyz) / (pz * max(fp.prev_right_hw.w, 1e-5f)) - 2.0f * fp.shift_jit.x;
-    float ndc_y = dot(rel, fp.prev_up_hh.xyz) / (pz * max(fp.prev_up_hh.w, 1e-5f)) - 2.0f * fp.shift_jit.y;
+    float2 img = float2(dot(rel, fp.prev_right_hw.xyz) / pz, dot(rel, fp.prev_up_hh.xyz) / pz);
+    if (fp.dist_p.z > 0.5f) {
+        img = distort_brown_conrady(img, fp.dist_k, fp.dist_p.xy);
+    }
+    float ndc_x = img.x / max(fp.prev_right_hw.w, 1e-5f) - 2.0f * fp.shift_jit.x;
+    float ndc_y = img.y / max(fp.prev_up_hh.w, 1e-5f) - 2.0f * fp.shift_jit.y;
     float2 prev_uv = float2(0.5f * (ndc_x + 1.0f), 0.5f * (1.0f - ndc_y));
     return float3((prev_uv - curr_uv) * float2(w, h), pz - curr_z);
 }

@@ -4,12 +4,14 @@ Jolteon already renders Blender scenes, but Cycles is still needed as the final 
 
 The ~1 MB, dependency-free CPU build is a fixed constraint. Work that would add LLVM, a shader compiler runtime or a Blender dependency to the core build is out of scope.
 
-## 1. Surface programs on Vulkan
+## 1. Surface programs on Vulkan *(done)*
 
-Surface programs (`shader="..."`, `shader_file=`, `jolteon_shader`) run on the CPU and on Metal. The Vulkan backend ignores them: `shader_ops` is bound for every Metal kernel, but `crates/jolteon-gpu/src/vulkan/` and `vulkan/ray_query.slang` never read it. On Windows and Linux, materials that use a surface program render without it.
+Surface programs (`shader="..."`, `shader_file=`, `jolteon_shader`) run on the CPU, Metal and Vulkan (`vulkan/compile.py` compiles `shade_program` and the `shader_ops` buffer binding directly from `src/shaders.metal` into the embedded SPIR-V kernels, and `crates/jolteon-gpu/src/lib.rs` uploads `shader_ops` on both backends).
 
-- Upload `shader_ops` in the Vulkan backend and port `shade_program` from `shaders.metal` to Slang.
-- **Done when** `examples/programmable_glass.jolt` matches between `--backend metal` and `--backend vulkan` under `--strict`, and a Vulkan test covers a surface program.
+- Verified on Tesla T4 Vulkan (driver 580.82.07, `VK_KHR_ray_query`) vs Apple M1 Metal:
+  - `examples/programmable_glass.jolt` passes `--strict` on both `--backend metal` and `--backend vulkan` (`mean_L1 = 0.000351`, `99.98%` of RGB channels within ±1/255, identical object dominant colors and luminance percentiles).
+  - `gpu_surface_program_matches_cpu_veined_ceramic` verifies `examples/veined_ceramic.surface` and UV/metallic/emission programs on both `kernel_pathtrace` and `kernel_realtime` (`alb_px_L1 = 0.00000` vs CPU on both Metal and Vulkan).
+  - Updated the Vulkan device descriptor-limit check in `crates/jolteon-gpu/src/vulkan/mod.rs` from 18 to 21 storage buffers (22 per-stage resources) to match `kernel_pathtrace`.
 
 ## 2. Cycles parity corpus
 

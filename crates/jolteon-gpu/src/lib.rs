@@ -437,18 +437,31 @@ mod imp {
         pub tex_descs: Buffer,
         pub tex_pixels: Buffer,
         pub lights: Buffer,
+        pub decals: Buffer,
         pub env_header: Buffer,
         pub env_pixels: Buffer,
         pub env_row_cdf: Buffer,
         pub env_cond_cdf: Buffer,
         pub root_node: u32,
         pub num_lights: u32,
+        pub num_decals: u32,
         pub has_transmissive: bool,
         pub has_alpha_mask: bool,
         pub has_area_lights: bool,
+        pub has_collimated: bool,
+        pub has_surface_detail: bool,
     }
 
     impl GpuUploadedScene {
+        #[inline]
+        fn scene_opts_bits(&self, write_rr_aovs: bool) -> u32 {
+            u32::from(self.has_transmissive)
+                | (u32::from(self.has_alpha_mask) << 1)
+                | (u32::from(self.has_area_lights) << 2)
+                | (u32::from(self.has_collimated) << 3)
+                | (u32::from(self.has_surface_detail) << 4)
+                | (u32::from(write_rr_aovs) << 5)
+        }
         /// Upload geometry via 2-level BLAS/TLAS instancing and compact indexed vertex attributes
         /// directly from `Scene` without building a CPU `SceneBvh`.
         pub fn upload_scene(
@@ -509,6 +522,7 @@ mod imp {
                         let materials = ctx.device.new_buffer_from_slice(&meta.materials)?;
                         let shader_ops = ctx.device.new_buffer_from_slice(&meta.shader_ops)?;
                         let lights = ctx.device.new_buffer_from_slice(&meta.lights)?;
+                        let decals = ctx.device.new_buffer_from_slice(&meta.decals)?;
                         let env_header = ctx.device.new_buffer_from_slice(&[meta.env_header])?;
                         let env_pixels = ctx.device.new_buffer_from_slice(&meta.env_pixels)?;
                         let env_row_cdf = ctx.device.new_buffer_from_slice(&meta.env_row_cdf)?;
@@ -520,6 +534,8 @@ mod imp {
                             tex_descs,
                             tex_pixels,
                             lights,
+                            decals,
+                            meta.num_decals,
                             env_header,
                             env_pixels,
                             env_row_cdf,
@@ -527,6 +543,8 @@ mod imp {
                             meta.has_transmissive,
                             meta.has_alpha_mask,
                             meta.has_area_lights,
+                            meta.has_collimated,
+                            meta.has_surface_detail,
                         ))
                     },
                 )?;
@@ -537,6 +555,8 @@ mod imp {
                     tex_descs,
                     tex_pixels,
                     lights,
+                    decals,
+                    num_decals,
                     env_header,
                     env_pixels,
                     env_row_cdf,
@@ -544,6 +564,8 @@ mod imp {
                     has_transmissive,
                     has_alpha_mask,
                     has_area_lights,
+                    has_collimated,
+                    has_surface_detail,
                 ) = rest;
                 Ok(Self {
                     accel,
@@ -556,15 +578,19 @@ mod imp {
                     tex_descs,
                     tex_pixels,
                     lights,
+                    decals,
                     env_header,
                     env_pixels,
                     env_row_cdf,
                     env_cond_cdf,
                     root_node: 0,
                     num_lights: scene.lights.len() as u32,
+                    num_decals,
                     has_transmissive,
                     has_alpha_mask,
                     has_area_lights,
+                    has_collimated,
+                    has_surface_detail,
                 })
             }
 
@@ -629,6 +655,7 @@ mod imp {
             let tex_descs = ctx.device.new_buffer_from_slice(&packed.tex_descs)?;
             let tex_pixels = ctx.device.new_buffer_from_slice(&packed.tex_pixels)?;
             let lights = ctx.device.new_buffer_from_slice(&packed.lights)?;
+            let decals = ctx.device.new_buffer_from_slice(&packed.decals)?;
             let env_header = ctx.device.new_buffer_from_slice(&[packed.env_header])?;
             let env_pixels = ctx.device.new_buffer_from_slice(&packed.env_pixels)?;
             let env_row_cdf = ctx.device.new_buffer_from_slice(&packed.env_row_cdf)?;
@@ -644,15 +671,19 @@ mod imp {
                 tex_descs,
                 tex_pixels,
                 lights,
+                decals,
                 env_header,
                 env_pixels,
                 env_row_cdf,
                 env_cond_cdf,
                 root_node: 0,
                 num_lights: scene.lights.len() as u32,
+                num_decals: packed.num_decals,
                 has_transmissive: packed.has_transmissive,
                 has_alpha_mask: packed.has_alpha_mask,
                 has_area_lights: packed.has_area_lights,
+                has_collimated: packed.has_collimated,
+                has_surface_detail: packed.has_surface_detail,
             })
         }
     }
@@ -691,6 +722,81 @@ mod imp {
                     true,
                 )?,
             })
+        }
+    }
+
+    struct GpuRrBuffers {
+        pixel_count: usize,
+        rr_diff_a: Buffer,
+        rr_diff_b: Buffer,
+        rr_spec_a: Buffer,
+        rr_spec_b: Buffer,
+        rr_diff_alb: Buffer,
+        rr_spec_alb: Buffer,
+        rr_wpos: Buffer,
+        rr_emit: Buffer,
+        sharc_buf: Buffer,
+    }
+
+    /// Controls CPU readback and post-processing work performed after GPU rendering.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum GpuReadbackMode {
+        /// Unpack all AOV buffers (`albedo`, `normal`, `depth`, etc.) and run post-FX + audit.
+        Full,
+        /// Unpack only beauty/alpha, run post-FX immediately, and skip unused AOV buffers.
+        RgbaOnly,
+        /// Unpack only beauty/alpha and defer bloom + tonemap to the caller (e.g. a background
+        /// thread running concurrently with the next GPU frame).
+        DeferredPostFx,
+    }
+
+    /// Reusable per-resolution GPU scratch buffers for zero-allocation multi-frame path tracing.
+    #[derive(Default)]
+    pub struct GpuPathScratch {
+        pixel_count: usize,
+        out_buf: Option<Buffer>,
+        fp_buf: Option<Buffer>,
+        dummy_buf: Option<Buffer>,
+        rr: Option<GpuRrBuffers>,
+    }
+
+    impl GpuPathScratch {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        fn ensure(&mut self, ctx: &GpuContext, n: usize, need_rr: bool) -> Result<(), String> {
+            if self.out_buf.is_none() || self.pixel_count != n {
+                self.out_buf = Some(ctx.device.new_readback_buffer(n * std::mem::size_of::<GpuPixelOut>())?);
+                self.pixel_count = n;
+            }
+            if self.fp_buf.is_none() {
+                self.fp_buf = Some(ctx.device.new_buffer_empty(std::mem::size_of::<GpuFrameParams>())?);
+            }
+            if self.dummy_buf.is_none() {
+                self.dummy_buf = Some(ctx.device.new_buffer_empty(64)?);
+            }
+            if need_rr {
+                let realloc_rr = self.rr.as_ref().is_none_or(|r| r.pixel_count != n);
+                if realloc_rr {
+                    self.rr = Some(GpuRrBuffers {
+                        pixel_count: n,
+                        rr_diff_a: ctx.device.new_buffer_empty(n * 8)?,
+                        rr_diff_b: ctx.device.new_buffer_empty(n * 8)?,
+                        rr_spec_a: ctx.device.new_buffer_empty(n * 8)?,
+                        rr_spec_b: ctx.device.new_buffer_empty(n * 8)?,
+                        rr_diff_alb: ctx.device.new_buffer_empty(n * 8)?,
+                        rr_spec_alb: ctx.device.new_buffer_empty(n * 8)?,
+                        rr_wpos: ctx.device.new_buffer_empty(n * 16)?,
+                        rr_emit: ctx.device.new_buffer_empty(n * 8)?,
+                        sharc_buf: ctx.device.new_buffer_empty(SHARC_SLOTS * 8)?,
+                    });
+                }
+                if let Some(ref mut rr) = self.rr {
+                    rr.sharc_buf.as_mut_slice::<u64>(SHARC_SLOTS).fill(0);
+                }
+            }
+            Ok(())
         }
     }
 
@@ -846,6 +952,65 @@ mod imp {
         }
     }
 
+    /// Fast beauty-only unpack for PNG-only batch renders (`skip_audit && !need_aovs`): skips allocating
+    /// unused AOV arrays (albedo/normal/depth/roughness/variance/bypass) and quantile sorting.
+    fn unpack_gpu_beauty_only(raw: &[GpuPixelOut], width: u32, height: u32, transparent_bg: bool) -> (Vec<Vec3>, Vec<f32>, Vec<u32>) {
+        let w = width as usize;
+        let h = height as usize;
+        let n = w * h;
+        let mut beauty = vec![Vec3::ZERO; n];
+        let mut alpha = vec![1.0f32; n];
+        let mut obj_id = if transparent_bg { vec![0u32; n] } else { Vec::new() };
+        let b_ptr = beauty.as_mut_ptr() as usize;
+        let a_ptr = alpha.as_mut_ptr() as usize;
+        let o_ptr = obj_id.as_mut_ptr() as usize;
+        parallel_for_chunks(h, |y| {
+            let row_off = y * w;
+            // SAFETY: Each row `y` writes exclusively to `[y*w .. (y+1)*w)`.
+            unsafe {
+                let b_row = std::slice::from_raw_parts_mut((b_ptr as *mut Vec3).add(row_off), w);
+                let a_row = std::slice::from_raw_parts_mut((a_ptr as *mut f32).add(row_off), w);
+                if transparent_bg {
+                    let o_row = std::slice::from_raw_parts_mut((o_ptr as *mut u32).add(row_off), w);
+                    for x in 0..w {
+                        let p = &raw[row_off + x];
+                        b_row[x] = Vec3::new(p.beauty_alpha[0], p.beauty_alpha[1], p.beauty_alpha[2]);
+                        a_row[x] = p.beauty_alpha[3];
+                        o_row[x] = p.meta[1].to_bits();
+                    }
+                } else {
+                    for x in 0..w {
+                        let p = &raw[row_off + x];
+                        b_row[x] = Vec3::new(p.beauty_alpha[0], p.beauty_alpha[1], p.beauty_alpha[2]);
+                        a_row[x] = p.beauty_alpha[3];
+                    }
+                }
+            }
+        });
+        (beauty, alpha, obj_id)
+    }
+
+    fn resolve_beauty_slices_to_rgba8(
+        beauty: &[Vec3],
+        alpha: &[f32],
+        obj_id: &[u32],
+        width: u32,
+        height: u32,
+        cfg: &RenderConfig,
+    ) -> Vec<u8> {
+        postfx::resolve_slices_to_rgba8(
+            beauty,
+            alpha,
+            obj_id,
+            width,
+            height,
+            cfg.tonemap,
+            cfg.exposure_ev,
+            cfg.auto_exposure,
+            cfg.transparent_bg,
+        )
+    }
+
     fn unpack_gpu_pixels(raw: &[GpuPixelOut], buf: &mut RenderBuffers, width: u32, height: u32, num_lights: usize) {
         let w = width as usize;
         let h = height as usize;
@@ -941,7 +1106,9 @@ mod imp {
     fn cameras_match(a: &Camera, b: &Camera) -> bool {
         (a.pos - b.pos).len_sq() < 1e-8
             && (a.target - b.target).len_sq() < 1e-8
+            && (a.up - b.up).len_sq() < 1e-8
             && (a.fov_y_deg - b.fov_y_deg).abs() < 1e-4
+            && a.distortion == b.distortion
     }
 
     /// Render a path-traced, fast, or realtime frame on the selected native GPU.
@@ -950,8 +1117,6 @@ mod imp {
         scene: &Scene,
         cfg: &RenderConfig,
     ) -> Result<RenderOutput, String> {
-        let pixel_count = pixel_count(cfg.width, cfg.height)?;
-        let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
         let t0 = Instant::now();
         let baked_env = BakedEnv::build(&scene.env);
         let t_env = t0.elapsed().as_secs_f64() * 1000.0;
@@ -964,6 +1129,51 @@ mod imp {
             cfg.lod_level,
         )?;
         let t_upload = t_up0.elapsed().as_secs_f64() * 1000.0;
+        let mut scratch = GpuPathScratch::new();
+        render_uploaded_scene_gpu_inner(ctx, &gpu_scene, scene, cfg, &mut scratch, GpuReadbackMode::Full, t0, t_env, t_upload)
+    }
+
+    /// Render a path-traced, fast, or realtime frame against an already-uploaded GPU scene.
+    /// Avoids rebuilding BLAS/TLAS and re-uploading geometry, textures, and environment maps
+    /// across camera trajectory frames or repeated renders of the same scene.
+    pub fn render_uploaded_scene_gpu(
+        ctx: &GpuContext,
+        gpu_scene: &GpuUploadedScene,
+        scene: &Scene,
+        cfg: &RenderConfig,
+    ) -> Result<RenderOutput, String> {
+        let t0 = Instant::now();
+        let mut scratch = GpuPathScratch::new();
+        render_uploaded_scene_gpu_inner(ctx, gpu_scene, scene, cfg, &mut scratch, GpuReadbackMode::Full, t0, 0.0, 0.0)
+    }
+
+    /// Render against an already-uploaded GPU scene reusing `scratch` GPU buffers across frames.
+    pub fn render_uploaded_scene_gpu_with_scratch(
+        ctx: &GpuContext,
+        gpu_scene: &GpuUploadedScene,
+        scene: &Scene,
+        cfg: &RenderConfig,
+        scratch: &mut GpuPathScratch,
+        mode: GpuReadbackMode,
+    ) -> Result<RenderOutput, String> {
+        let t0 = Instant::now();
+        render_uploaded_scene_gpu_inner(ctx, gpu_scene, scene, cfg, scratch, mode, t0, 0.0, 0.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_uploaded_scene_gpu_inner(
+        ctx: &GpuContext,
+        gpu_scene: &GpuUploadedScene,
+        scene: &Scene,
+        cfg: &RenderConfig,
+        scratch: &mut GpuPathScratch,
+        mode: GpuReadbackMode,
+        t0: Instant,
+        t_env: f64,
+        t_upload: f64,
+    ) -> Result<RenderOutput, String> {
+        let pixel_count = pixel_count(cfg.width, cfg.height)?;
+        let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
         let t_kern0 = Instant::now();
 
         let mut gpu_rr_applied = false;
@@ -974,26 +1184,32 @@ mod imp {
                 let n = pixel_count;
                 let w = cfg.width as usize;
                 let h = cfg.height as usize;
-                let out_buf = ctx.device.new_readback_buffer(n * std::mem::size_of::<GpuPixelOut>())?;
-                let rr_diff_a = ctx.device.new_buffer_empty(n * 8)?;
-                let rr_diff_b = ctx.device.new_buffer_empty(n * 8)?;
-                let rr_spec_a = ctx.device.new_buffer_empty(n * 8)?;
-                let rr_spec_b = ctx.device.new_buffer_empty(n * 8)?;
-                let rr_diff_alb = ctx.device.new_buffer_empty(n * 8)?;
-                let rr_spec_alb = ctx.device.new_buffer_empty(n * 8)?;
-                let rr_wpos = ctx.device.new_buffer_empty(n * 16)?;
-                let rr_emit = ctx.device.new_buffer_empty(n * 8)?;
-                let mut sharc_buf = ctx.device.new_buffer_empty(SHARC_SLOTS * 8)?;
-                sharc_buf.as_mut_slice::<u64>(SHARC_SLOTS).fill(0);
+
+                let dump_aov_dir = std::env::var("JOLTEON_DUMP_AOV")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from);
+                let total_spp = cfg.spp.max(1);
+                let gpu_load = std::env::var("JOLTEON_GPU_LOAD")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .map(|v| v.clamp(0.1, 1.0))
+                    .unwrap_or(1.0);
+                let max_chunk_spp: u32 = if gpu_load < 0.99 { 64 } else { 128 };
+                let multi_pass = total_spp > max_chunk_spp;
+                let need_rr = (!multi_pass && cfg.denoise != DenoiseMode::Off) || dump_aov_dir.is_some();
+                scratch.ensure(ctx, n, need_rr)?;
+
+                let out_buf = scratch.out_buf.as_ref().expect("out_buf ensured");
+                let fp_buf = scratch.fp_buf.as_mut().expect("fp_buf ensured");
+                let dummy = scratch.dummy_buf.as_ref().expect("dummy_buf ensured");
 
                 let mut fp = build_frame_params(
                     &scene.camera,
                     cfg,
-                    gpu_scene.root_node,
+                    gpu_scene.num_decals,
                     gpu_scene.num_lights,
-                    gpu_scene.has_transmissive,
-                    gpu_scene.has_alpha_mask,
-                    gpu_scene.has_area_lights,
+                    gpu_scene.scene_opts_bits(need_rr),
                     0,
                     (0.0, 0.0),
                     None,
@@ -1004,8 +1220,27 @@ mod imp {
                     fp.dims_spp_bounces[3] = s.max_bounces;
                     fp.path_clamp = [s.direct_clamp, s.indirect_clamp, 1.0, fp.path_clamp[3]];
                 }
-                let fp_buf = ctx.device.new_buffer_from_slice(&[fp])?;
-                let pt_args: [Arg<'_>; 22] = [
+                fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
+                let fp_buf: &Buffer = fp_buf;
+
+                let (rr_diff_a, rr_diff_b, rr_spec_a, rr_spec_b, rr_diff_alb, rr_spec_alb, rr_wpos, rr_emit, sharc_buf) =
+                    if let Some(ref rr) = scratch.rr {
+                        (
+                            &rr.rr_diff_a,
+                            &rr.rr_diff_b,
+                            &rr.rr_spec_a,
+                            &rr.rr_spec_b,
+                            &rr.rr_diff_alb,
+                            &rr.rr_spec_alb,
+                            &rr.rr_wpos,
+                            &rr.rr_emit,
+                            &rr.sharc_buf,
+                        )
+                    } else {
+                        (dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy)
+                    };
+
+                let pt_args: [Arg<'_>; 23] = [
                     Arg::Accel(&gpu_scene.accel),
                     Arg::Buffer(&gpu_scene.verts),
                     Arg::Buffer(&gpu_scene.tri_indices),
@@ -1019,21 +1254,17 @@ mod imp {
                     Arg::Buffer(&gpu_scene.env_pixels),
                     Arg::Buffer(&gpu_scene.env_row_cdf),
                     Arg::Buffer(&gpu_scene.env_cond_cdf),
-                    Arg::Buffer(&fp_buf),
-                    Arg::Buffer(&out_buf),
-                    Arg::Buffer(&rr_diff_a),
-                    Arg::Buffer(&rr_spec_a),
-                    Arg::Buffer(&rr_diff_alb),
-                    Arg::Buffer(&rr_spec_alb),
-                    Arg::Buffer(&rr_wpos),
-                    Arg::Buffer(&rr_emit),
+                    Arg::Buffer(fp_buf),
+                    Arg::Buffer(out_buf),
+                    Arg::Buffer(rr_diff_a),
+                    Arg::Buffer(rr_spec_a),
+                    Arg::Buffer(rr_diff_alb),
+                    Arg::Buffer(rr_spec_alb),
+                    Arg::Buffer(rr_wpos),
+                    Arg::Buffer(rr_emit),
                     Arg::Buffer(&gpu_scene.shader_ops),
+                    Arg::Buffer(&gpu_scene.decals),
                 ];
-
-                let dump_aov_dir = std::env::var("JOLTEON_DUMP_AOV")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(std::path::PathBuf::from);
 
                 let dump_raw_aovs = |dir: &std::path::Path| -> Result<(), String> {
                     std::fs::create_dir_all(dir)
@@ -1042,13 +1273,13 @@ mod imp {
                         std::fs::write(dir.join(name), buf.as_slice::<u8>(bytes))
                             .map_err(|e| format!("write {name}: {e}"))
                     };
-                    write_buf("pixel_out.f32", &out_buf, n * std::mem::size_of::<GpuPixelOut>())?;
-                    write_buf("rr_diff.f16", &rr_diff_a, n * 8)?;
-                    write_buf("rr_spec.f16", &rr_spec_a, n * 8)?;
-                    write_buf("rr_diff_alb.f16", &rr_diff_alb, n * 8)?;
-                    write_buf("rr_spec_alb.f16", &rr_spec_alb, n * 8)?;
-                    write_buf("rr_wpos.f32", &rr_wpos, n * 16)?;
-                    write_buf("rr_emit.f16", &rr_emit, n * 8)?;
+                    write_buf("pixel_out.f32", out_buf, n * std::mem::size_of::<GpuPixelOut>())?;
+                    write_buf("rr_diff.f16", rr_diff_a, n * 8)?;
+                    write_buf("rr_spec.f16", rr_spec_a, n * 8)?;
+                    write_buf("rr_diff_alb.f16", rr_diff_alb, n * 8)?;
+                    write_buf("rr_spec_alb.f16", rr_spec_alb, n * 8)?;
+                    write_buf("rr_wpos.f32", rr_wpos, n * 16)?;
+                    write_buf("rr_emit.f16", rr_emit, n * 8)?;
                     let meta = format!(
                         "{{\"width\":{},\"height\":{},\"spp\":{},\"seed\":{},\"exposure_ev\":{},\"max_bounces\":{},\"denoise\":\"{:?}\"}}\n",
                         cfg.width, cfg.height, cfg.spp, cfg.seed, cfg.exposure_ev, cfg.max_bounces, cfg.denoise
@@ -1059,18 +1290,94 @@ mod imp {
                 };
 
                 let pso_pt = ctx.pso_pathtrace()?;
-                // Limit work per command buffer for high-sample stills. Each pixel
-                // keeps its full sample sequence and the denoiser sees the complete frame.
-                let rows = (500_000 / w.max(1) / cfg.spp.max(1) as usize).clamp(1, h);
-                let tiled = rows < h && cfg.spp > 128;
+
+                if multi_pass {
+                    let mut acc_beauty: Vec<[f32; 4]> = vec![[0.0; 4]; n];
+                    let mut acc_var: Vec<f32> = vec![0.0; n];
+                    let mut acc_sh: Vec<f32> = vec![0.0; n];
+                    let mut first_meta: Vec<GpuPixelOut> = Vec::new();
+                    let mut remaining = total_spp;
+                    let mut pass_idx = 0u32;
+                    let mut total_w = 0.0f32;
+                    while remaining > 0 {
+                        let chunk = remaining.min(max_chunk_spp);
+                        let rows = (1_200_000 / w.max(1) / chunk as usize).clamp(1, h);
+                        let rows = if gpu_load < 0.99 { rows.min(64) } else { rows };
+                        let mut pass_fp = fp;
+                        pass_fp.dims_spp_bounces[2] = chunk;
+                        pass_fp.flags_seed[2] = cfg.seed.wrapping_add(pass_idx.wrapping_mul(0x9E37_79B9));
+                        for y in (0..h).step_by(rows) {
+                            let t_tile = Instant::now();
+                            let mut tile = pass_fp;
+                            tile.flags_seed[3] = y as u32;
+                            let uniforms = ctx.device.new_buffer_from_slice(&[tile])?;
+                            let mut args = pt_args;
+                            args[13] = Arg::Buffer(&uniforms);
+                            ctx.queue.dispatch_2d_args_sync(pso_pt, &args, w, rows.min(h - y))?;
+                            if gpu_load < 0.99 {
+                                let busy = t_tile.elapsed();
+                                let rest_secs = busy.as_secs_f64() * ((1.0 / gpu_load as f64) - 1.0);
+                                if rest_secs > 0.001 {
+                                    std::thread::sleep(std::time::Duration::from_secs_f64(rest_secs.min(0.4)));
+                                }
+                            }
+                        }
+                        let slice = out_buf.as_slice::<GpuPixelOut>(n);
+                        if pass_idx == 0 {
+                            first_meta = slice.to_vec();
+                        }
+                        let w_c = chunk as f32;
+                        for i in 0..n {
+                            let b = slice[i].beauty_alpha;
+                            acc_beauty[i][0] += b[0] * w_c;
+                            acc_beauty[i][1] += b[1] * w_c;
+                            acc_beauty[i][2] += b[2] * w_c;
+                            acc_beauty[i][3] += b[3] * w_c;
+                            acc_var[i] += slice[i].meta[0] * w_c;
+                            acc_sh[i] += slice[i].meta[3] * w_c;
+                            if slice[i].meta[2].to_bits() != 0 {
+                                first_meta[i].meta[2] = slice[i].meta[2];
+                            }
+                        }
+                        total_w += w_c;
+                        remaining -= chunk;
+                        pass_idx += 1;
+                    }
+                    let inv_w = 1.0 / total_w.max(1.0);
+                    let pass_scale = 1.0 / (pass_idx.max(1) as f32);
+                    for i in 0..n {
+                        first_meta[i].beauty_alpha = [
+                            acc_beauty[i][0] * inv_w,
+                            acc_beauty[i][1] * inv_w,
+                            acc_beauty[i][2] * inv_w,
+                            acc_beauty[i][3] * inv_w,
+                        ];
+                        first_meta[i].meta[0] = acc_var[i] * inv_w * pass_scale;
+                        first_meta[i].meta[3] = acc_sh[i] * inv_w;
+                    }
+                    let mut rb = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
+                    unpack_gpu_pixels(&first_meta, &mut rb, cfg.width, cfg.height, scene.lights.len());
+                    rb
+                } else {
+                let safe_rows = (1_200_000 / w.max(1) / total_spp as usize).clamp(1, h);
+                let rows = if gpu_load < 0.99 { safe_rows.min(64) } else { safe_rows };
+                let tiled = (rows < h && total_spp > 128) || (gpu_load < 0.99 && rows < h);
                 if tiled {
                     for y in (0..h).step_by(rows) {
+                        let t_tile = Instant::now();
                         let mut tile = fp;
                         tile.flags_seed[3] = y as u32;
                         let uniforms = ctx.device.new_buffer_from_slice(&[tile])?;
                         let mut args = pt_args;
                         args[13] = Arg::Buffer(&uniforms);
                         ctx.queue.dispatch_2d_args_sync(pso_pt, &args, w, rows.min(h - y))?;
+                        if gpu_load < 0.99 && y + rows < h {
+                            let busy = t_tile.elapsed();
+                            let rest_secs = busy.as_secs_f64() * ((1.0 / gpu_load as f64) - 1.0);
+                            if rest_secs > 0.001 {
+                                std::thread::sleep(std::time::Duration::from_secs_f64(rest_secs.min(0.4)));
+                            }
+                        }
                     }
                 }
                 if cfg.denoise.is_oidn3() {
@@ -1136,66 +1443,66 @@ mod imp {
 
                     let pre_args: [Arg<'_>; 8] = [
                         Arg::Buffer(&np1),
-                        Arg::Buffer(&sharc_buf),
-                        Arg::Buffer(&out_buf),
-                        Arg::Buffer(&rr_diff_a),
-                        Arg::Buffer(&rr_spec_a),
-                        Arg::Buffer(&rr_wpos),
-                        Arg::Buffer(&rr_diff_b),
-                        Arg::Buffer(&rr_spec_b),
+                        Arg::Buffer(sharc_buf),
+                        Arg::Buffer(out_buf),
+                        Arg::Buffer(rr_diff_a),
+                        Arg::Buffer(rr_spec_a),
+                        Arg::Buffer(rr_wpos),
+                        Arg::Buffer(rr_diff_b),
+                        Arg::Buffer(rr_spec_b),
                     ];
                     let d1_args: [Arg<'_>; 5] = [
                         Arg::Buffer(&np1),
                         Arg::Buffer(&ctx.rr_weights),
-                        Arg::Buffer(&out_buf),
-                        Arg::Buffer(&rr_diff_b),
-                        Arg::Buffer(&rr_diff_a),
+                        Arg::Buffer(out_buf),
+                        Arg::Buffer(rr_diff_b),
+                        Arg::Buffer(rr_diff_a),
                     ];
                     let d2_args: [Arg<'_>; 5] = [
                         Arg::Buffer(&np2),
                         Arg::Buffer(&ctx.rr_weights),
-                        Arg::Buffer(&out_buf),
-                        Arg::Buffer(&rr_diff_a),
-                        Arg::Buffer(&rr_diff_b),
+                        Arg::Buffer(out_buf),
+                        Arg::Buffer(rr_diff_a),
+                        Arg::Buffer(rr_diff_b),
                     ];
                     let d4_args: [Arg<'_>; 5] = [
                         Arg::Buffer(&np4),
                         Arg::Buffer(&ctx.rr_weights),
-                        Arg::Buffer(&out_buf),
-                        Arg::Buffer(&rr_diff_b),
-                        Arg::Buffer(&rr_diff_a),
+                        Arg::Buffer(out_buf),
+                        Arg::Buffer(rr_diff_b),
+                        Arg::Buffer(rr_diff_a),
                     ];
                     let s1_args: [Arg<'_>; 5] = [
                         Arg::Buffer(&np1),
                         Arg::Buffer(&ctx.rr_weights),
-                        Arg::Buffer(&out_buf),
-                        Arg::Buffer(&rr_spec_b),
-                        Arg::Buffer(&rr_spec_a),
+                        Arg::Buffer(out_buf),
+                        Arg::Buffer(rr_spec_b),
+                        Arg::Buffer(rr_spec_a),
                     ];
                     let s2_args: [Arg<'_>; 5] = [
                         Arg::Buffer(&np2),
                         Arg::Buffer(&ctx.rr_weights),
-                        Arg::Buffer(&out_buf),
-                        Arg::Buffer(&rr_spec_a),
-                        Arg::Buffer(&rr_spec_b),
+                        Arg::Buffer(out_buf),
+                        Arg::Buffer(rr_spec_a),
+                        Arg::Buffer(rr_spec_b),
                     ];
                     let rem_args: [Arg<'_>; 7] = [
                         Arg::Buffer(&np1),
-                        Arg::Buffer(&rr_diff_a),
-                        Arg::Buffer(&rr_spec_b),
-                        Arg::Buffer(&rr_diff_alb),
-                        Arg::Buffer(&rr_spec_alb),
-                        Arg::Buffer(&rr_emit),
-                        Arg::Buffer(&out_buf),
+                        Arg::Buffer(rr_diff_a),
+                        Arg::Buffer(rr_spec_b),
+                        Arg::Buffer(rr_diff_alb),
+                        Arg::Buffer(rr_spec_alb),
+                        Arg::Buffer(rr_emit),
+                        Arg::Buffer(out_buf),
                     ];
                     let fast_rem_args: [Arg<'_>; 7] = [
                         Arg::Buffer(&np1),
-                        Arg::Buffer(&rr_diff_a),
-                        Arg::Buffer(&rr_spec_a),
-                        Arg::Buffer(&rr_diff_alb),
-                        Arg::Buffer(&rr_spec_alb),
-                        Arg::Buffer(&rr_emit),
-                        Arg::Buffer(&out_buf),
+                        Arg::Buffer(rr_diff_a),
+                        Arg::Buffer(rr_spec_a),
+                        Arg::Buffer(rr_diff_alb),
+                        Arg::Buffer(rr_spec_alb),
+                        Arg::Buffer(rr_emit),
+                        Arg::Buffer(out_buf),
                     ];
 
                     if tiled || dump_aov_dir.is_some() {
@@ -1257,9 +1564,73 @@ mod imp {
                     }
                 }
 
+                // Fast PNG-only path when AOVs & audit are not needed: avoids allocating & copying
+                // 6 unused full-frame AOV vectors and quantile variance sorting.
+                if mode != GpuReadbackMode::Full && cfg.skip_audit && (cfg.denoise == DenoiseMode::Off || gpu_rr_applied) {
+                    let (mut beauty, alpha, obj_id) =
+                        unpack_gpu_beauty_only(out_buf.as_slice::<GpuPixelOut>(n), cfg.width, cfg.height, cfg.transparent_bg);
+                    let t_kern = t_kern0.elapsed().as_secs_f64() * 1000.0;
+                    if mode == GpuReadbackMode::DeferredPostFx {
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        if prof {
+                            eprintln!(
+                                "PROFILE[gpu]: env={t_env:.1}ms upload={t_upload:.1}ms kern+unpack={t_kern:.1}ms postfx=deferred audit=0.0ms total={elapsed_ms:.1}ms"
+                            );
+                        }
+                        let audit = oracle::RenderAudit::skipped(elapsed_ms);
+                        let mut summary = audit.format_summary(scene, cfg);
+                        let suffix = if gpu_rr_applied { "+rr" } else { "" };
+                        let backend_tag = format!(" {BACKEND_NAME}({}{suffix}):", ctx.device_name());
+                        summary = summary.replacen(" cpu:", &backend_tag, 1);
+                        let mut slim_buf = RenderBuffers::new(0, 0, 0);
+                        slim_buf.width = cfg.width;
+                        slim_buf.height = cfg.height;
+                        slim_buf.beauty = beauty;
+                        slim_buf.alpha = alpha;
+                        slim_buf.obj_id = obj_id;
+                        return Ok(RenderOutput {
+                            buffers: slim_buf,
+                            rgba8: Vec::new(),
+                            audit,
+                            summary,
+                        });
+                    }
+                    let t_post0 = Instant::now();
+                    if cfg.bloom_strength > 1e-4 || cfg.lens_dispersion > 1e-4 {
+                        postfx::apply_optical_glare_and_dispersion(
+                            &mut beauty,
+                            w,
+                            h,
+                            cfg.bloom_strength,
+                            cfg.lens_dirt,
+                            cfg.lens_dispersion,
+                        );
+                    }
+                    let rgba8 = resolve_beauty_slices_to_rgba8(&beauty, &alpha, &obj_id, cfg.width, cfg.height, cfg);
+                    let t_post = t_post0.elapsed().as_secs_f64() * 1000.0;
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if prof {
+                        eprintln!(
+                            "PROFILE[gpu]: env={t_env:.1}ms upload={t_upload:.1}ms kern+unpack={t_kern:.1}ms postfx={t_post:.1}ms audit=0.0ms total={elapsed_ms:.1}ms"
+                        );
+                    }
+                    let audit = oracle::RenderAudit::skipped(elapsed_ms);
+                    let mut summary = audit.format_summary(scene, cfg);
+                    let suffix = if gpu_rr_applied { "+rr" } else { "" };
+                    let backend_tag = format!(" {BACKEND_NAME}({}{suffix}):", ctx.device_name());
+                    summary = summary.replacen(" cpu:", &backend_tag, 1);
+                    return Ok(RenderOutput {
+                        buffers: RenderBuffers::new(0, 0, 0),
+                        rgba8,
+                        audit,
+                        summary,
+                    });
+                }
+
                 let mut rb = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
                 unpack_gpu_pixels(out_buf.as_slice::<GpuPixelOut>(n), &mut rb, cfg.width, cfg.height, scene.lights.len());
                 rb
+                }
             }
             RenderEngineKind::Realtime | RenderEngineKind::Fast => {
                 let min_scale = if cfg.engine == RenderEngineKind::Realtime
@@ -1329,9 +1700,7 @@ mod imp {
                                 &rt_cfg,
                                 gpu_scene.root_node,
                                 gpu_scene.num_lights,
-                                gpu_scene.has_transmissive,
-                                gpu_scene.has_alpha_mask,
-                                gpu_scene.has_area_lights,
+                                gpu_scene.scene_opts_bits(false),
                                 f,
                                 jit,
                                 Some(&scene.camera),
@@ -1453,7 +1822,7 @@ mod imp {
                         };
                         let fp = build_frame_params(
                             &scene.camera, &rt_cfg, gpu_scene.root_node, gpu_scene.num_lights,
-                            gpu_scene.has_transmissive, gpu_scene.has_alpha_mask, gpu_scene.has_area_lights,
+                            gpu_scene.scene_opts_bits(false),
                             f, jit, Some(&scene.camera), 0.0, true,
                         );
                         sess.fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
@@ -1579,12 +1948,16 @@ mod imp {
                     )?;
                     let sr_rgba8 = sess.rgba8_buf.as_slice::<u8>((cfg.width * cfg.height * 4) as usize).to_vec();
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    let mut audit_cfg = *cfg;
-                    audit_cfg.width = rw;
-                    audit_cfg.height = rh;
                     let t_aud0 = Instant::now();
-                    let audit_rgba = postfx::resolve_to_rgba8(&rb, cfg.tonemap, cfg.exposure_ev, cfg.auto_exposure, cfg.transparent_bg);
-                    let audit = oracle::audit_render_no_bvh(scene, &rb, &audit_rgba, &audit_cfg, elapsed_ms);
+                    let audit = if cfg.skip_audit {
+                        oracle::RenderAudit::skipped(elapsed_ms)
+                    } else {
+                        let mut audit_cfg = *cfg;
+                        audit_cfg.width = rw;
+                        audit_cfg.height = rh;
+                        let audit_rgba = postfx::resolve_to_rgba8(&rb, cfg.tonemap, cfg.exposure_ev, cfg.auto_exposure, cfg.transparent_bg);
+                        oracle::audit_render_no_bvh(scene, &rb, &audit_rgba, &audit_cfg, elapsed_ms)
+                    };
                     if prof {
                         eprintln!(
                             "PROFILE[gpu_sr]: env={t_env:.1}ms upload={t_upload:.1}ms kern+sr={:.1}ms audit={:.1}ms total={elapsed_ms:.1}ms",
@@ -1624,9 +1997,7 @@ mod imp {
                         &rt_cfg,
                         gpu_scene.root_node,
                         gpu_scene.num_lights,
-                        gpu_scene.has_transmissive,
-                        gpu_scene.has_alpha_mask,
-                        gpu_scene.has_area_lights,
+                        gpu_scene.scene_opts_bits(false),
                         f,
                         jit,
                         Some(&scene.camera),
@@ -1702,17 +2073,30 @@ mod imp {
 
         let t_kern = t_kern0.elapsed().as_secs_f64() * 1000.0;
         let t_post0 = Instant::now();
+        if cfg.engine == RenderEngineKind::Path && cfg.dark_field {
+            let denoise_atten = match cfg.denoise {
+                DenoiseMode::Atrous5x5 => 0.32,
+                DenoiseMode::Fast3x3 => 0.55,
+                DenoiseMode::Oidn3 | DenoiseMode::Oidn3Temporal => 0.25,
+                DenoiseMode::Off => 1.0,
+            };
+            buffers.noise_p95 *= denoise_atten;
+        }
         if (cfg.engine == RenderEngineKind::Path && !gpu_rr_applied && !gpu_oidn3_applied)
             || (cfg.denoise.is_oidn3() && !gpu_oidn3_applied)
         {
             postfx::denoise_atrous(&mut buffers, cfg.denoise);
         }
-        if cfg.bloom_strength > 1e-4 && cfg.engine != RenderEngineKind::Realtime {
-            postfx::apply_dual_kawase_bloom(
+        if (cfg.bloom_strength > 1e-4 || cfg.lens_dispersion > 1e-4)
+            && cfg.engine != RenderEngineKind::Realtime
+        {
+            postfx::apply_optical_glare_and_dispersion(
                 &mut buffers.beauty,
                 buffers.width as usize,
                 buffers.height as usize,
                 cfg.bloom_strength,
+                cfg.lens_dirt,
+                cfg.lens_dispersion,
             );
         }
 
@@ -1739,16 +2123,20 @@ mod imp {
         let t_post = t_post0.elapsed().as_secs_f64() * 1000.0;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_aud0 = Instant::now();
-        let mut audit_cfg = *cfg;
-        let resized_audit: Option<Vec<u8>> = if buffers.width != cfg.width || buffers.height != cfg.height {
-            audit_cfg.width = buffers.width;
-            audit_cfg.height = buffers.height;
-            Some(postfx::resolve_to_rgba8(&buffers, cfg.tonemap, cfg.exposure_ev, cfg.auto_exposure, cfg.transparent_bg))
+        let audit = if cfg.skip_audit {
+            oracle::RenderAudit::skipped(elapsed_ms)
         } else {
-            None
+            let mut audit_cfg = *cfg;
+            let resized_audit: Option<Vec<u8>> = if buffers.width != cfg.width || buffers.height != cfg.height {
+                audit_cfg.width = buffers.width;
+                audit_cfg.height = buffers.height;
+                Some(postfx::resolve_to_rgba8(&buffers, cfg.tonemap, cfg.exposure_ev, cfg.auto_exposure, cfg.transparent_bg))
+            } else {
+                None
+            };
+            let audit_slice = resized_audit.as_deref().unwrap_or(&rgba8);
+            oracle::audit_render_no_bvh(scene, &buffers, audit_slice, &audit_cfg, elapsed_ms)
         };
-        let audit_slice = resized_audit.as_deref().unwrap_or(&rgba8);
-        let audit = oracle::audit_render_no_bvh(scene, &buffers, audit_slice, &audit_cfg, elapsed_ms);
         if prof {
             eprintln!(
                 "PROFILE[gpu]: env={t_env:.1}ms upload={t_upload:.1}ms kern+unpack={t_kern:.1}ms postfx={t_post:.1}ms audit={:.1}ms total={:.1}ms",
@@ -1809,9 +2197,7 @@ mod imp {
                     &rt_cfg,
                     gpu_scene.root_node,
                     gpu_scene.num_lights,
-                    gpu_scene.has_transmissive,
-                    gpu_scene.has_alpha_mask,
-                    gpu_scene.has_area_lights,
+                    gpu_scene.scene_opts_bits(false),
                     session.frame_idx,
                     jit,
                     session.prev_cam.as_ref(),
@@ -1921,9 +2307,7 @@ mod imp {
             &rt_cfg,
             gpu_scene.root_node,
             gpu_scene.num_lights,
-            gpu_scene.has_transmissive,
-            gpu_scene.has_alpha_mask,
-            gpu_scene.has_area_lights,
+            gpu_scene.scene_opts_bits(false),
             session.frame_idx,
             jit,
             session.prev_cam.as_ref(),
@@ -2130,7 +2514,40 @@ mod imp {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum GpuReadbackMode {
+        Full,
+        RgbaOnly,
+        DeferredPostFx,
+    }
+
+    #[derive(Default)]
+    pub struct GpuPathScratch;
+    impl GpuPathScratch {
+        pub fn new() -> Self { Self }
+    }
+
     pub fn render_scene_gpu(_ctx: &GpuContext, _scene: &Scene, _cfg: &RenderConfig) -> Result<RenderOutput, String> {
+        Err("No GPU backend for this operating system".into())
+    }
+
+    pub fn render_uploaded_scene_gpu(
+        _ctx: &GpuContext,
+        _gpu_scene: &GpuUploadedScene,
+        _scene: &Scene,
+        _cfg: &RenderConfig,
+    ) -> Result<RenderOutput, String> {
+        Err("No GPU backend for this operating system".into())
+    }
+
+    pub fn render_uploaded_scene_gpu_with_scratch(
+        _ctx: &GpuContext,
+        _gpu_scene: &GpuUploadedScene,
+        _scene: &Scene,
+        _cfg: &RenderConfig,
+        _scratch: &mut GpuPathScratch,
+        _mode: GpuReadbackMode,
+    ) -> Result<RenderOutput, String> {
         Err("No GPU backend for this operating system".into())
     }
 
@@ -2146,7 +2563,9 @@ mod imp {
 }
 
 pub use imp::{
-    render_realtime_step_gpu, render_scene_gpu, GpuContext, GpuRealtimeSession, GpuUploadedScene, BACKEND_NAME,
+    render_realtime_step_gpu, render_scene_gpu, render_uploaded_scene_gpu,
+    render_uploaded_scene_gpu_with_scratch, GpuContext, GpuPathScratch, GpuReadbackMode,
+    GpuRealtimeSession, GpuUploadedScene, BACKEND_NAME,
 };
 
 #[cfg(test)]
@@ -2253,14 +2672,121 @@ mod tests {
         assert_eq!(std::mem::size_of::<Tri4SoA>(), 160);
         assert_eq!(std::mem::size_of::<upload::GpuVertex>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuInstance>(), 112);
-        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 176);
+        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 320);
+        assert_eq!(std::mem::size_of::<upload::GpuDecal>(), 96);
         assert_eq!(std::mem::size_of::<upload::GpuTexDesc>(), 16);
-        assert_eq!(std::mem::size_of::<upload::GpuLight>(), 112);
+        assert_eq!(std::mem::size_of::<upload::GpuLight>(), 128);
         assert_eq!(std::mem::size_of::<upload::GpuEnvHeader>(), 240);
-        assert_eq!(std::mem::size_of::<upload::GpuFrameParams>(), 240);
+        assert_eq!(std::mem::size_of::<upload::GpuFrameParams>(), 272);
         assert_eq!(std::mem::size_of::<upload::GpuNeuralParams>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuPostParams>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuPixelOut>(), 64);
+    }
+
+    #[test]
+    fn gpu_phases_2_to_4_parity_bevel_decal_flag_and_collimated_speckle() {
+        let Some(ctx) = test_gpu_context() else { return };
+        let mut scene = make_test_scene();
+        scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+        // Enable Phase 2-4 surface detail on the sphere
+        let sm = scene.objects[1].material_override.unwrap() as usize;
+        scene.materials[sm].detail.bevel_radius = 0.015;
+        scene.materials[sm].detail.grain_kind = jolteon_ir::GrainKind::CastStipple;
+        scene.materials[sm].detail.grain_scale = 800.0;
+        scene.materials[sm].detail.bump_amplitude = 0.0001;
+        scene.materials[sm].detail.edge_wear = 0.6;
+        scene.materials[sm].detail.wear_bias = [0.0, -0.8, 0.6];
+        scene.materials[sm].detail.scratches = 0.5;
+
+        // Add a feathered area light
+        let mut key = Light::area_rect(
+            "key",
+            Vec3::new(1.5, -2.0, 2.0),
+            Vec3::new(0.0, 0.0, 0.6),
+            1.2,
+            1.2,
+            Vec3::ONE,
+            60.0,
+        );
+        key.feather = 0.6;
+        scene.lights = vec![key];
+
+        // Add a camera-invisible negative-fill flag card right in front of the camera!
+        let flag_mi = scene.add_mesh(make_sphere("neg_flag_mesh", 0.35, 12, 8));
+        let mut p_flag = OpenPbrParams::default();
+        p_flag.base_color = [0.0, 0.0, 0.0];
+        p_flag.specular_weight = 0.0;
+        let flag_mat = scene.materials.len() as u32;
+        scene.materials.push(Material::from_pbr("flag", p_flag));
+        let mut flag_obj = SceneObject::new(99, "neg_flag", flag_mi);
+        flag_obj.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.0, -1.2, 0.6)));
+        flag_obj.material_override = Some(flag_mat);
+        flag_obj.visible_camera = false;
+        flag_obj.casts_shadow = true;
+        scene.objects.push(flag_obj);
+
+        // Add a collimated holographic quad facing -Y with laser speckle
+        let holo_mi = scene.add_mesh(make_sphere("holo_mesh", 0.16, 12, 8));
+        let mut p_holo = OpenPbrParams::default();
+        p_holo.base_color = [0.0, 0.0, 0.0];
+        p_holo.emission_color = [1.0, 0.08, 0.02];
+        p_holo.emission_luminance = 14.0;
+        p_holo.recompute_flags();
+        let mut holo_mat = Material::from_pbr("holo", p_holo);
+        holo_mat.detail.collimated_axis = [0.0, -1.0, 0.0];
+        holo_mat.detail.eyebox_cos = 18.0f32.to_radians().cos();
+        holo_mat.detail.laser_speckle = 0.75;
+        holo_mat.detail.speckle_scale = 180.0;
+        let holo_mat_id = scene.materials.len() as u32;
+        scene.materials.push(holo_mat);
+        let mut holo_obj = SceneObject::new(100, "holo_reticle", holo_mi);
+        holo_obj.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.0, -0.85, 0.65)));
+        holo_obj.material_override = Some(holo_mat_id);
+        scene.objects.push(holo_obj);
+
+        let cfg = RenderConfig {
+            width: 96,
+            height: 96,
+            engine: RenderEngineKind::Path,
+            spp: 16,
+            denoise: jolteon_ir::DenoiseMode::Off,
+            dark_field: true,
+            ..RenderConfig::default()
+        };
+
+        // On-axis (-Y) view: flag card MUST be camera-invisible (sphere still visible!), holo MUST glow red
+        scene.camera.pos = Vec3::new(0.0, -2.5, 0.65);
+        scene.camera.target = Vec3::new(0.0, 0.0, 0.65);
+        scene.camera.fov_y_deg = 38.0;
+        let on_axis = render_scene_gpu(&ctx, &scene, &cfg).unwrap();
+        assert!(!on_axis.buffers.obj_id.contains(&99), "flag card must be invisible to GPU camera rays");
+        assert!(on_axis.buffers.obj_id.contains(&scene.objects[1].id), "sphere behind flag must be visible");
+        let red_px = on_axis
+            .rgba8
+            .chunks_exact(4)
+            .filter(|px| {
+                u16::from(px[0]) > 160
+                    && u16::from(px[0]) > u16::from(px[1]) + 25
+                    && u16::from(px[0]) > u16::from(px[2]) + 40
+            })
+            .count();
+        assert!(red_px > 10, "on-axis GPU collimated hologram should emit visible red reticle (got {red_px} px)");
+
+        // Off-axis (+Z top) view: collimated hologram MUST be transparent directly to camera rays
+        scene.camera.pos = Vec3::new(0.0, -0.85, 3.2);
+        scene.camera.target = Vec3::new(0.0, -0.85, 0.65);
+        scene.camera.fov_y_deg = 38.0;
+        let off_axis = render_scene_gpu(&ctx, &scene, &cfg).unwrap();
+        let center_idx = (48 * 96 + 48) * 4;
+        let cpx = &off_axis.rgba8[center_idx..center_idx + 4];
+        assert!(
+            !(u16::from(cpx[0]) > 140 && u16::from(cpx[0]) > u16::from(cpx[1]) + 60),
+            "off-axis center pixel over collimated hologram must not emit red directly (got {cpx:?})"
+        );
+        assert!(
+            !off_axis.buffers.obj_id.contains(&100),
+            "collimated hologram must pass through without registering as opaque primary hit"
+        );
     }
 
     fn test_gpu_context() -> Option<GpuContext> {
@@ -2505,6 +3031,192 @@ mod tests {
         assert_eq!(strong.obj_id, weak.obj_id, "dispersion preserves primary visibility");
         assert!(weak.beauty.iter().zip(strong.beauty).any(|(a, b)| (*a - b).abs().max_elem() > 0.02),
             "dispersion strength must affect refracted radiance");
+    }
+
+    #[test]
+    fn gpu_surface_program_matches_cpu_veined_ceramic() {
+        use jolteon_ir::DenoiseMode;
+        let Some(ctx) = test_gpu_context() else {
+            return;
+        };
+        let veined_src = include_str!("../../../examples/veined_ceramic.surface");
+        let checker_src = "\
+            cell = floor(x(uv) * 4) + floor(y(uv) * 4);\n\
+            checker = abs(fract(cell * 0.5) * 2);\n\
+            base = mix(rgb(0.18, 0.20, 0.24), rgb(0.72, 0.68, 0.60), checker);\n\
+            metallic = 0.1 + 0.6 * checker;\n\
+            emission = rgb(0.02, 0.04, 0.06) * checker;\n";
+
+        let mut scene = make_test_scene();
+        let floor_mat = scene.objects[0].material_override.unwrap() as usize;
+        let ceramic_mat = scene.objects[1].material_override.unwrap() as usize;
+        let ceramic_id = scene.objects[1].id;
+        scene.materials[ceramic_mat] = Material::preset("ceramic");
+        scene.materials[floor_mat].svm =
+            jolteon_ir::shader::compile(checker_src).expect("compile checker surface");
+        scene.materials[ceramic_mat].svm =
+            jolteon_ir::shader::compile(veined_src).expect("compile veined_ceramic.surface");
+
+        let cfg = RenderConfig {
+            width: 128,
+            height: 128,
+            engine: RenderEngineKind::Path,
+            spp: 32,
+            max_bounces: 6,
+            denoise: DenoiseMode::Off,
+            bloom_strength: 0.0,
+            adaptive_threshold: 0.0,
+            ..RenderConfig::default()
+        };
+        let gpu_pt = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU path render");
+        assert!(
+            gpu_pt.audit.strict_pass,
+            "GPU path strict failed: {:?}",
+            gpu_pt.audit.failures
+        );
+        let cpu_pt = jolteon_cpu::render_scene(&scene, &cfg);
+
+        // Compare GPU vs CPU over pixels hitting the procedural ceramic sphere.
+        let mut count = 0usize;
+        let mut gpu_alb_sum = Vec3::ZERO;
+        let mut cpu_alb_sum = Vec3::ZERO;
+        let mut alb_l1_sum = 0.0f64;
+        let mut gpu_lum_sum = 0.0f64;
+        let mut cpu_lum_sum = 0.0f64;
+        let mut gpu_alb_min = f32::INFINITY;
+        let mut gpu_alb_max = f32::NEG_INFINITY;
+        for i in 0..gpu_pt.buffers.obj_id.len() {
+            if gpu_pt.buffers.obj_id[i] == ceramic_id && cpu_pt.buffers.obj_id[i] == ceramic_id {
+                count += 1;
+                let ga = gpu_pt.buffers.albedo[i];
+                let ca = cpu_pt.buffers.albedo[i];
+                gpu_alb_sum += ga;
+                cpu_alb_sum += ca;
+                let d = (ga - ca).abs();
+                alb_l1_sum += (d.x + d.y + d.z) as f64 / 3.0;
+                gpu_alb_min = gpu_alb_min.min(ga.x);
+                gpu_alb_max = gpu_alb_max.max(ga.x);
+                gpu_lum_sum += gpu_pt.buffers.beauty[i].luminance() as f64;
+                cpu_lum_sum += cpu_pt.buffers.beauty[i].luminance() as f64;
+            }
+        }
+        assert!(
+            count > 500,
+            "ceramic sphere must cover >500 px, got {count}"
+        );
+        let n = count as f32;
+        let gpu_alb_mean = gpu_alb_sum * (1.0 / n);
+        let cpu_alb_mean = cpu_alb_sum * (1.0 / n);
+        let alb_diff = (gpu_alb_mean - cpu_alb_mean).abs().max_elem();
+        let alb_px_l1 = alb_l1_sum / count as f64;
+        let gpu_lum = gpu_lum_sum / count as f64;
+        let cpu_lum = cpu_lum_sum / count as f64;
+        let lum_rel = (gpu_lum - cpu_lum).abs() / cpu_lum.max(1e-6);
+
+        let mut l1_sum = 0.0f64;
+        let px_n = (cfg.width * cfg.height) as usize;
+        for i in 0..px_n {
+            for c in 0..3 {
+                let a = gpu_pt.rgba8[i * 4 + c] as f64 / 255.0;
+                let b = cpu_pt.rgba8[i * 4 + c] as f64 / 255.0;
+                l1_sum += (a - b).abs();
+            }
+        }
+        let mean_l1 = l1_sum / (px_n * 3) as f64;
+        eprintln!(
+            "GPU surface program [{}]: ceramic px={count}, alb_range=[{gpu_alb_min:.3},{gpu_alb_max:.3}], \
+             alb_diff={alb_diff:.5}, alb_px_L1={alb_px_l1:.5}, lum gpu={gpu_lum:.4} vs cpu={cpu_lum:.4} ({:.2}%), mean_L1={mean_l1:.4}",
+            ctx.device_name(),
+            lum_rel * 100.0
+        );
+        assert!(
+            gpu_alb_max - gpu_alb_min > 0.4,
+            "veined ceramic program must produce strong procedural contrast, got [{gpu_alb_min:.3}, {gpu_alb_max:.3}]"
+        );
+        assert!(
+            alb_diff < 0.002 && alb_px_l1 < 0.002,
+            "GPU ceramic albedo disagrees with CPU (mean diff={alb_diff:.5}, px_L1={alb_px_l1:.5})"
+        );
+        assert!(
+            mean_l1 < 0.06,
+            "GPU vs CPU surface-program frame mean_L1={mean_l1:.4} exceeds 0.06"
+        );
+
+        // Also confirm a coat-free dielectric procedural program (noise + rough + emission)
+        // matches CPU beauty luminance tightly (< 5%), proving non-albedo outputs drive GPU BSDF.
+        let mut no_coat = scene.clone();
+        no_coat.materials[floor_mat].svm.clear();
+        no_coat.materials[ceramic_mat] = Material::from_pbr("dielectric", OpenPbrParams::default());
+        no_coat.materials[ceramic_mat].svm = jolteon_ir::shader::compile(
+            "g = noise(pos * 6);\n\
+             v = abs(sin(x(pos) * 20 + g * 8));\n\
+             base = mix(rgb(0.08, 0.14, 0.20), rgb(0.75, 0.80, 0.70), v * v);\n\
+             rough = 0.25 + g * 0.45;\n\
+             emission = rgb(0.05, 0.03, 0.01) * v;\n",
+        )
+        .expect("compile coat-free surface");
+        let gpu_nc = render_scene_gpu(&ctx, &no_coat, &cfg).expect("GPU no-coat path render");
+        let cpu_nc = jolteon_cpu::render_scene(&no_coat, &cfg);
+        let (mut nc_g, mut nc_c, mut nc_n) = (0.0f64, 0.0f64, 0usize);
+        for i in 0..gpu_nc.buffers.obj_id.len() {
+            if gpu_nc.buffers.obj_id[i] == ceramic_id && cpu_nc.buffers.obj_id[i] == ceramic_id {
+                nc_g += gpu_nc.buffers.beauty[i].luminance() as f64;
+                nc_c += cpu_nc.buffers.beauty[i].luminance() as f64;
+                nc_n += 1;
+            }
+        }
+        assert!(nc_n > 500);
+        let nc_rel = ((nc_g - nc_c) / nc_c.max(1e-6)).abs();
+        eprintln!(
+            "GPU coat-free surface program [{}]: lum gpu={:.4} vs cpu={:.4} ({:.2}%)",
+            ctx.device_name(),
+            nc_g / nc_n as f64,
+            nc_c / nc_n as f64,
+            nc_rel * 100.0
+        );
+        assert!(
+            nc_rel < 0.05,
+            "GPU coat-free procedural luminance disagrees with CPU by {:.2}%",
+            nc_rel * 100.0
+        );
+
+        // Also confirm kernel_realtime executes shade_program identically per pixel
+        // (compare against spp=1 CPU which shoots the same (0.5, 0.5) pixel-center ray).
+        let rt_cfg = RenderConfig {
+            engine: RenderEngineKind::Realtime,
+            spp: 1,
+            ..cfg
+        };
+        let cpu_1spp = jolteon_cpu::render_scene(&scene, &RenderConfig { spp: 1, ..cfg });
+        let gpu_rt = render_scene_gpu(&ctx, &scene, &rt_cfg).expect("GPU realtime render");
+        let mut rt_count = 0usize;
+        let mut rt_alb_l1 = 0.0f64;
+        let mut rt_min = f32::INFINITY;
+        let mut rt_max = f32::NEG_INFINITY;
+        for i in 0..gpu_rt.buffers.obj_id.len() {
+            if gpu_rt.buffers.obj_id[i] == ceramic_id && cpu_1spp.buffers.obj_id[i] == ceramic_id {
+                rt_count += 1;
+                let a = gpu_rt.buffers.albedo[i];
+                let d = (a - cpu_1spp.buffers.albedo[i]).abs();
+                rt_alb_l1 += (d.x + d.y + d.z) as f64 / 3.0;
+                rt_min = rt_min.min(a.x);
+                rt_max = rt_max.max(a.x);
+            }
+        }
+        assert!(rt_count > 500);
+        rt_alb_l1 /= rt_count as f64;
+        eprintln!(
+            "GPU realtime surface program [{}]: ceramic px={rt_count}, alb_range=[{rt_min:.3},{rt_max:.3}], alb_px_L1={rt_alb_l1:.5}",
+            ctx.device_name()
+        );
+        assert!(
+            rt_max - rt_min > 0.4,
+            "realtime veined ceramic must show procedural contrast, got [{rt_min:.3}, {rt_max:.3}]"
+        );
+        assert!(
+            rt_alb_l1 < 0.002,
+            "realtime ceramic albedo px_L1={rt_alb_l1:.5} disagrees with CPU"
+        );
     }
 
     #[test]
@@ -2973,5 +3685,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gpu_city_scale_far_clip_lens_distortion_and_uploaded_scene_reuse() {
+        let Some(ctx) = test_gpu_context() else { return };
+        let mut scene = Scene::default();
+        let mat_red = scene.add_material(Material::from_pbr(
+            "red",
+            OpenPbrParams { base_color: [0.9, 0.1, 0.1], ..OpenPbrParams::default() },
+        ));
+        // Place a sphere 2.5 km away (well beyond the old 1000 m limit).
+        let mid = scene.add_mesh(make_sphere("far_tower", 120.0, 24, 12));
+        let mut obj = SceneObject::new(1, "far_tower", mid);
+        obj.material_override = Some(mat_red);
+        obj.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(350.0, 2500.0, 200.0)));
+        scene.objects.push(obj);
+
+        scene.camera.pos = Vec3::new(0.0, 0.0, 0.0);
+        scene.camera.target = Vec3::new(0.0, 2500.0, 0.0);
+        scene.camera.fov_y_deg = 50.0;
+        scene.camera.distortion = jolteon_ir::LensDistortion {
+            k1: -0.22,
+            k2: 0.07,
+            k3: -0.01,
+            k4: 0.001,
+            p1: 0.002,
+            p2: -0.003,
+        };
+
+        let cfg = RenderConfig {
+            width: 192,
+            height: 144,
+            engine: RenderEngineKind::Path,
+            spp: 1,
+            denoise: jolteon_ir::DenoiseMode::Off,
+            strict: false,
+            skip_audit: true,
+            ..RenderConfig::default()
+        };
+
+        // 1. Upload once and render via resident GPU scene; must match single-shot render byte-for-byte.
+        let baked_env = BakedEnv::build(&scene.env);
+        let uploaded = GpuUploadedScene::upload_scene(&ctx, &scene, &baked_env, false, 0)
+            .expect("upload gpu scene");
+        let reused = render_uploaded_scene_gpu(&ctx, &uploaded, &scene, &cfg)
+            .expect("render uploaded gpu scene");
+        let fresh = render_scene_gpu(&ctx, &scene, &cfg).expect("render fresh gpu scene");
+        assert_eq!(reused.rgba8, fresh.rgba8, "reused GPU scene must match fresh upload byte-for-byte");
+
+        // 2. Verify far 2.5 km sphere is visible AND its rendered centroid matches analytical Brown-Conrady projection.
+        let aspect = cfg.width as f32 / cfg.height as f32;
+        let (u_exp, v_exp, _) = scene
+            .camera
+            .project_point(Vec3::new(350.0, 2500.0, 200.0), aspect)
+            .expect("far tower projects");
+        let px_exp = u_exp * cfg.width as f32;
+        let py_exp = v_exp * cfg.height as f32;
+
+        let (mut sx, mut sy, mut cnt) = (0.0f64, 0.0f64, 0usize);
+        for y in 0..cfg.height as usize {
+            for x in 0..cfg.width as usize {
+                if reused.buffers.obj_id[y * cfg.width as usize + x] != 0 {
+                    sx += x as f64 + 0.5;
+                    sy += y as f64 + 0.5;
+                    cnt += 1;
+                }
+            }
+        }
+        assert!(cnt > 0, "2.5 km tower must be visible on GPU with infinite default z_far");
+        let cx = (sx / cnt as f64) as f32;
+        let cy = (sy / cnt as f64) as f32;
+        assert!(
+            (cx - px_exp).abs() < 0.75 && (cy - py_exp).abs() < 0.75,
+            "GPU distorted centroid ({cx:.2},{cy:.2}) vs analytical ({px_exp:.2},{py_exp:.2})"
+        );
+
+        // 3. GPU obj_id mask with distortion must match CPU path tracer.
+        let cpu = jolteon_cpu::render_scene(&scene, &cfg);
+        let diff_px = reused
+            .buffers
+            .obj_id
+            .iter()
+            .zip(cpu.buffers.obj_id.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(diff_px <= 4, "GPU and CPU distorted silhouettes diverged by {diff_px} pixels");
     }
 }

@@ -2,13 +2,17 @@
 //! Works solo or piped with `forma` / `hullyeah` (`forma ... | jolteon render - --format glb`).
 //! Supports Layer 1 native `.blend` SDNA + Layer 2 `fnv1a`-cached `--eval-blender` bridge.
 
+mod cameras;
 mod eval_worker;
 
 use jolteon_cpu::encode::{encode_openexr, encode_png_rgba};
-use jolteon_cpu::{render_contact_sheet, render_realtime_step, render_scene, render_scene_with_history, RenderOutput};
+use jolteon_cpu::{
+    render_contact_sheet, render_realtime_step, render_scene, render_scene_with_cache,
+    render_scene_with_history, RenderOutput,
+};
 use jolteon_dsl::{gbnf_grammar, spec_text, Session};
 use jolteon_ir::{
-    kelvin_to_rgb, DenoiseMode, EnvPreset, Light, RenderConfig, RenderEngineKind,
+    kelvin_to_rgb, DenoiseMode, EnvPreset, LensDistortion, Light, RenderConfig, RenderEngineKind,
     Scene, ToneMapper, Vec3,
 };
 use std::io::{self, Read};
@@ -144,10 +148,10 @@ Usage:
   jolteon spec [--gbnf]
   jolteon render <file.glb|obj|stl|usda|blend|-> [options]
   jolteon eval [script.jolt] [options]
-  jolteon eval-worker [--backend auto|cpu|gpu] [--no-strict]
-    Keep the device open for independent PNG renders. After READY + NUL, send
-    UTF-8 script and output paths, each terminated by NUL. Each reply is
-    OK or ERR, a newline, the render summary or error, and NUL. Close stdin to exit.
+  jolteon eval-worker [--backend auto|cpu|gpu] [--no-strict] [--no-audit]
+    Keep the device, last imported asset, and resident GPU acceleration structures open across
+    frames. After READY + NUL, send UTF-8 script and output paths, each terminated by NUL.
+    Each reply is OK or ERR, a newline, the render summary or error, and NUL. Close stdin to exit.
   jolteon inspect <file.glb|...> [--probe u,v]
 
 Render options:
@@ -180,6 +184,10 @@ Render options:
   --lens MM                Perspective lens focal length (36 mm sensor)
   --fstop N                Path-traced aperture (0 = pinhole)
   --focus M                Axial focus distance in meters
+  --near M                 Camera near clip distance in meters (default: 0.05)
+  --far M|inf              Camera far clip distance in meters, or `inf` (default: inf)
+  --distortion k1,k2[,k3,k4,p1,p2]  Brown-Conrady lens distortion coefficients
+  --cameras FILE.json      Render a camera trajectory against one resident scene upload
   --az DEG --el DEG        Camera orbit azimuth / elevation (default: 32, 22)
   --fill FLOAT             Hero framing fill factor (default: 0.72)
   --format glb|obj|stl|usda  Format when reading from stdin `-`
@@ -188,8 +196,9 @@ Render options:
   --lod N                  Select LOD level (default: 0)
   --transparent            Transparent background alpha
   --strict | --no-strict   Enforce 9-invariant mathematical render oracle (default: strict)
-  --out path.png           Write PNG render
-  --exr path.exr           Write linear multi-AOV + Cryptomatte OpenEXR 2.0
+  --no-audit               Skip per-frame full-object audit (recommended for large batch renders)
+  --out path.png           Write PNG render (or template like `frame_%05d.png` with --cameras)
+  --exr path.exr           Write linear multi-AOV + Cryptomatte OpenEXR 2.0 (supports `%05d`)
   --sheet turn6|4view      Write 1-call contact sheet PNG to --out
   --dump-aov DIR           Dump raw GPU pre-denoise/post-denoise AOV tensors for autoresearch
   --rr-weights FILE        Override embedded 1,416 B MetalRR KPCN fp16 weights at runtime
@@ -225,6 +234,10 @@ fn cmd_render(args: &[String]) -> ExitCode {
     let mut el = 22.0f32;
     let mut fill = 0.72f32;
     let (mut lens, mut fstop, mut focus) = (None, None, None);
+    let mut near_override: Option<f32> = None;
+    let mut far_override: Option<f32> = None;
+    let mut distortion_override: Option<LensDistortion> = None;
+    let mut cameras_path: Option<String> = None;
     let mut user_framed = false;
     let mut tone_override = None;
     let mut exposure_override = None;
@@ -311,6 +324,32 @@ fn cmd_render(args: &[String]) -> ExitCode {
                 }
                 i += 1;
             }
+            "--near" if i + 1 < args.len() => {
+                i += 1;
+                match args[i].parse::<f32>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => near_override = Some(v),
+                    _ => { eprintln!("ERR: --near requires a positive finite number"); return ExitCode::from(2); }
+                }
+            }
+            "--far" if i + 1 < args.len() => {
+                i += 1;
+                if args[i].eq_ignore_ascii_case("inf") || args[i].eq_ignore_ascii_case("infinity") {
+                    far_override = Some(f32::INFINITY);
+                } else {
+                    match args[i].parse::<f32>() {
+                        Ok(v) if v.is_finite() && v > 0.0 => far_override = Some(v),
+                        _ => { eprintln!("ERR: --far requires a positive number or 'inf'"); return ExitCode::from(2); }
+                    }
+                }
+            }
+            "--distortion" if i + 1 < args.len() => {
+                i += 1;
+                match cameras::parse_distortion_csv(&args[i]) {
+                    Ok(d) => distortion_override = Some(d),
+                    Err(e) => { eprintln!("ERR: {e}"); return ExitCode::from(2); }
+                }
+            }
+            "--cameras" if i + 1 < args.len() => { i += 1; cameras_path = Some(args[i].clone()); }
             "--auto-frame" => user_framed = true,
             "--format" if i + 1 < args.len() => { i += 1; stdin_fmt = args[i].clone(); }
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
@@ -329,6 +368,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
             "--no-key-light" => add_key_light = false,
             "--strict" => cfg.strict = true,
             "--no-strict" => cfg.strict = false,
+            "--no-audit" => cfg.skip_audit = true,
             _ => {}
         }
         i += 1;
@@ -439,6 +479,20 @@ fn cmd_render(args: &[String]) -> ExitCode {
 
         if let Some(n) = fstop { session.scene.camera.f_stop = n; }
         if let Some(m) = focus { session.scene.camera.focus_distance = m; }
+        if let Some(n) = near_override { session.scene.camera.z_near = n; }
+        if let Some(f) = far_override { session.scene.camera.z_far = f; }
+        if !(session.scene.camera.z_near.is_finite()
+            && session.scene.camera.z_near > 0.0
+            && (session.scene.camera.z_far.is_infinite()
+                || session.scene.camera.z_far > session.scene.camera.z_near))
+        {
+            eprintln!(
+                "ERR: need 0 < near < far, got near={} far={}",
+                session.scene.camera.z_near, session.scene.camera.z_far
+            );
+            return Err(ExitCode::from(2));
+        }
+        if let Some(d) = distortion_override { session.scene.camera.distortion = d; }
 
         if add_key_light && !authored_world && session.scene.lights.is_empty() && b.is_valid() {
             let c = b.center();
@@ -458,7 +512,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
     // Overlap GPU device + shader library initialization with scene loading & texture decoding,
     // moving `session.scene` with zero cloning across the channel.
     #[cfg(feature = "gpu")]
-    if backend != BackendPref::Cpu && turntable_bench == 0 && sheet_kind.is_none() {
+    if backend != BackendPref::Cpu && turntable_bench == 0 && sheet_kind.is_none() && cameras_path.is_none() {
         let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
         let t_all = std::time::Instant::now();
         return std::thread::scope(|scope| {
@@ -542,6 +596,20 @@ fn cmd_render(args: &[String]) -> ExitCode {
     }
     let b = session.scene.hero_bounds(cfg.include_collision_hulls, cfg.lod_level);
     let aspect = cfg.width as f32 / cfg.height.max(1) as f32;
+
+    if let Some(ref cam_file) = cameras_path {
+        let frames = match cameras::load_camera_frames(Path::new(cam_file), &session.scene.camera, aspect) {
+            Ok(f) => f,
+            Err(e) => { eprintln!("ERR: {e}"); return ExitCode::from(2); }
+        };
+        return render_camera_sequence(
+            &mut session,
+            &frames,
+            backend,
+            out_png.as_deref(),
+            out_exr.as_deref(),
+        );
+    }
 
     if turntable_bench > 0 {
         use jolteon_bvh::SceneBvh;
@@ -650,6 +718,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
         && out_exr.is_none()
         && sheet_kind.is_none()
         && (session.config.width as u64 * session.config.height as u64) > 2_000_000
+        && session.scene.focus.is_none()
     {
         let p = out_png.as_ref().unwrap();
         let bvh = jolteon_bvh::SceneBvh::build(
@@ -717,6 +786,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
 
 fn cmd_eval(args: &[String]) -> ExitCode {
     let mut strict = true;
+    let mut skip_audit = false;
     let mut out_png: Option<String> = None;
     let mut out_exr: Option<String> = None;
     let mut sheet_kind: Option<String> = None;
@@ -735,6 +805,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             }
             "--strict" => strict = true,
             "--no-strict" => strict = false,
+            "--no-audit" => skip_audit = true,
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
             "--exr" if i + 1 < args.len() => { i += 1; out_exr = Some(args[i].clone()); }
             "--sheet" if i + 1 < args.len() => { i += 1; sheet_kind = Some(args[i].clone()); }
@@ -750,6 +821,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     }
 
     let mut session = Session::new();
+    session.config.skip_audit = skip_audit;
     let code = if let Some(ref sp) = script_path {
         session.base_dir = Path::new(sp).parent().map(|p| p.to_path_buf());
         match std::fs::read_to_string(sp) {
@@ -871,4 +943,263 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
     }
     print!("{}", session.inspect(probe));
     ExitCode::SUCCESS
+}
+
+/// Render a multi-camera trajectory against a single resident scene upload (GPU) or BVH/IBL build (CPU).
+fn render_camera_sequence(
+    session: &mut Session,
+    frames: &[cameras::CameraFrame],
+    backend: BackendPref,
+    out_png_tpl: Option<&str>,
+    out_exr_tpl: Option<&str>,
+) -> ExitCode {
+    use jolteon_cpu::env::BakedEnv;
+    use jolteon_cpu::realtime::TemporalHistory;
+
+    let total = frames.len();
+    let t_all = std::time::Instant::now();
+    let base_seed = session.config.seed;
+    let strict = session.config.strict;
+
+    let write_outputs = |idx: usize, frame: &cameras::CameraFrame, out: &RenderOutput, scene: &Scene, cfg: &RenderConfig| -> Result<(), String> {
+        let png_path = frame
+            .out_png
+            .clone()
+            .or_else(|| out_png_tpl.map(|t| cameras::format_frame_path(t, idx, total)));
+        if let Some(ref p) = png_path {
+            if let Some(parent) = Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create dir '{}': {e}", parent.display()))?;
+            }
+            let png = encode_png_rgba(cfg.width, cfg.height, &out.rgba8);
+            std::fs::write(p, png).map_err(|e| format!("write '{p}': {e}"))?;
+        }
+        let exr_path = frame
+            .out_exr
+            .clone()
+            .or_else(|| out_exr_tpl.map(|t| cameras::format_frame_path(t, idx, total)));
+        if let Some(ref p) = exr_path {
+            if let Some(parent) = Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create dir '{}': {e}", parent.display()))?;
+            }
+            let exr = encode_openexr(&out.buffers, scene);
+            std::fs::write(p, exr).map_err(|e| format!("write '{p}': {e}"))?;
+        }
+        Ok(())
+    };
+
+    #[cfg(feature = "gpu")]
+    if backend != BackendPref::Cpu {
+        match jolteon_gpu::GpuContext::new() {
+            Ok(ctx) => {
+                ctx.warm_pipelines(&session.config);
+                let t_up = std::time::Instant::now();
+                let baked_env = BakedEnv::build(&session.scene.env);
+                let gpu_scene = match jolteon_gpu::GpuUploadedScene::upload_scene(
+                    &ctx,
+                    &session.scene,
+                    &baked_env,
+                    session.config.include_collision_hulls,
+                    session.config.lod_level,
+                ) {
+                    Ok(s) => s,
+                    Err(e) if backend == BackendPref::Auto => {
+                        eprintln!("WARN [gpu]: {e}; falling back to Tier 1 CPU");
+                        return render_camera_sequence(session, frames, BackendPref::Cpu, out_png_tpl, out_exr_tpl);
+                    }
+                    Err(e) => {
+                        eprintln!("ERR [gpu]: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let upload_ms = t_up.elapsed().as_secs_f64() * 1000.0;
+                let mut scratch = jolteon_gpu::GpuPathScratch::new();
+                let mut any_strict_fail = false;
+
+                // Pipeline post-FX (bloom/tonemap) + PNG/EXR encoding + disk writes on a background
+                // thread so the GPU immediately starts frame N+1 while CPU finishes frame N (bit-identical).
+                struct WriteJob {
+                    idx: usize,
+                    png_path: Option<String>,
+                    exr_path: Option<String>,
+                    cfg: RenderConfig,
+                    rgba8: Vec<u8>,
+                    deferred_postfx: bool,
+                    buffers: Option<jolteon_cpu::postfx::RenderBuffers>,
+                }
+                let has_exr = out_exr_tpl.is_some() || frames.iter().any(|f| f.out_exr.is_some());
+                let exr_scene = if has_exr { Some(session.scene.clone()) } else { None };
+                let batch_res: Result<(), String> = std::thread::scope(|scope| {
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<WriteJob>(2);
+                    let exr_scene_ref = exr_scene.as_ref();
+                    let writer = scope.spawn(move || -> Result<(), String> {
+                        while let Ok(mut job) = rx.recv() {
+                            if job.deferred_postfx {
+                                if let Some(ref mut bufs) = job.buffers {
+                                    if job.cfg.bloom_strength > 1e-4 || job.cfg.lens_dispersion > 1e-4 {
+                                        jolteon_cpu::postfx::apply_optical_glare_and_dispersion(
+                                            &mut bufs.beauty,
+                                            job.cfg.width as usize,
+                                            job.cfg.height as usize,
+                                            job.cfg.bloom_strength,
+                                            job.cfg.lens_dirt,
+                                            job.cfg.lens_dispersion,
+                                        );
+                                    }
+                                    job.rgba8 = jolteon_cpu::postfx::resolve_slices_to_rgba8(
+                                        &bufs.beauty,
+                                        &bufs.alpha,
+                                        &bufs.obj_id,
+                                        job.cfg.width,
+                                        job.cfg.height,
+                                        job.cfg.tonemap,
+                                        job.cfg.exposure_ev,
+                                        job.cfg.auto_exposure,
+                                        job.cfg.transparent_bg,
+                                    );
+                                }
+                            }
+                            if let Some(ref p) = job.png_path {
+                                if let Some(parent) = Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
+                                    std::fs::create_dir_all(parent)
+                                        .map_err(|e| format!("create dir '{}': {e}", parent.display()))?;
+                                }
+                                let png = encode_png_rgba(job.cfg.width, job.cfg.height, &job.rgba8);
+                                std::fs::write(p, png)
+                                    .map_err(|e| format!("frame {}: write '{p}': {e}", job.idx))?;
+                            }
+                            if let (Some(ref p), Some(ref bufs), Some(sc)) = (&job.exr_path, &job.buffers, exr_scene_ref) {
+                                if let Some(parent) = Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
+                                    std::fs::create_dir_all(parent)
+                                        .map_err(|e| format!("create dir '{}': {e}", parent.display()))?;
+                                }
+                                let exr = encode_openexr(bufs, sc);
+                                std::fs::write(p, exr)
+                                    .map_err(|e| format!("frame {}: write '{p}': {e}", job.idx))?;
+                            }
+                        }
+                        Ok(())
+                    });
+
+                    for (idx, frame) in frames.iter().enumerate() {
+                        session.scene.camera = frame.camera;
+                        session.config.seed = frame.seed.unwrap_or(base_seed);
+                        let png_path = frame
+                            .out_png
+                            .clone()
+                            .or_else(|| out_png_tpl.map(|t| cameras::format_frame_path(t, idx, total)));
+                        let exr_path = frame
+                            .out_exr
+                            .clone()
+                            .or_else(|| out_exr_tpl.map(|t| cameras::format_frame_path(t, idx, total)));
+                        let readback_mode = if exr_path.is_some() {
+                            jolteon_gpu::GpuReadbackMode::Full
+                        } else if session.config.skip_audit {
+                            jolteon_gpu::GpuReadbackMode::DeferredPostFx
+                        } else {
+                            jolteon_gpu::GpuReadbackMode::RgbaOnly
+                        };
+                        let t_f = std::time::Instant::now();
+                        let out = jolteon_gpu::render_uploaded_scene_gpu_with_scratch(
+                            &ctx,
+                            &gpu_scene,
+                            &session.scene,
+                            &session.config,
+                            &mut scratch,
+                            readback_mode,
+                        )
+                        .map_err(|e| format!("gpu frame {idx}: {e}"))?;
+                        if strict && !out.audit.strict_pass {
+                            any_strict_fail = true;
+                        }
+                        println!(
+                            "FRAME {}/{total} [{:.1}ms {}:{}] {}",
+                            idx + 1,
+                            t_f.elapsed().as_secs_f64() * 1000.0,
+                            jolteon_gpu::BACKEND_NAME,
+                            ctx.device_name(),
+                            out.summary.lines().next().unwrap_or("OK"),
+                        );
+                        let deferred_postfx = out.rgba8.is_empty() && !out.buffers.beauty.is_empty();
+                        let need_buffers = exr_path.is_some() || deferred_postfx;
+                        tx.send(WriteJob {
+                            idx,
+                            png_path,
+                            exr_path,
+                            cfg: session.config,
+                            rgba8: out.rgba8,
+                            deferred_postfx,
+                            buffers: if need_buffers {
+                                Some(out.buffers)
+                            } else {
+                                None
+                            },
+                        })
+                        .map_err(|_| "background frame writer exited early".to_string())?;
+                    }
+                    drop(tx);
+                    writer.join().map_err(|_| "background frame writer panicked".to_string())?
+                });
+                if let Err(e) = batch_res {
+                    eprintln!("ERR [{e}]");
+                    return ExitCode::from(1);
+                }
+                println!(
+                    "BATCH_DONE [{}:{}] frames={total} upload={upload_ms:.1}ms total={:.1}ms",
+                    jolteon_gpu::BACKEND_NAME,
+                    ctx.device_name(),
+                    t_all.elapsed().as_secs_f64() * 1000.0,
+                );
+                return if any_strict_fail { ExitCode::from(1) } else { ExitCode::SUCCESS };
+            }
+            Err(e) if backend == BackendPref::Gpu => {
+                eprintln!("ERR [gpu]: {e}");
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                eprintln!("WARN [gpu]: {e}; falling back to Tier 1 CPU");
+            }
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    if backend == BackendPref::Gpu {
+        eprintln!("ERR [gpu]: GPU backend not enabled in this binary. Rebuild with `--features gpu`.");
+        return ExitCode::from(2);
+    }
+
+    let t_build = std::time::Instant::now();
+    let bvh = jolteon_bvh::SceneBvh::build(
+        &session.scene,
+        session.config.include_collision_hulls,
+        session.config.lod_level,
+    );
+    let baked_env = BakedEnv::build(&session.scene.env);
+    let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+    let mut history = TemporalHistory::new();
+    let mut any_strict_fail = false;
+    for (idx, frame) in frames.iter().enumerate() {
+        session.scene.camera = frame.camera;
+        session.config.seed = frame.seed.unwrap_or(base_seed);
+        let t_f = std::time::Instant::now();
+        let out = render_scene_with_cache(&session.scene, &bvh, &baked_env, &session.config, &mut history);
+        if let Err(e) = write_outputs(idx, frame, &out, &session.scene, &session.config) {
+            eprintln!("ERR [frame {idx}]: {e}");
+            return ExitCode::from(1);
+        }
+        if strict && !out.audit.strict_pass {
+            any_strict_fail = true;
+        }
+        println!(
+            "FRAME {}/{total} [{:.1}ms cpu] {}",
+            idx + 1,
+            t_f.elapsed().as_secs_f64() * 1000.0,
+            out.summary.lines().next().unwrap_or("OK"),
+        );
+    }
+    println!(
+        "BATCH_DONE [cpu] frames={total} bvh_env={build_ms:.1}ms total={:.1}ms",
+        t_all.elapsed().as_secs_f64() * 1000.0,
+    );
+    if any_strict_fail { ExitCode::from(1) } else { ExitCode::SUCCESS }
 }
