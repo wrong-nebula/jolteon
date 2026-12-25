@@ -78,6 +78,10 @@ jolteon render asset.blend --mode pt --spp 16 --out asset.png
 
 Jolteon includes a pure-Rust CPU (`aarch64` NEON `vdotq_s32` / `x86_64` AVX2) and Apple Silicon Metal (`simdgroup_matrix`) runner for [Intel Open Image Denoise 3 (`oidn3`)](https://github.com/RenderKit/oidn/tree/oidn3), supporting both viewport filters with zero external C++ or crate dependencies:
 
+<p align="center">
+  <img src="assets/07_oidn3.png" alt="Intel OIDN 3 Spatial (8 spp PT) and Temporal 2x Upscale (256x256 to 512x512) on Apple M1 Metal" width="100%" />
+</p>
+
 - `denoise="oidn3"` (`RTViewportSpatialDenoise`): 9-channel (`color` + `albedo` + `normal`) 5×5 kernel-predicting U-Net for path-traced and single-frame renders.
 - `denoise="oidn3_temporal"` (`RTViewportTemporalDenoiseUpscale`): 26-channel recurrent temporal denoiser + 1×–3× upscaler (`rt_scale` down to `0.34`) using diffuse/preintegrated-specular albedo, normal, roughness, linear view-plane depth, backward 2.5D motion vectors, and Halton jitter.
 
@@ -294,7 +298,7 @@ python3 bench/bench_vs_blender_threejs.py
 python3 bench/bench_gpu_vs_cpu.py
 python3 bench/bench_metalrr_v7.py
 
-# Regenerate all 6 README visuals (uses OpenMono from openmono.com)
+# Regenerate all 7 README visuals (uses OpenMono from openmono.com)
 python3 scripts/generate_readme_assets.py
 ```
 

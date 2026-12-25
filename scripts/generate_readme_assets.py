@@ -13,10 +13,12 @@ Outputs in `assets/`:
   04_metalrr.png            — Side-by-side MetalRR denoising (Raw vs MetalRR)
   05_bench_3way.png         — Jolteon vs Blender 5.3 vs Three.js (live M1 data)
   06_bench_metalrr.png      — Raw Path Trace vs MetalRR held-out validation gains
+  07_oidn3.png              — Intel OIDN 3 Spatial (8 spp PT) + Temporal (2x RT)
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 from typing import Sequence, Tuple
@@ -544,7 +546,149 @@ def build_06_bench_metalrr() -> None:
     print(f"Wrote {out} ({out.stat().st_size / 1024:.1f} KB)")
 
 
+def paste_crop_box(
+    im: Image.Image,
+    path: Path,
+    crop_frac: Tuple[float, float, float, float],
+    box: Tuple[int, int, int, int],
+    radius: int = 10,
+) -> None:
+    x0, y0, x1, y1 = box
+    tw, th = x1 - x0, y1 - y0
+    src = Image.open(path).convert("RGB")
+    sw, sh = src.size
+    cx0, cy0, cx1, cy1 = (
+        int(round(sw * crop_frac[0])),
+        int(round(sh * crop_frac[1])),
+        int(round(sw * crop_frac[2])),
+        int(round(sh * crop_frac[3])),
+    )
+    sub = src.crop((cx0, cy0, cx1, cy1))
+    cw, ch = sub.size
+    sc = max(tw / cw, th / ch)
+    nw, nh = int(round(cw * sc)), int(round(ch * sc))
+    sub = sub.resize((nw, nh), Image.Resampling.NEAREST if sc >= 1.5 else Image.Resampling.LANCZOS)
+    ox, oy = (nw - tw) // 2, (nh - th) // 2
+    sub = sub.crop((ox, oy, ox + tw, oy + th))
+    mask = Image.new("L", (tw, th), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, tw - 1, th - 1), radius=radius, fill=255)
+    im.paste(sub, (x0, y0), mask)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. 07_oidn3.png (2200 x 920) — Intel OIDN 3 Spatial & Temporal Comparison
+# ─────────────────────────────────────────────────────────────────────────────
+def build_07_oidn3(oidn_dir: Path | None = None) -> None:
+    W, H = 2200, 920
+    im, d = canvas(W, H)
+    src_base = oidn_dir if oidn_dir is not None else SRC_DIR
+
+    header_strip(
+        d, W,
+        "INTEL OPEN IMAGE DENOISE 3 · PURE-RUST CPU + APPLE SILICON METAL",
+        "OIDN 3 SPATIAL & TEMPORAL — ZERO-DEP RUNTIME WEIGHTS",
+        "MAE = 0.000000 vs PYTORCH · 44 ms METAL",
+        CYAN,
+    )
+
+    y0, y1 = 156, 864
+    gap_panels = 32
+    total_w = W - 128 - gap_panels
+    # 5 equal-width image columns across the two panels (3 left + 2 right)
+    # Left panel has 3 cols + 2*14 inner gaps + 48 padding; right panel has 2 cols + 14 inner gap + 48 padding
+    col_gap = 16
+    pad_in = 24
+    col_w = (total_w - 4 * pad_in - 3 * col_gap) // 5
+    lw = 2 * pad_in + 3 * col_w + 2 * col_gap
+    rw = total_w - lw
+
+    # Hero crop box matched to 2x strip aspect ratio (~1.95) with symmetric margins around torus + orb + glass
+    hero_crop = (0.22, 0.34, 0.84, 0.66)
+
+    panels = [
+        (
+            64, 64 + lw,
+            "SPATIAL PATH TRACE · 8 SPP (44 ms METAL · 399 ms TOTAL)",
+            CYAN,
+            [
+                ("gpu_pt_raw_8spp.png", "RAW 8 SPP", "26.62 dB", CORAL, False),
+                ("gpu_pt_atrous_8spp.png", "METALRR (7.1 KB)", "33.65 dB (+7.0)", GOLD, False),
+                ("gpu_pt_oidn3_8spp_fast.png", "OIDN 3 SPATIAL", "37.40 dB (+10.8 dB)", CYAN, True),
+            ],
+        ),
+        (
+            64 + lw + gap_panels, W - 64,
+            "TEMPORAL 2× UPSCALE · 256² → 512² (46.6 ms METAL)",
+            GREEN,
+            [
+                ("gpu_rt_raw_2x.png", "RAW 2× RT (256²)", "1-FRAME · UNFILTERED", CORAL, False),
+                ("gpu_rt_oidn3t_2x_fast.png", "OIDN 3 TEMPORAL", "4-FRAME · 243 ms TOTAL", GREEN, True),
+            ],
+        ),
+    ]
+
+    for px0, px1, heading, p_accent, cols in panels:
+        d.rounded_rectangle((px0, y0, px1, y1), radius=18, fill=SURFACE, outline=BORDER, width=2)
+        d.text((px0 + pad_in, y0 + 20), heading, font=font("Bold", 22), fill=TEXT)
+
+        # Full-frame square image height + 2x crop strip height
+        img_y0 = y0 + 62
+        img_h = col_w - 16
+        img_y1 = img_y0 + img_h
+        zoom_y0 = img_y1 + 12
+        zoom_y1 = y1 - 68
+
+        for ci, (fn, tag, stat, col, highlight) in enumerate(cols):
+            p = src_base / fn
+            if not p.exists():
+                # Fallback to non-_fast filename if present
+                alt = src_base / fn.replace("_fast.png", ".png")
+                if alt.exists():
+                    p = alt
+            ix0 = px0 + pad_in + ci * (col_w + col_gap)
+            ix1 = ix0 + col_w
+
+            # Top: full-frame 512x512 render
+            paste_cover(im, p, (ix0, img_y0, ix1, img_y1), radius=12)
+            d.rounded_rectangle((ix0, img_y0, ix1, img_y1), radius=12, outline=col if highlight else BORDER, width=2)
+
+            # Floating top-left pill
+            tw, _ = twh(d, tag, font("CondensedBold", 19))
+            d.rounded_rectangle((ix0 + 12, img_y0 + 12, ix0 + 30 + tw, img_y0 + 44), radius=8, fill=INK, outline=col, width=2)
+            text_cy(d, ix0 + 21, img_y0 + 28, tag, font("CondensedBold", 19), col)
+
+            # Bottom: 2x hero zoom strip
+            paste_crop_box(im, p, hero_crop, (ix0, zoom_y0, ix1, zoom_y1), radius=10)
+            d.rounded_rectangle((ix0, zoom_y0, ix1, zoom_y1), radius=10, outline=col if highlight else BORDER, width=2)
+
+            zw, _ = twh(d, "2× CROP", font("CondensedBold", 15))
+            d.rounded_rectangle((ix0 + 10, zoom_y0 + 8, ix0 + 22 + zw, zoom_y0 + 31), radius=6, fill=INK, outline=BORDER, width=1)
+            text_cy(d, ix0 + 16, zoom_y0 + 19, "2× CROP", font("CondensedBold", 15), MUTED)
+
+            # Stat footer
+            text_center(d, (ix0 + ix1) // 2, y1 - 34, stat, font("Bold", 22), col)
+
+    out = ASSETS_DIR / "07_oidn3.png"
+    im.save(out, optimize=True)
+    print(f"Wrote {out} ({out.stat().st_size / 1024:.1f} KB)")
+
+
 def main() -> None:
+    global FONT_DIR, SRC_DIR
+    ap = argparse.ArgumentParser(description="Generate Jolteon README visuals.")
+    ap.add_argument("--only", choices=["all", "oidn3"], default="all")
+    ap.add_argument("--font-dir", type=Path, default=None)
+    ap.add_argument("--src-dir", type=Path, default=None)
+    args = ap.parse_args()
+    if args.font_dir is not None:
+        FONT_DIR = args.font_dir
+    if args.src_dir is not None:
+        SRC_DIR = args.src_dir
+
+    if args.only == "oidn3":
+        build_07_oidn3(SRC_DIR)
+        return
+
     # Remove legacy names if present
     for old in ("readme_hero.png", "readme_engines_and_oracle.png", "readme_benchmarks.png", "04_metalrr_v7.png"):
         p = ASSETS_DIR / old
@@ -556,6 +700,8 @@ def main() -> None:
     build_04_metalrr()
     build_05_bench_3way()
     build_06_bench_metalrr()
+    if (SRC_DIR / "gpu_pt_oidn3_8spp.png").exists() or (SRC_DIR / "gpu_pt_oidn3_8spp_fast.png").exists():
+        build_07_oidn3(SRC_DIR)
 
 
 if __name__ == "__main__":
