@@ -168,7 +168,7 @@ Render options:
   --no-fxaa                Disable FXAA 3.11 in Real-Time mode
   --turntable-bench N      Benchmark N consecutive Real-Time orbit frames (reusing BVH/IBL + TAA)
   --tone agx|agx_punchy|pbr_neutral|aces|filmic|standard  Tone mapper (default: agx)
-  --denoise atrous|fast|oidn3|oidn3_temporal|off  Denoiser (default: atrous; oidn3/oidn3_temporal load .tza weights at runtime)
+  --denoise atrous|fast|oidn3|oidn3_temporal|off  Denoiser (default: oidn3 for pt when its weights are installed, else atrous; oidn3/oidn3_temporal load .tza weights at runtime)
   --env PRESET|path.exr|hdr|png|jpg  studio_soft|studio_3point|product_dark_rim|arch_overcast|clear_day_sky|golden_hour_sky|sky or custom map
   --env-rot DEG            Environment HDRI azimuth rotation in degrees (default: 0.0)
   --env-ev FLOAT           Environment HDRI exposure EV offset (default: 0.0)
@@ -242,6 +242,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
     let mut tone_override = None;
     let mut exposure_override = None;
     let mut eval_blender = false;
+    let mut denoise_set = false;
     let mut add_key_light = true;
     let mut turntable_bench: u32 = 0;
     let mut backend = BackendPref::default_for_build();
@@ -284,6 +285,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
             }
             "--denoise" if i + 1 < args.len() => {
                 i += 1;
+                denoise_set = true;
                 cfg.denoise = match DenoiseMode::from_str_opt(&args[i]) {
                     Some(m) => m,
                     None => {
@@ -372,6 +374,14 @@ fn cmd_render(args: &[String]) -> ExitCode {
             _ => {}
         }
         i += 1;
+    }
+
+    // OIDN 3 is far closer to a converged path trace than à-trous; use it whenever its weights are installed.
+    if !denoise_set
+        && cfg.engine == RenderEngineKind::Path
+        && jolteon_cpu::oidn3::resolve_weights_path(jolteon_cpu::oidn3::Oidn3ModelKind::Spatial).is_ok()
+    {
+        cfg.denoise = DenoiseMode::Oidn3;
     }
 
     let mut session = Session::new();

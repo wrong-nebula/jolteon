@@ -1216,6 +1216,8 @@ mod imp {
                     0.0,
                     true,
                 );
+                // Bit 6: average albedo/normal over the pixel for OIDN; other modes keep the first-hit AOVs.
+                fp.opts[0] |= u32::from(cfg.denoise.is_oidn3()) << 6;
                 if let Some(s) = scene.cycles_sampling {
                     fp.dims_spp_bounces[3] = s.max_bounces;
                     fp.path_clamp = [s.direct_clamp, s.indirect_clamp, 1.0, fp.path_clamp[3]];
