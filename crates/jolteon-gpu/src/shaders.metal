@@ -2416,6 +2416,22 @@ inline float2 undistort_brown_conrady(float2 pd, float4 dk, float2 dp) {
     return undistort_brown_conrady_from(pd, pd, dk, dp);
 }
 
+// Warps uniform [0,1) samples to a Blackman-Harris pixel filter centred on 0.5. Cycles doubles the authored
+// width for this filter, so its default 1.5 px setting spans 3 px.
+// Bisection on the closed-form CDF: 12 steps give 3 / 4096 px precision and are cheap next to one ray.
+inline float2 blackman_harris_pixel(float2 u) {
+    float2 lo = float2(0.0f), hi = float2(1.0f);
+    for (uint i = 0u; i < 12u; ++i) {
+        float2 t = 0.5f * (lo + hi);
+        float2 a = TAU * t;
+        float2 cdf = t - 0.21662f * sin(a) + 0.031338f * sin(2.0f * a) - 0.0017272f * sin(3.0f * a);
+        bool2 below = cdf < u;
+        lo = select(lo, t, below);
+        hi = select(t, hi, below);
+    }
+    return 0.5f + 3.0f * (0.5f * (lo + hi) - 0.5f);
+}
+
 inline float3 generate_primary_dir_seeded(uint2 gid, thread const GpuFrameParams& fp, float2 u_pix, float2 dist_seed, bool has_seed, thread float3& out_o) {
     float w = float(fp.dims_spp_bounces.x);
     float h = float(fp.dims_spp_bounces.y);
@@ -3334,6 +3350,7 @@ kernel void kernel_pathtrace(
     bool has_collimated = (fp.opts.x & 8u) != 0u;
     bool has_surface_detail = (fp.opts.x & 16u) != 0u;
     bool write_rr_aovs = (fp.opts.x & 32u) != 0u;
+    bool average_guides = (fp.opts.x & 64u) != 0u;
     float adaptive_thr = fp.path_clamp.w;
     uint log2_spp = 0u;
     {
@@ -3363,6 +3380,9 @@ kernel void kernel_pathtrace(
     float prim_z = 1e30f;
     float prim_r = 1.0f;
     float prim_valid = 0.0f;
+    // Pixel-averaged OIDN guides: one sample per pixel leaves jagged edges in the guide and in the output.
+    float3 guide_alb = float3(0.0f), guide_n = float3(0.0f);
+    float guide_hits = 0.0f;
     float refl_dist_acc = 0.0f;
     float refl_dist_cnt = 0.0f;
     uint prim_oid = 0u;
@@ -3399,6 +3419,8 @@ kernel void kernel_pathtrace(
             // Owen-scrambled ZSobol for blue-noise pixel AA + lens bokeh (zero live registers inside bounce loop).
             ZSobolState zs = zsobol_init(gid.x, gid.y, s, log2_spp, fp.flags_seed.z);
             if (spp > 1u) u_pix = zsobol_next_2d(zs);
+            // Assumes the Cycles default filter and width; the exporter does not pass filter_type/filter_width yet.
+            if (spp > 1u && fp.path_clamp.z > 0.5f) u_pix = blackman_harris_pixel(u_pix);
             u_lens = zsobol_lens_sample(zs, fp.lens.x > 0.0f);
         }
         float3 ray_o;
@@ -3673,6 +3695,11 @@ kernel void kernel_pathtrace(
                     refl_dist_cnt += 1.0f;
                 }
 
+                if (pass == 0u && bounce == 0u) {
+                    guide_alb += sp.base_color;
+                    guide_n += sp.n;
+                    guide_hits += 1.0f;
+                }
                 if (pass == 0u && bounce == 0u && s == 0u) {
                     prim_alb = sp.base_color;
                     prim_n = sp.n;
@@ -4001,6 +4028,12 @@ kernel void kernel_pathtrace(
     float inv_n = 1.0f / float(max(samples_taken, 1u));
     GpuPixelOut po;
     po.beauty_alpha = float4(max(sum_rad * inv_n, float3(0.0f)), clamp(alpha_acc * inv_n, 0.0f, 1.0f));
+    if (average_guides) {
+        // Samples that miss count as white albedo and zero normal, same as a fully missed pixel.
+        guide_alb += float3(max(float(samples_taken) - guide_hits, 0.0f));
+        prim_alb = guide_alb * inv_n;
+        prim_n = guide_n * inv_n;
+    }
     po.albedo_rough = float4(prim_alb, prim_r);
     po.normal_depth = float4(prim_n, prim_z);
     float var = (samples_taken > 1u) ? (w_m2 / float(samples_taken * (samples_taken - 1u))) : 0.0f;

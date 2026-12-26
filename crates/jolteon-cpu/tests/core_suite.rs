@@ -471,3 +471,36 @@ fn filmic_matches_blender_neutral_display_swatches() {
         }
     }
 }
+
+#[test]
+fn mirrored_glb_node_keeps_winding_and_normals_on_the_same_side() {
+    // One +Z triangle used by a plain node and by a node mirrored in X.
+    let mut bin: Vec<u8> = Vec::new();
+    for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]] {
+        for c in v { bin.extend_from_slice(&c.to_le_bytes()); }
+    }
+    let mut json = String::from(
+        r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":72}],"bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1}}]}],"nodes":[{"name":"plain","mesh":0},{"name":"mirrored","mesh":0,"scale":[-1,1,1]}]}"#,
+    ).into_bytes();
+    while json.len() % 4 != 0 { json.push(b' '); }
+    let mut glb = b"glTF".to_vec();
+    glb.extend(2u32.to_le_bytes());
+    glb.extend(((28 + json.len() + bin.len()) as u32).to_le_bytes());
+    glb.extend((json.len() as u32).to_le_bytes());
+    glb.extend(b"JSON");
+    glb.extend(&json);
+    glb.extend((bin.len() as u32).to_le_bytes());
+    glb.extend(b"BIN\0");
+    glb.extend(&bin);
+
+    let mut scene = Scene::default();
+    let objs = load_scene_bytes(&mut scene, &glb, "glb", "asset").expect("glb load failed");
+    assert_eq!(objs.len(), 2);
+    for oi in objs {
+        let obj = &scene.objects[oi];
+        let mesh = &scene.meshes[obj.mesh_idx];
+        let [a, b, c] = mesh.indices[0].map(|i| obj.transform.transform_point(mesh.positions[i as usize]));
+        let world_n = obj.transform.transform_vector(mesh.normals[0]);
+        assert!((b - a).cross(c - a).dot(world_n) > 0.0, "{}: winding faces away from its normal", obj.name);
+    }
+}

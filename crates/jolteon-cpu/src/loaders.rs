@@ -1261,6 +1261,8 @@ fn load_gltf_core<'a>(
     scene.objects.reserve(nodes.len());
     let yup_to_zup = Mat4::yup_to_zup();
 
+    let mut mirrored = std::collections::HashMap::new();
+
     #[allow(clippy::too_many_arguments)]
     fn visit_node(
         ni: usize,
@@ -1272,6 +1274,7 @@ fn load_gltf_core<'a>(
         alias: &str,
         scene: &mut Scene,
         out_objs: &mut Vec<usize>,
+        mirrored: &mut std::collections::HashMap<usize, usize>,
     ) {
         let Some(node) = nodes.get(ni) else { return };
         let local_m = parse_gltf_node_matrix(node);
@@ -1288,6 +1291,18 @@ fn load_gltf_core<'a>(
                     alias.to_string()
                 } else {
                     format!("{alias}_{mi}")
+                };
+                // Mirroring transforms reverse winding (glTF 2.0 §3.7.4). Surface hits derive their
+                // side from winding, so give mirrored nodes a mesh whose winding matches its normals.
+                let s_mesh = if basis_det(&world_m) < 0.0 {
+                    *mirrored.entry(s_mesh).or_insert_with(|| {
+                        let mut flipped = Mesh::clone(&scene.meshes[s_mesh]);
+                        for tri in &mut flipped.indices { tri.swap(1, 2); }
+                        for t in &mut flipped.tangents { t[3] = -t[3]; }
+                        scene.add_prepared_mesh(flipped)
+                    })
+                } else {
+                    s_mesh
                 };
                 let mut obj = SceneObject::new(0, &obj_name, s_mesh);
                 obj.set_transform(world_m);
@@ -1387,7 +1402,7 @@ fn load_gltf_core<'a>(
 
         for ch in node.get("children").and_then(|v| v.as_arr()).unwrap_or(&[]) {
             if let Some(ci) = ch.as_usize() {
-                visit_node(ci, world_m, nodes, mesh_ids, cameras_j, khr_lights, alias, scene, out_objs);
+                visit_node(ci, world_m, nodes, mesh_ids, cameras_j, khr_lights, alias, scene, out_objs, mirrored);
             }
         }
     }
@@ -1405,7 +1420,7 @@ fn load_gltf_core<'a>(
     } else {
         for ni in 0..nodes.len() {
             if !has_parent[ni] {
-                visit_node(ni, yup_to_zup, nodes, &mesh_scene_ids, cameras_j, khr_lights, alias, scene, &mut created_objs);
+                visit_node(ni, yup_to_zup, nodes, &mesh_scene_ids, cameras_j, khr_lights, alias, scene, &mut created_objs, &mut mirrored);
             }
         }
     }
@@ -1723,6 +1738,12 @@ fn parse_usda_u32_array(block: &str, marker: &str) -> Vec<u32> {
     let rest = &block[s + marker.len()..];
     let Some(e) = rest.find(']') else { return Vec::new() };
     rest[..e].split(',').filter_map(|p| p.trim().parse().ok()).collect()
+}
+
+/// Determinant of the upper 3x3 basis; negative when the transform mirrors.
+fn basis_det(m: &Mat4) -> f32 {
+    let c = |i: usize| Vec3::new(m.cols[i][0], m.cols[i][1], m.cols[i][2]);
+    c(0).dot(c(1).cross(c(2)))
 }
 
 /// Remap an equirectangular environment image from Blender Cycles' horizontal convention
