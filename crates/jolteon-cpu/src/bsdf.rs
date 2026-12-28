@@ -1222,7 +1222,25 @@ impl SurfacePoint {
             }
             flags |= LOBE_FUZZ;
         }
+        let mut closure_weight = 1.0;
         if !mat.svm.is_empty() {
+            let mut hit = jolteon_ir::shader::ShaderHit::new(pos, uv_x);
+            hit.backfacing = !front_face;
+            hit.camera_ray = bounce == 0;
+            if let Some((scene, _)) = bvh_ctx {
+                // Secondary rays report their distance to the camera, not to the previous
+                // hit; pass the ray length through resolve when a CPU shader needs it.
+                hit.ray_length = (pos - scene.camera.pos).len();
+                hit.step = jolteon_ir::shader::ShaderHit::bump_step(hit.ray_length);
+                let onb = Onb::from_normal(sn);
+                (hit.tangent, hit.bitangent) = (onb.t, onb.b);
+                if let Some(obj) = scene.objects.get(obj_idx as usize) {
+                    hit.object = [pos, pos + onb.t * hit.step, pos + onb.b * hit.step].map(|p| {
+                        let p = obj.inv_transform.transform_point(p);
+                        Vec3::new(p.x, -p.z, p.y)
+                    });
+                }
+            }
             let mut surface = jolteon_ir::shader::ShaderSurface {
                 base: base_color,
                 rough: roughness,
@@ -1232,16 +1250,20 @@ impl SurfacePoint {
                 ior,
                 dispersion,
                 coat,
+                normal: sn,
+                weight: 1.0,
             };
-            surface.shade(&mat.svm, pos, sn, uv_x);
-            base_color = surface.base;
+            surface.shade(&mat.svm, &hit);
+            sn = surface.normal;
+            closure_weight = surface.weight;
+            base_color = surface.base * closure_weight;
             roughness = surface.rough;
             metalness = surface.metallic;
             emission = surface.emission;
             trans_color = surface.trans_color;
             ior = surface.ior;
             dispersion = surface.dispersion;
-            coat = surface.coat;
+            coat = surface.coat * closure_weight;
             flags &= !(LOBE_METAL | LOBE_EMISSION | LOBE_COAT);
             if emission.max_elem() > 1e-5 {
                 flags |= LOBE_EMISSION;
@@ -1316,7 +1338,7 @@ impl SurfacePoint {
             alpha_y,
             ior: ior.clamp(1.01, 3.0),
             specular_color: Vec3::from_array(p.specular_color).clamp(0.0, 1.0),
-            specular_weight: p.specular_weight.clamp(0.0, 1.0),
+            specular_weight: p.specular_weight.clamp(0.0, 1.0) * closure_weight,
             transmission_weight: p.transmission_weight.clamp(0.0, 1.0),
             transmission_color: trans_color.clamp(0.0, 1.0),
             transmission_depth: p.transmission_depth.max(0.0),

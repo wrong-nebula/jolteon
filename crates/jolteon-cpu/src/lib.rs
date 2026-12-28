@@ -15,6 +15,8 @@ pub mod bsdf;
 pub mod encode;
 pub mod env;
 pub mod fast_eevee;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod film;
 pub mod fixtures;
 pub mod jpeg;
 pub mod loaders;

@@ -589,7 +589,9 @@ fn load_gltf_core<'a>(
     #[cfg(target_arch = "wasm32")]
     let _ = base_dir;
 
-    // Decode images in bounded batches (max 2 concurrent) + box-filter cap >1024px to keep peak RSS low!
+    // Decode images in bounded batches (max 2 concurrent) + box-filter size cap to keep peak RSS low!
+    // The cap keeps the worst case near 1 GiB: a few 4K screens stay sharp, a big set is reduced.
+    let max_dim = match images.len() { 0..=16 => 4096, 17..=64 => 2048, _ => 1024 };
     fn downscale_rgba_cap(mut w: u32, mut h: u32, mut rgba: Vec<u8>, max_dim: u32) -> (u32, u32, Vec<u8>) {
         while w > max_dim || h > max_dim {
             let nw = (w / 2).max(1);
@@ -632,7 +634,7 @@ fn load_gltf_core<'a>(
             ImgSource::None => None,
         };
         if let Some((w, h, rgba)) = dec {
-            let (cw, ch, crgba) = downscale_rgba_cap(w, h, rgba, 1024);
+            let (cw, ch, crgba) = downscale_rgba_cap(w, h, rgba, max_dim);
             // SAFETY: each index `img_i` exclusively writes `decoded_images[img_i]`.
             unsafe {
                 *(dec_ptr as *mut Option<(u32, u32, std::sync::Arc<Vec<u8>>)>).add(img_i) =
@@ -1146,88 +1148,9 @@ fn load_gltf_core<'a>(
                 });
             }
         }
-        if let Some(rgb) = extras.get("jolteon_world").and_then(JVal::as_vec3) {
-            scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::from_array(rgb));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(world_env) = extras.get("jolteon_world_env") {
-            let resolved_path: Option<std::path::PathBuf> = world_env
-                .get("path")
-                .and_then(JVal::as_str)
-                .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    let ext = world_env.get("sidecar_ext").and_then(JVal::as_str)?;
-                    let ext_clean = ext.trim_start_matches('.');
-                    source_file.map(|p| p.with_extension(format!("world.{ext_clean}")))
-                });
-            if let Some(env_path) = resolved_path {
-                if let Ok(bytes) = std::fs::read(&env_path) {
-                    let name = env_path.to_string_lossy();
-                    if let Ok(tex) = crate::env::load_env_image(&name, &bytes) {
-                        let strength = world_env.get("strength").and_then(JVal::as_f32).unwrap_or(1.0);
-                        let rot_deg = world_env.get("rotation_deg").and_then(JVal::as_f32).unwrap_or(0.0);
-                        let bg_ev = world_env.get("bg_ev").and_then(JVal::as_f32).unwrap_or(0.0);
-                        if strength <= 0.0 {
-                            scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
-                        } else {
-                            scene.env.preset = jolteon_ir::EnvPreset::Hdri(remap_blender_equirect(tex));
-                            scene.env.exposure_ev = strength.log2();
-                            scene.env.rotation_deg = rot_deg;
-                            scene.env.bg_exposure_ev = bg_ev;
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(world_sky) = extras.get("jolteon_world_sky") {
-            let strength = world_sky.get("strength").and_then(JVal::as_f32).unwrap_or(1.0);
-            if strength <= 0.0 {
-                scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
-            } else {
-                scene.env.preset = jolteon_ir::EnvPreset::PhysicalSky {
-                    sun_elevation_deg: world_sky.get("sun_elevation_deg").and_then(JVal::as_f32).unwrap_or(38.0),
-                    sun_azimuth_deg: world_sky.get("sun_azimuth_deg").and_then(JVal::as_f32).unwrap_or(40.0),
-                    air_density: world_sky.get("air_density").and_then(JVal::as_f32).unwrap_or(1.0),
-                    dust_density: world_sky.get("dust_density").and_then(JVal::as_f32).unwrap_or(1.0),
-                    ozone_density: world_sky.get("ozone_density").and_then(JVal::as_f32).unwrap_or(1.0),
-                    altitude_m: world_sky.get("altitude_m").and_then(JVal::as_f32).unwrap_or(0.0),
-                };
-                scene.env.exposure_ev = strength.log2();
-                scene.env.rotation_deg = 0.0;
-                scene.env.bg_exposure_ev = 0.0;
-            }
-        }
-        if let Some(world_vol) = extras.get("jolteon_world_volume") {
-            let density = world_vol.get("density").and_then(JVal::as_f32).unwrap_or(0.0).max(0.0);
-            if density > 1e-6 {
-                scene.volume.density = density;
-                if let Some(c) = world_vol.get("color").and_then(JVal::as_vec3) {
-                    scene.volume.color = Vec3::from_array(c).clamp(0.0, 1.0);
-                }
-                if let Some(g) = world_vol.get("anisotropy").and_then(JVal::as_f32) {
-                    scene.volume.anisotropy = g.clamp(-0.95, 0.95);
-                }
-                if let Some(e) = world_vol.get("emission").and_then(JVal::as_vec3) {
-                    scene.volume.emission = Vec3::from_array(e).max(Vec3::ZERO);
-                }
-            }
-        }
+        apply_world_extras(scene, extras, source_file);
         for area in extras.get("jolteon_area_lights").and_then(JVal::as_arr).unwrap_or_default() {
-            let vector = |key| area.get(key).and_then(JVal::as_vec3).map(Vec3::from_array);
-            let (Some(pos), Some(dir), Some(up), Some(color)) =
-                (vector("pos"), vector("dir"), vector("up"), vector("color")) else { continue };
-            let name = area.get("name").and_then(JVal::as_str).unwrap_or("area");
-            let width = area.get("width").and_then(JVal::as_f32).unwrap_or(1.0);
-            let height = area.get("height").and_then(JVal::as_f32).unwrap_or(width);
-            let power = area.get("power").and_then(JVal::as_f32).unwrap_or(0.0);
-            let mut light = if area.get("shape").and_then(JVal::as_str) == Some("DISK") {
-                Light::area_disk(name, pos, pos + dir, width * 0.5, color, power)
-            } else {
-                Light::area_rect(name, pos, pos + dir, width, height, color, power)
-            };
-            light.mesh_emitter = area.get("shape").and_then(JVal::as_str) == Some("EMITTER");
-            light.up = up;
-            light.falloff_smooth = area.get("smooth").and_then(JVal::as_f32).unwrap_or(0.0).max(0.0);
+            let Some(mut light) = light_from_extras(area) else { continue };
             if let Some(profile) = area.get("profile").and_then(JVal::as_arr) {
                 if profile.len() == 8 * 8 * 3 {
                     let values: Vec<f32> = profile.iter().map(|v| v.as_f32().unwrap_or_default()).collect();
@@ -1238,10 +1161,9 @@ fn load_gltf_core<'a>(
                             rgba.extend(rgb.iter().map(|c| (c / scale * 255.0).round() as u8));
                             rgba.push(255);
                         }
-                        let id = scene.add_texture(Texture2D::from_rgba8(name, 8, 8, rgba, false));
+                        let id = scene.add_texture(Texture2D::from_rgba8(light.name.clone(), 8, 8, rgba, false));
                         light.angular_profile = Some((id, scale));
                     }
-                    light.visible_camera = area.get("camera_visible").and_then(JVal::as_bool).unwrap_or(false);
                 }
             }
             scene.lights.push(light);
@@ -1261,6 +1183,8 @@ fn load_gltf_core<'a>(
     scene.objects.reserve(nodes.len());
     let yup_to_zup = Mat4::yup_to_zup();
 
+    let mut mirrored = std::collections::HashMap::new();
+
     #[allow(clippy::too_many_arguments)]
     fn visit_node(
         ni: usize,
@@ -1272,6 +1196,7 @@ fn load_gltf_core<'a>(
         alias: &str,
         scene: &mut Scene,
         out_objs: &mut Vec<usize>,
+        mirrored: &mut std::collections::HashMap<usize, usize>,
     ) {
         let Some(node) = nodes.get(ni) else { return };
         let local_m = parse_gltf_node_matrix(node);
@@ -1289,8 +1214,21 @@ fn load_gltf_core<'a>(
                 } else {
                     format!("{alias}_{mi}")
                 };
+                // Mirroring transforms reverse winding (glTF 2.0 §3.7.4). Surface hits derive their
+                // side from winding, so give mirrored nodes a mesh whose winding matches its normals.
+                let s_mesh = if basis_det(&world_m) < 0.0 {
+                    *mirrored.entry(s_mesh).or_insert_with(|| {
+                        let mut flipped = Mesh::clone(&scene.meshes[s_mesh]);
+                        for tri in &mut flipped.indices { tri.swap(1, 2); }
+                        for t in &mut flipped.tangents { t[3] = -t[3]; }
+                        scene.add_prepared_mesh(flipped)
+                    })
+                } else {
+                    s_mesh
+                };
                 let mut obj = SceneObject::new(0, &obj_name, s_mesh);
                 obj.set_transform(world_m);
+                obj.visible_camera = node.get("extras").and_then(|e| e.get("jolteon_visible_camera")).and_then(JVal::as_bool).unwrap_or(true);
                 obj.casts_shadow = node.get("extras").and_then(|e| e.get("jolteon_visible_shadow")).and_then(JVal::as_bool).unwrap_or(true);
                 obj.is_collision_hull = is_collision_hull_name(&obj_name) || is_collision_hull_name(mname);
                 obj.lod_level = detect_lod_level(&obj_name).max(detect_lod_level(mname));
@@ -1387,7 +1325,7 @@ fn load_gltf_core<'a>(
 
         for ch in node.get("children").and_then(|v| v.as_arr()).unwrap_or(&[]) {
             if let Some(ci) = ch.as_usize() {
-                visit_node(ci, world_m, nodes, mesh_ids, cameras_j, khr_lights, alias, scene, out_objs);
+                visit_node(ci, world_m, nodes, mesh_ids, cameras_j, khr_lights, alias, scene, out_objs, mirrored);
             }
         }
     }
@@ -1405,7 +1343,7 @@ fn load_gltf_core<'a>(
     } else {
         for ni in 0..nodes.len() {
             if !has_parent[ni] {
-                visit_node(ni, yup_to_zup, nodes, &mesh_scene_ids, cameras_j, khr_lights, alias, scene, &mut created_objs);
+                visit_node(ni, yup_to_zup, nodes, &mesh_scene_ids, cameras_j, khr_lights, alias, scene, &mut created_objs, &mut mirrored);
             }
         }
     }
@@ -1723,6 +1661,110 @@ fn parse_usda_u32_array(block: &str, marker: &str) -> Vec<u32> {
     let rest = &block[s + marker.len()..];
     let Some(e) = rest.find(']') else { return Vec::new() };
     rest[..e].split(',').filter_map(|p| p.trim().parse().ok()).collect()
+}
+
+/// Determinant of the upper 3x3 basis; negative when the transform mirrors.
+pub(crate) fn basis_det(m: &Mat4) -> f32 {
+    let c = |i: usize| Vec3::new(m.cols[i][0], m.cols[i][1], m.cols[i][2]);
+    c(0).dot(c(1).cross(c(2)))
+}
+
+/// World background, environment map, sky and volume written by the Blender exporter.
+pub(crate) fn apply_world_extras(scene: &mut Scene, extras: &JVal, source_file: Option<&std::path::Path>) {
+    let _ = source_file;
+    if let Some(rgb) = extras.get("jolteon_world").and_then(JVal::as_vec3) {
+        scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::from_array(rgb));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(world_env) = extras.get("jolteon_world_env") {
+        let resolved_path: Option<std::path::PathBuf> = world_env
+            .get("path")
+            .and_then(JVal::as_str)
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let ext = world_env.get("sidecar_ext").and_then(JVal::as_str)?;
+                let ext_clean = ext.trim_start_matches('.');
+                source_file.map(|p| p.with_extension(format!("world.{ext_clean}")))
+            });
+        if let Some(env_path) = resolved_path {
+            if let Ok(bytes) = std::fs::read(&env_path) {
+                let name = env_path.to_string_lossy();
+                if let Ok(tex) = crate::env::load_env_image(&name, &bytes) {
+                    let strength = world_env.get("strength").and_then(JVal::as_f32).unwrap_or(1.0);
+                    let rot_deg = world_env.get("rotation_deg").and_then(JVal::as_f32).unwrap_or(0.0);
+                    let bg_ev = world_env.get("bg_ev").and_then(JVal::as_f32).unwrap_or(0.0);
+                    if strength <= 0.0 {
+                        scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+                    } else {
+                        scene.env.preset = jolteon_ir::EnvPreset::Hdri(remap_blender_equirect(tex));
+                        scene.env.exposure_ev = strength.log2();
+                        scene.env.rotation_deg = rot_deg;
+                        scene.env.bg_exposure_ev = bg_ev;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(world_sky) = extras.get("jolteon_world_sky") {
+        let strength = world_sky.get("strength").and_then(JVal::as_f32).unwrap_or(1.0);
+        if strength <= 0.0 {
+            scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+        } else {
+            scene.env.preset = jolteon_ir::EnvPreset::PhysicalSky {
+                sun_elevation_deg: world_sky.get("sun_elevation_deg").and_then(JVal::as_f32).unwrap_or(38.0),
+                sun_azimuth_deg: world_sky.get("sun_azimuth_deg").and_then(JVal::as_f32).unwrap_or(40.0),
+                air_density: world_sky.get("air_density").and_then(JVal::as_f32).unwrap_or(1.0),
+                dust_density: world_sky.get("dust_density").and_then(JVal::as_f32).unwrap_or(1.0),
+                ozone_density: world_sky.get("ozone_density").and_then(JVal::as_f32).unwrap_or(1.0),
+                altitude_m: world_sky.get("altitude_m").and_then(JVal::as_f32).unwrap_or(0.0),
+            };
+            scene.env.exposure_ev = strength.log2();
+            scene.env.rotation_deg = 0.0;
+            scene.env.bg_exposure_ev = 0.0;
+        }
+    }
+    if let Some(world_vol) = extras.get("jolteon_world_volume") {
+        let density = world_vol.get("density").and_then(JVal::as_f32).unwrap_or(0.0).max(0.0);
+        if density > 1e-6 {
+            scene.volume.density = density;
+            if let Some(c) = world_vol.get("color").and_then(JVal::as_vec3) {
+                scene.volume.color = Vec3::from_array(c).clamp(0.0, 1.0);
+            }
+            if let Some(g) = world_vol.get("anisotropy").and_then(JVal::as_f32) {
+                scene.volume.anisotropy = g.clamp(-0.95, 0.95);
+            }
+            if let Some(e) = world_vol.get("emission").and_then(JVal::as_vec3) {
+                scene.volume.emission = Vec3::from_array(e).max(Vec3::ZERO);
+            }
+        }
+    }
+}
+
+/// One lamp written by the Blender exporter, in Z-up world space.
+pub(crate) fn light_from_extras(area: &JVal) -> Option<Light> {
+    let vector = |key| area.get(key).and_then(JVal::as_vec3).map(Vec3::from_array);
+    let (Some(pos), Some(dir), Some(up), Some(color)) =
+        (vector("pos"), vector("dir"), vector("up"), vector("color")) else { return None };
+    let name = area.get("name").and_then(JVal::as_str).unwrap_or("area");
+    let width = area.get("width").and_then(JVal::as_f32).unwrap_or(1.0);
+    let height = area.get("height").and_then(JVal::as_f32).unwrap_or(width);
+    let power = area.get("power").and_then(JVal::as_f32).unwrap_or(0.0);
+    let shape = area.get("shape").and_then(JVal::as_str).unwrap_or("RECTANGLE");
+    let radius = area.get("radius").and_then(JVal::as_f32).unwrap_or(0.05);
+    let angle = |key, default| area.get(key).and_then(JVal::as_f32).unwrap_or(default);
+    let mut light = match shape {
+        "DISK" => Light::area_disk(name, pos, pos + dir, width * 0.5, color, power),
+        "SUN" => Light::sun(name, -dir, color, power, angle("angle_deg", 0.53)),
+        "SPOT" => Light::spot(name, pos, dir, color, power, angle("spot_angle", 0.8), angle("spot_blend", 0.15), radius),
+        "POINT" => Light::point(name, pos, color, power, radius),
+        _ => Light::area_rect(name, pos, pos + dir, width, height, color, power),
+    };
+    light.mesh_emitter = shape == "EMITTER";
+    light.up = up;
+    light.falloff_smooth = area.get("smooth").and_then(JVal::as_f32).unwrap_or(0.0).max(0.0);
+    light.visible_camera = area.get("camera_visible").and_then(JVal::as_bool).unwrap_or(false);
+    light.visible_glossy = area.get("glossy_visible").and_then(JVal::as_bool).unwrap_or(true);
+    Some(light)
 }
 
 /// Remap an equirectangular environment image from Blender Cycles' horizontal convention

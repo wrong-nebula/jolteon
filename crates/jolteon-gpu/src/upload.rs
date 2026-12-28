@@ -163,7 +163,7 @@ pub struct GpuLight {
     pub color_sy: [f32; 4],  // rgb = color/rad, w = size_y or outer_angle or area
     pub extra: [f32; 4],     // sun/point/spot: [ang/blend, rad, prob, area]; area: [lu.xyz, prob]
     pub cdf_info: [f32; 4],  // x = pick_prob, y = cumulative_cdf, z = power_weight, w = 0
-    pub shape: [f32; 4],     // x = feather (0..0.98), y = spread_rad, z = 0, w = 0
+    pub shape: [f32; 4],     // x = feather (0..0.98), y = spread_rad, z = hidden from glossy rays, w = 0
 }
 const _: () = assert!(std::mem::size_of::<GpuLight>() == 128);
 
@@ -277,6 +277,7 @@ pub fn plan_instanced_scene(
     scene: &Scene,
     include_hulls: bool,
     lod_level: u8,
+    keep_instances: bool,
 ) -> InstancedScenePlan {
     let mat_cap = scene.materials.len().saturating_sub(1) as u32;
     let mat_is_alpha: Vec<bool> = scene
@@ -295,11 +296,17 @@ pub fn plan_instanced_scene(
         .map(|m| m.detail.is_collimated())
         .collect();
 
+    let mat_uses_object: Vec<bool> = scene
+        .materials
+        .iter()
+        .map(|m| jolteon_ir::shader::reads_object_space(&m.svm))
+        .collect();
+
     // 1. Collect visible objects and count per-mesh references to separate shared vs single-use meshes.
     let mut visible_objs: Vec<usize> = Vec::with_capacity(scene.objects.len());
     let mut mesh_ref_count: Vec<u32> = vec![0; scene.meshes.len()];
     for (oi, obj) in scene.objects.iter().enumerate() {
-        if !obj.visible || (obj.is_collision_hull && !include_hulls) || obj.lod_level != lod_level {
+        if !(obj.visible || keep_instances) || (obj.is_collision_hull && !include_hulls) || obj.lod_level != lod_level {
             continue;
         }
         let Some(mesh) = scene.meshes.get(obj.mesh_idx) else {
@@ -367,7 +374,9 @@ pub fn plan_instanced_scene(
             (m_alpha, m_trans, m_coll)
         };
         let eff_shadow = obj.casts_shadow && !inst_coll;
-        let mask = if !obj.visible_camera {
+        let mask = if !obj.visible {
+            0 // resident for a later frame of the sequence
+        } else if !obj.visible_camera {
             MASK_FLAG_SHADOW
         } else {
             match (inst_alpha, inst_trans, eff_shadow) {
@@ -384,7 +393,16 @@ pub fn plan_instanced_scene(
         obj_info.push((oi, inst_alpha, inst_trans, mask, has_normals, has_tangents));
         // Coalesce small/medium single-use static objects (`<= 50k` tris each); leave mega-meshes
         // as individual BLASes so the GPU BVH builder can construct them concurrently.
-        if can_pack_16 && mesh_ref_count[obj.mesh_idx] == 1 && mesh.indices.len() <= 50_000 {
+        let uses_object = match obj.material_override {
+            Some(ov) => mat_uses_object.get(ov as usize).copied().unwrap_or(false),
+            None => mesh.tri_materials.iter().any(|&m| mat_uses_object.get(m as usize).copied().unwrap_or(false)),
+        };
+        if can_pack_16
+            && !keep_instances
+            && !uses_object
+            && mesh_ref_count[obj.mesh_idx] == 1
+            && mesh.indices.len() <= 50_000
+        {
             static_buckets.entry((mask, has_normals, has_tangents)).or_default().push(oi);
         }
     }
@@ -982,7 +1000,7 @@ pub fn pack_scene_metadata_only(
                     color_sy: [rad.x, rad.y, rad.z, size_y],
                     extra: [lu.x, lu.y, lu.z, prob],
                     cdf_info,
-                    shape: [feather, spread_rad, 0.0, 0.0],
+                    shape: [feather, spread_rad, u8::from(!l.visible_glossy) as f32, 0.0],
                 });
             }
             LightKind::AreaDisk { radius, spread_rad } => {
@@ -996,7 +1014,7 @@ pub fn pack_scene_metadata_only(
                     color_sy: [rad.x, rad.y, rad.z, PI * radius * radius],
                     extra: [lu.x, lu.y, lu.z, prob],
                     cdf_info,
-                    shape: [feather, spread_rad, 0.0, 0.0],
+                    shape: [feather, spread_rad, u8::from(!l.visible_glossy) as f32, 0.0],
                 });
             }
         }
@@ -1158,7 +1176,9 @@ pub fn build_frame_params(
     } else {
         (cam.pos, r, u, f, half_w, half_h)
     };
-    let adaptive_thr = if cfg.spp >= 16 && cfg.adaptive_threshold > 0.0 {
+    // Behind an open lens a pixel sees a small far light in a few samples only: the first eight
+    // agree that it is dark, and stopping there loses the light from its bokeh disc.
+    let adaptive_thr = if cfg.spp >= 16 && cfg.adaptive_threshold > 0.0 && cam.aperture_radius() <= 0.0 {
         cfg.adaptive_threshold
     } else {
         0.0

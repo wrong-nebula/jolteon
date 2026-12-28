@@ -37,7 +37,9 @@ pub fn compile(source: &str) -> Result<Vec<SvmOp>, String> {
             "rough" => Some(op::SET_ROUGH),
             "metallic" => Some(op::SET_METALLIC),
             "emission" => Some(op::SET_EMISSION),
-            "pos" | "uv" | "normal" => return Err(format!("shader: '{name}' is read-only")),
+            "normal" => Some(op::SET_NORMAL),
+            "weight" => Some(op::SET_WEIGHT),
+            "pos" | "uv" | "obj" | "obj_dx" | "obj_dy" | "ray_length" | "backfacing" | "camera_ray" => return Err(format!("shader: '{name}' is read-only")),
             _ => None,
         };
         let value = if let Some(output) = output {
@@ -50,7 +52,7 @@ pub fn compile(source: &str) -> Result<Vec<SvmOp>, String> {
     }
     if !writes_surface {
         return Err(
-            "shader: assign at least one of base, rough, metallic, emission, ior, dispersion, coat, trans_color"
+            "shader: assign at least one of base, rough, metallic, emission, ior, dispersion, coat, trans_color, normal, weight"
                 .into(),
         );
     }
@@ -169,6 +171,16 @@ impl Parser<'_, '_> {
         let name = &source[..len];
         self.rest = &source[len..];
         if self.take('(') {
+            if name == "gate" {
+                // gate(condition, value): zero when the condition is zero, without running `value`.
+                let condition = self.expression(0, depth + 1)?;
+                self.require(',')?;
+                let gate = self.emit(op::GATE, [condition, 0, 0])? as usize;
+                let value = self.expression(0, depth + 1)?;
+                self.program[gate].b = (self.program.len() - gate - 1) as u32;
+                self.require(')')?;
+                return self.emit(op::SELECT, [condition, value, 0]);
+            }
             let (opcode, arity) = match name {
                 "sin" => (op::SIN, 1),
                 "cos" => (op::COS, 1),
@@ -180,6 +192,11 @@ impl Parser<'_, '_> {
                 "y" => (op::Y, 1),
                 "z" => (op::Z, 1),
                 "noise" => (op::NOISE, 1),
+                "exp" => (op::EXP, 1),
+                "pow" => (op::POW, 2),
+                "noise4" => (op::NOISE4, 3),
+                "voronoi4" => (op::VORONOI4, 3),
+                "bump" => (op::BUMP, 3),
                 "min" => (op::MIN, 2),
                 "max" => (op::MAX, 2),
                 "dot" => (op::DOT, 2),
@@ -195,6 +212,13 @@ impl Parser<'_, '_> {
                 *arg = self.expression(0, depth + 1)?;
             }
             self.require(')')?;
+            if let (op::RGB, [.., a, b, c]) = (opcode, self.program.as_slice()) {
+                if [a, b, c].iter().all(|i| i.op == op::CONSTANT) && args[0] as usize + 3 == self.program.len() {
+                    let vector = [a.a, b.a, c.a];
+                    self.program.truncate(args[0] as usize);
+                    return self.emit(op::VECTOR, vector);
+                }
+            }
             return self.emit(opcode, args);
         }
         if let Some(value) = self.names.get(name) {
@@ -212,8 +236,26 @@ impl Parser<'_, '_> {
             "rough" => op::ROUGH,
             "metallic" => op::METALLIC,
             "emission" => op::EMISSION,
+            "weight" => op::WEIGHT,
+            "obj" => op::OBJECT,
+            "obj_dx" => op::OBJECT_DX,
+            "obj_dy" => op::OBJECT_DY,
+            "ray_length" => op::RAY_LENGTH,
+            "backfacing" => op::BACKFACING,
+            "camera_ray" => op::CAMERA_RAY,
             _ => return Err(format!("shader: unknown variable '{name}'")),
         };
+        // Ray inputs never change, so read each once. A gate may have skipped the ones inside it.
+        let fixed = matches!(opcode, op::POSITION | op::UV | op::OBJECT | op::OBJECT_DX | op::OBJECT_DY)
+            || matches!(opcode, op::RAY_LENGTH | op::BACKFACING | op::CAMERA_RAY);
+        let mut gated = 0;
+        for (index, inst) in self.program.iter().enumerate().filter(|_| fixed) {
+            if inst.op == op::GATE {
+                gated = gated.max(index + inst.b as usize + 1);
+            } else if inst.op == opcode && index >= gated {
+                return Ok(index as u32);
+            }
+        }
         self.emit(opcode, [0; 3])
     }
 }
@@ -221,7 +263,10 @@ impl Parser<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{shader::ShaderSurface, Vec2, Vec3};
+    use crate::{
+        shader::{ShaderHit, ShaderSurface},
+        Vec2, Vec3,
+    };
 
     #[test]
     fn expressions_read_hit_inputs_and_drive_multiple_properties() {
@@ -235,8 +280,10 @@ mod tests {
             coat: 0.0,
             ior: 1.0,
             dispersion: 1.0,
+            normal: Vec3::Z,
+            weight: 1.0,
         };
-        surface.shade(&ops, Vec3::ZERO, Vec3::Z, Vec2::new(0.25, 0.0));
+        surface.shade(&ops, &ShaderHit::new(Vec3::ZERO, Vec2::new(0.25, 0.0)));
         assert_eq!(surface.base, Vec3::new(0.75, 0.0, 0.25));
         assert_eq!(surface.emission, surface.base * 2.0);
         assert_eq!(
@@ -244,6 +291,41 @@ mod tests {
             (0.2, 0.25, 1.0)
         );
         assert_eq!((surface.ior, surface.dispersion), (1.5, 0.0));
+    }
+
+    #[test]
+    fn repeated_inputs_and_constant_vectors_take_one_instruction() {
+        assert_eq!(compile("base=pos*pos+rgb(1,2,3)*rgb(1,2,3)").unwrap().len(), 7);
+        // `obj` read inside the gate may be missing, so it is read again after it.
+        assert_eq!(compile("a=gate(backfacing,obj); base=a+obj").unwrap().iter().filter(|i| i.op == op::OBJECT).count(), 2);
+    }
+
+    #[test]
+    fn gates_skip_work_and_bump_tilts_the_normal() {
+        let mut surface = ShaderSurface {
+            base: Vec3::ONE,
+            rough: 1.0,
+            metallic: 0.0,
+            emission: Vec3::ZERO,
+            trans_color: Vec3::ONE,
+            ior: 1.5,
+            dispersion: 0.0,
+            coat: 0.0,
+            normal: Vec3::Z,
+            weight: 1.0,
+        };
+        let ops = compile("emission=gate(backfacing,voronoi4(obj,0,1)); base=gate(camera_ray,0.5)*rgb(1,1,1); normal=bump(x(obj),x(obj_dx),x(obj_dy)); weight=exp(-ray_length)").unwrap();
+        let mut hit = ShaderHit::new(Vec3::ZERO, Vec2::new(0.0, 0.0));
+        hit.step = 0.01;
+        hit.object = [Vec3::ZERO, Vec3::X * 0.01, Vec3::ZERO];
+        hit.ray_length = 1.0;
+        surface.shade(&ops, &hit);
+        assert_eq!((surface.emission, surface.base), (Vec3::ZERO, Vec3::splat(0.5)));
+        assert!((surface.normal - Vec3::new(-0.5f32.sqrt(), 0.0, 0.5f32.sqrt())).len() < 1e-5);
+        assert!((surface.weight - (-1.0f32).exp()).abs() < 1e-6);
+        hit.backfacing = true;
+        surface.shade(&ops, &hit);
+        assert!(surface.emission.x > 0.0);
     }
 
     #[test]

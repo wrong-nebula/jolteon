@@ -1,4 +1,5 @@
-"""Run inside a background Blender process on an unsaved working copy of the scene."""
+"""Run inside a background Blender process on an unsaved working copy of the scene.
+`blender_shader.py` precedes this file in the script handed to Blender."""
 import math
 import sys
 from pathlib import Path
@@ -271,6 +272,24 @@ def check_bake_source(mat, socket, seen):
             check_bake_source(mat, pin, seen)
 
 
+def surface_plan(mat):
+    """Bake list of a material; graphs that cannot be baked become a surface program."""
+    trial = mat.copy()
+    try:
+        material_plan(trial)
+    except ValueError as error:
+        try:
+            program = SurfaceProgram(mat)
+            names = program.driven()
+            apply_program(mat, program, names, program.source_text(names))
+        except Unsupported as reason:
+            raise ValueError(f"{error}; as a surface program: {reason}") from error
+        return []
+    finally:
+        bpy.data.materials.remove(trial)
+    return material_plan(mat)
+
+
 def material_plan(mat):
     pbr = principled_surface(mat)
     if pbr is None:
@@ -466,8 +485,6 @@ def bake_materials(objects, plans):
 
 def camera_optics(scene):
     obj = scene.camera
-    if not obj:
-        return
     depsgraph = bpy.context.evaluated_depsgraph_get()
     cam = obj.evaluated_get(depsgraph)
     data = cam.data
@@ -484,7 +501,7 @@ def camera_optics(scene):
     aspect = (scene.render.resolution_x * scene.render.pixel_aspect_x /
               (scene.render.resolution_y * scene.render.pixel_aspect_y))
     horizontal = data.sensor_fit == "HORIZONTAL" or (data.sensor_fit == "AUTO" and aspect >= 1)
-    obj.data["jolteon_camera"] = {
+    return {
         "lens_mm": data.lens, "fstop": dof.aperture_fstop if dof.use_dof else 0.0,
         "blades": dof.aperture_blades, "rotation": dof.aperture_rotation, "ratio": dof.aperture_ratio,
         "focus": distance, "shift_x": data.shift_x * (1 if horizontal else 1 / aspect),
@@ -908,21 +925,71 @@ def export_world_lighting(scene, out_path, external_paths):
             scene["jolteon_world_sky"] = dict(sky_params, strength=strength)
         return
 
+    if spec is None and scene.camera and world and world.node_tree and not world_uses(world, {"LIGHT_PATH", "TEX_IMAGE"}):
+        # Any other camera-independent graph, such as a gradient sky, becomes an equirectangular map.
+        bake_world(world, out_path.with_suffix(".world.exr"))
+        scene["jolteon_world_env"] = {"strength": 1.0, "rotation_deg": 0.0, "bg_ev": 0.0, "sidecar_ext": ".exr"}
+        return
+
     if scene.camera and spec and spec[0] == "solid":
         scene["jolteon_world"] = list(spec[1])
 
 
-def scene_lighting(scene, objects, lights, out_path, external_paths):
+def area_light(obj, power, color, smooth):
+    light, matrix = obj.data, obj.matrix_world
+    scale = matrix.to_scale()
+    size_y = light.size_y if light.shape in {"RECTANGLE", "ELLIPSE"} else light.size
+    rotation = matrix.to_quaternion()
+    return {"name": obj.name, "pos": list(matrix.translation), "shape": light.shape,
+            "dir": list(rotation @ Vector((0, 0, -1))), "up": list(rotation @ Vector((0, 1, 0))),
+            "width": light.size * abs(scale.x), "height": size_y * abs(scale.y),
+            "color": color, "power": power, "smooth": smooth,
+            "camera_visible": bool(obj.visible_camera), "glossy_visible": bool(obj.visible_glossy)}
+
+
+def light_emission(obj):
+    """(power, colour, falloff smoothing, supported) of a lamp object."""
+    light = obj.data
+    power = light.energy * 2 ** getattr(light, "exposure", 0)
+    if hasattr(light, "normalize") and not light.normalize:
+        power *= light.area(matrix_world=obj.matrix_world)
+    color = [a * b for a, b in zip(light.color, getattr(light, "temperature_color", (1.0, 1.0, 1.0)))]
+    smooth = 0.0
+    supported = True
+    if light.node_tree:
+        output = light.node_tree.get_output_node("CYCLES")
+        emission = connected(output.inputs["Surface"]) if output else None
+        supported = emission and emission.type == "EMISSION"
+        if supported:
+            strength = socket_value(emission.inputs["Strength"])
+            tint = socket_value(emission.inputs["Color"])
+            if (isinstance(strength, bpy.types.NodeSocket) and strength.node.type == "LIGHT_FALLOFF"
+                    and strength.name == "Quadratic"):
+                falloff = strength.node
+                strength = socket_value(falloff.inputs["Strength"])
+                smooth = socket_value(falloff.inputs["Smooth"])
+            supported = isinstance(strength, (int, float)) and isinstance(smooth, (int, float)) and isinstance(tint, tuple)
+            if supported:
+                power *= strength
+                color = [a * b for a, b in zip(color, tint)]
+    return power, color, smooth if supported else 0.0, supported
+
+
+def scene_lighting(scene, objects, lights, out_path, external_paths, film):
     scene["jolteon_view_transform"] = scene.view_settings.view_transform
     scene["jolteon_exposure_ev"] = scene.view_settings.exposure
     scene["jolteon_cycles"] = dict(max_bounces=scene.cycles.max_bounces,
                                    direct_clamp=scene.cycles.sample_clamp_direct,
                                    indirect_clamp=scene.cycles.sample_clamp_indirect)
-    export_world_lighting(scene, out_path, external_paths)
+    if not film:
+        export_world_lighting(scene, out_path, external_paths)
     for obj in objects:
         if not obj.visible_shadow:
             obj["jolteon_visible_shadow"] = False
-        emitter = emissive_rectangle(obj)
+        if not obj.visible_camera:
+            obj["jolteon_visible_camera"] = False
+        # Lights sampled in place of a mesh would stay behind when the mesh moves.
+        emitter = None if film else emissive_rectangle(obj)
         if emitter:
             if not obj.visible_camera and obj.visible_diffuse and obj.visible_glossy:
                 # The analytic rectangle handles secondary hits and direct sampling.
@@ -933,29 +1000,7 @@ def scene_lighting(scene, objects, lights, out_path, external_paths):
         if obj.type != "LIGHT":
             continue
         light = obj.data
-        matrix = obj.matrix_world
-        power = light.energy * 2 ** getattr(light, "exposure", 0)
-        if hasattr(light, "normalize") and not light.normalize:
-            power *= light.area(matrix_world=matrix)
-        color = [a * b for a, b in zip(light.color, getattr(light, "temperature_color", (1.0, 1.0, 1.0)))]
-        smooth = 0.0
-        supported = True
-        if light.node_tree:
-            output = light.node_tree.get_output_node("CYCLES")
-            emission = connected(output.inputs["Surface"]) if output else None
-            supported = emission and emission.type == "EMISSION"
-            if supported:
-                strength = socket_value(emission.inputs["Strength"])
-                tint = socket_value(emission.inputs["Color"])
-                if (isinstance(strength, bpy.types.NodeSocket) and strength.node.type == "LIGHT_FALLOFF"
-                        and strength.name == "Quadratic"):
-                    falloff = strength.node
-                    strength = socket_value(falloff.inputs["Strength"])
-                    smooth = socket_value(falloff.inputs["Smooth"])
-                supported = isinstance(strength, (int, float)) and isinstance(smooth, (int, float)) and isinstance(tint, tuple)
-                if supported:
-                    power *= strength
-                    color = [a * b for a, b in zip(color, tint)]
+        power, color, smooth, supported = light_emission(obj)
         if light.type != "AREA":
             if light.type == "SUN":
                 obj["jolteon_sun_angle"] = math.degrees(light.angle)
@@ -966,18 +1011,12 @@ def scene_lighting(scene, objects, lights, out_path, external_paths):
                 obj["jolteon_light_color"] = color
                 obj["jolteon_falloff_smooth"] = smooth
             continue
-        scale = matrix.to_scale()
-        size_y = light.size_y if light.shape in {"RECTANGLE", "ELLIPSE"} else light.size
-        rotation = matrix.to_quaternion()
-        lights.append({"name": obj.name, "pos": list(matrix.translation), "shape": light.shape,
-                       "dir": list(rotation @ Vector((0, 0, -1))), "up": list(rotation @ Vector((0, 1, 0))),
-                       "width": light.size * abs(scale.x), "height": size_y * abs(scale.y),
-                       "color": color, "power": power, "smooth": smooth if supported else 0.0})
+        lights.append(area_light(obj, power, color, smooth))
     if lights:
         scene["jolteon_area_lights"] = lights
 
 
-def export(path):
+def export(path, programmed=(), film=False):
     # Blender includes its bundled brush library even in a factory-default scene.
     bundled = Path(bpy.utils.system_resource("DATAFILES")).resolve()
     external_paths = {
@@ -985,7 +1024,8 @@ def export(path):
         for p in bpy.utils.blend_paths(absolute=True, packed=False)
         if p and not Path(p).resolve().is_relative_to(bundled)
     }
-    camera_optics(SCENE)
+    if SCENE.camera:
+        SCENE.camera.data["jolteon_camera"] = camera_optics(SCENE)
     for obj in SCENE.objects:
         if obj.type == "CAMERA" and obj != SCENE.camera:
             obj.hide_render = True
@@ -1001,11 +1041,11 @@ def export(path):
                     local_materials[mat]["jolteon_material_name"] = mat.name
                 slot.material = local_materials[mat]
     materials = {slot.material for o in objects for slot in o.material_slots if slot.material}
-    lights = portal_lights(objects)
+    lights = [] if film else portal_lights(objects)
     plans = {}
     for mat in sorted(materials, key=lambda m: m.name_full):
         try:
-            plans[mat] = material_plan(mat)
+            plans[mat] = [] if mat in programmed else surface_plan(mat)
         except Exception as exc:
             raise ValueError(f"{mat.name}: {type(exc).__name__}: {exc}") from exc
     # glTF stores skinned positions in bind space; the static renderer needs the
@@ -1027,7 +1067,7 @@ def export(path):
             obj["jolteon_visible_shadow"] = False
         if obj.type == "LIGHT":
             objects.append(obj)
-    scene_lighting(SCENE, objects, lights, path, external_paths)
+    scene_lighting(SCENE, objects, lights, path, external_paths, film)
     result = bpy.ops.export_scene.gltf(
         filepath=str(path), export_format="GLB", use_active_scene=True, export_extras=True,
         use_visible=True, use_renderable=True, export_apply=True, export_animations=False,
@@ -1041,6 +1081,3 @@ def export(path):
         "\n".join(sorted_deps) + ("\n" if sorted_deps else ""),
         encoding="utf-8",
     )
-
-
-export(Path(sys.argv[sys.argv.index("--") + 1]))

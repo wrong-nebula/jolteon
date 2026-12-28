@@ -138,8 +138,9 @@ mod imp {
         oidn3_spatial_weights: OnceCell<crate::oidn3_metal::Oidn3MetalWeights>,
         #[cfg(target_os = "macos")]
         oidn3_temporal_weights: OnceCell<crate::oidn3_metal::Oidn3MetalWeights>,
+        /// Workspace, image with mirrored borders, and its size for the border kernels.
         #[cfg(target_os = "macos")]
-        oidn3_spatial_ws: std::cell::RefCell<Option<crate::oidn3_metal::Oidn3MetalWorkspace>>,
+        oidn3_spatial_ws: std::cell::RefCell<Option<(crate::oidn3_metal::Oidn3MetalWorkspace, Buffer, Buffer)>>,
         sr_weights: Buffer,
         rr_weights: Buffer,
         filmic_lut: Buffer,
@@ -323,34 +324,31 @@ mod imp {
             if width == 0 || height == 0 {
                 return Ok(());
             }
+            // The network reads zeros outside the image, which leaves small bright shapes on the
+            // edge noisy. Give it mirrored pixels there instead, wide enough for the coarse levels.
+            const BORDER: usize = 128;
+            let (pw, ph) = (width + 2 * BORDER, height + 2 * BORDER);
             let pipes = self.oidn3_pipes()?;
             let weights = self.oidn3_spatial_weights()?;
             let mut slot = self.oidn3_spatial_ws.borrow_mut();
-            let needs_init = match slot.as_ref() {
-                Some(ws) => !ws.matches(width, height, width, height, false),
-                None => true,
-            };
-            if needs_init {
-                *slot = Some(crate::oidn3_metal::Oidn3MetalWorkspace::new(
-                    &self.device,
-                    &self.queue,
-                    width,
-                    height,
-                    width,
-                    height,
-                    false,
-                )?);
+            if !slot.as_ref().is_some_and(|(ws, ..)| ws.matches(pw, ph, pw, ph, false)) {
+                *slot = Some((
+                    crate::oidn3_metal::Oidn3MetalWorkspace::new(&self.device, &self.queue, pw, ph, pw, ph, false)?,
+                    self.device.new_buffer_empty(pw * ph * std::mem::size_of::<GpuPixelOut>())?,
+                    self.device.new_buffer_from_slice(&[[width as u32, height as u32, BORDER as u32, 0]])?,
+                ));
             }
-            let ws = slot.as_mut().expect("just initialized");
-            crate::oidn3_metal::execute_spatial_pixel_out_with_ws(
-                &self.queue,
-                pipes,
-                weights,
-                ws,
-                pixel_out_buf,
-                None,
-                preamble,
-            )
+            let (ws, padded, size) = slot.as_mut().expect("just initialized");
+            let (padded, size) = (&*padded, &*size);
+            use crate::metal_ffi::{MTLSize, MetalArg, MetalDispatch};
+            let pad_args = [MetalArg::Buffer(pixel_out_buf), MetalArg::Buffer(padded), MetalArg::Buffer(size)];
+            let crop_args = [MetalArg::Buffer(padded), MetalArg::Buffer(pixel_out_buf), MetalArg::Buffer(size)];
+            let threadgroup = MTLSize { width: 8, height: 8, depth: 1 };
+            let grid = |width, height| MTLSize { width, height, depth: 1 };
+            let mut passes = preamble.to_vec();
+            passes.push(MetalDispatch { pso: &pipes.pad_border, args: &pad_args, grid: grid(pw, ph), threadgroup, by_threadgroups: false });
+            let crop = MetalDispatch { pso: &pipes.crop_border, args: &crop_args, grid: grid(width, height), threadgroup, by_threadgroups: false };
+            crate::oidn3_metal::execute_spatial_pixel_out_with_ws(&self.queue, pipes, weights, ws, padded, None, &passes, &[crop])
         }
 
         pub fn device_name(&self) -> &str {
@@ -471,7 +469,47 @@ mod imp {
             include_hulls: bool,
             lod_level: u8,
         ) -> Result<Self, String> {
-            let plan = plan_instanced_scene(scene, include_hulls, lod_level);
+            Self::upload_plan(ctx, scene, env, plan_instanced_scene(scene, include_hulls, lod_level, false))
+        }
+
+        /// Upload every object, hidden ones included, as its own instance so that
+        /// `update_animated` can move, show and hide them on later frames.
+        pub fn upload_animated(ctx: &GpuContext, scene: &Scene, env: &BakedEnv, lod_level: u8) -> Result<Self, String> {
+            Self::upload_plan(ctx, scene, env, plan_instanced_scene(scene, false, lod_level, true))
+        }
+
+        /// Apply object transforms and visibility, materials, lights and environment of `scene`.
+        /// Meshes and textures must be the ones passed to `upload_animated`.
+        #[cfg(target_os = "macos")]
+        pub fn update_animated(&mut self, ctx: &GpuContext, scene: &Scene, env: &BakedEnv, lod_level: u8) -> Result<(), String> {
+            let plan = plan_instanced_scene(scene, false, lod_level, true);
+            let meta = pack_scene_metadata_only(scene, env, plan.has_transmissive, plan.has_alpha_mask);
+            ctx.device.rebuild_tlas(&ctx.queue, &mut self.accel, &plan.tlas_instances)?;
+            self.instances = ctx.device.new_buffer_from_slice(&plan.gpu_instances)?;
+            self.materials = ctx.device.new_buffer_from_slice(&meta.materials)?;
+            self.shader_ops = ctx.device.new_buffer_from_slice(&meta.shader_ops)?;
+            self.lights = ctx.device.new_buffer_from_slice(&meta.lights)?;
+            self.env_header = ctx.device.new_buffer_from_slice(&[meta.env_header])?;
+            self.env_pixels = ctx.device.new_buffer_from_slice(&meta.env_pixels)?;
+            self.env_row_cdf = ctx.device.new_buffer_from_slice(&meta.env_row_cdf)?;
+            self.env_cond_cdf = ctx.device.new_buffer_from_slice(&meta.env_cond_cdf)?;
+            self.has_transmissive = meta.has_transmissive;
+            self.has_alpha_mask = meta.has_alpha_mask;
+            self.has_area_lights = meta.has_area_lights;
+            self.has_collimated = meta.has_collimated;
+            self.has_surface_detail = meta.has_surface_detail;
+            Ok(())
+        }
+
+        // Vulkan uploads the whole scene again. To avoid that, split its TLAS build out like Metal's
+        // when animated sequences matter there.
+        #[cfg(not(target_os = "macos"))]
+        pub fn update_animated(&mut self, ctx: &GpuContext, scene: &Scene, env: &BakedEnv, lod_level: u8) -> Result<(), String> {
+            *self = Self::upload_animated(ctx, scene, env, lod_level)?;
+            Ok(())
+        }
+
+        fn upload_plan(ctx: &GpuContext, scene: &Scene, env: &BakedEnv, plan: crate::upload::InstancedScenePlan) -> Result<Self, String> {
             if plan.total_tris == 0 || plan.total_verts == 0 || plan.tlas_instances.is_empty() {
                 return Err("GPU HW-BVH: empty scene geometry".into());
             }
@@ -758,11 +796,29 @@ mod imp {
         fp_buf: Option<Buffer>,
         dummy_buf: Option<Buffer>,
         rr: Option<GpuRrBuffers>,
+        /// Averaged shutter moments: the next path render denoises them instead of tracing.
+        traced: Option<(Vec<GpuPixelOut>, u32)>,
     }
 
     impl GpuPathScratch {
         pub fn new() -> Self {
             Self::default()
+        }
+
+        /// Move averaged shutter moments into the pixel buffer; false when there are none.
+        fn take_traced(&mut self) -> Result<bool, String> {
+            let Some((pixels, _)) = self.traced.take() else {
+                return Ok(false);
+            };
+            if pixels.len() != self.pixel_count {
+                return Err("shutter moments were traced at another resolution".into());
+            }
+            self.out_buf
+                .as_mut()
+                .expect("out_buf ensured")
+                .as_mut_slice::<GpuPixelOut>(pixels.len())
+                .copy_from_slice(&pixels);
+            Ok(true)
         }
 
         fn ensure(&mut self, ctx: &GpuContext, n: usize, need_rr: bool) -> Result<(), String> {
@@ -1147,6 +1203,120 @@ mod imp {
         render_uploaded_scene_gpu_inner(ctx, gpu_scene, scene, cfg, &mut scratch, GpuReadbackMode::Full, t0, 0.0, 0.0)
     }
 
+    fn path_frame_params(gpu_scene: &GpuUploadedScene, scene: &Scene, cfg: &RenderConfig, need_rr: bool) -> GpuFrameParams {
+        let mut fp = build_frame_params(
+            &scene.camera,
+            cfg,
+            gpu_scene.num_decals,
+            gpu_scene.num_lights,
+            gpu_scene.scene_opts_bits(need_rr),
+            0,
+            (0.0, 0.0),
+            None,
+            0.0,
+            true,
+        );
+        // Bit 6: average albedo/normal over the pixel for OIDN; other modes keep the first-hit AOVs.
+        fp.opts[0] |= u32::from(cfg.denoise.is_oidn3()) << 6;
+        if let Some(s) = scene.cycles_sampling {
+            fp.dims_spp_bounces[3] = s.max_bounces;
+            fp.path_clamp = [s.direct_clamp, s.indirect_clamp, 1.0, fp.path_clamp[3]];
+        }
+        fp
+    }
+
+    /// Bindings of `kernel_pathtrace`; `scratch.ensure` must have run.
+    fn path_args<'a>(gpu_scene: &'a GpuUploadedScene, scratch: &'a GpuPathScratch) -> [Arg<'a>; 23] {
+        let dummy = scratch.dummy_buf.as_ref().expect("dummy_buf ensured");
+        let rr = scratch.rr.as_ref();
+        [
+            Arg::Accel(&gpu_scene.accel),
+            Arg::Buffer(&gpu_scene.verts),
+            Arg::Buffer(&gpu_scene.tri_indices),
+            Arg::Buffer(&gpu_scene.tri_mats),
+            Arg::Buffer(&gpu_scene.instances),
+            Arg::Buffer(&gpu_scene.materials),
+            Arg::Buffer(&gpu_scene.tex_descs),
+            Arg::Buffer(&gpu_scene.tex_pixels),
+            Arg::Buffer(&gpu_scene.lights),
+            Arg::Buffer(&gpu_scene.env_header),
+            Arg::Buffer(&gpu_scene.env_pixels),
+            Arg::Buffer(&gpu_scene.env_row_cdf),
+            Arg::Buffer(&gpu_scene.env_cond_cdf),
+            Arg::Buffer(scratch.fp_buf.as_ref().expect("fp_buf ensured")),
+            Arg::Buffer(scratch.out_buf.as_ref().expect("out_buf ensured")),
+            Arg::Buffer(rr.map_or(dummy, |r| &r.rr_diff_a)),
+            Arg::Buffer(rr.map_or(dummy, |r| &r.rr_spec_a)),
+            Arg::Buffer(rr.map_or(dummy, |r| &r.rr_diff_alb)),
+            Arg::Buffer(rr.map_or(dummy, |r| &r.rr_spec_alb)),
+            Arg::Buffer(rr.map_or(dummy, |r| &r.rr_wpos)),
+            Arg::Buffer(rr.map_or(dummy, |r| &r.rr_emit)),
+            Arg::Buffer(&gpu_scene.shader_ops),
+            Arg::Buffer(&gpu_scene.decals),
+        ]
+    }
+
+    /// Path-trace `cfg.spp` samples of one shutter moment and add them to the average kept in
+    /// `scratch`. The next `render_uploaded_scene_gpu_with_scratch` call denoises that average.
+    pub fn trace_shutter_moment(
+        ctx: &GpuContext,
+        gpu_scene: &GpuUploadedScene,
+        scene: &Scene,
+        cfg: &RenderConfig,
+        scratch: &mut GpuPathScratch,
+    ) -> Result<(), String> {
+        if cfg.engine != RenderEngineKind::Path || !(cfg.denoise.is_oidn3() || cfg.denoise == DenoiseMode::Off) {
+            return Err("motion blur needs --mode pt with the OIDN denoiser or --denoise off".into());
+        }
+        let n = pixel_count(cfg.width, cfg.height)?;
+        let (w, h) = (cfg.width as usize, cfg.height as usize);
+        scratch.ensure(ctx, n, cfg.denoise != DenoiseMode::Off)?;
+        let fp = path_frame_params(gpu_scene, scene, cfg, cfg.denoise != DenoiseMode::Off);
+        let mut left = cfg.spp.max(1);
+        while left > 0 {
+            let spp = left.min(128);
+            let mut pass = fp;
+            pass.dims_spp_bounces[2] = spp;
+            pass.flags_seed[2] = cfg.seed.wrapping_add(left.wrapping_mul(0x9E37_79B9));
+            scratch.fp_buf.as_mut().expect("fp_buf ensured").as_mut_slice::<GpuFrameParams>(1)[0] = pass;
+            ctx.queue.dispatch_2d_args_sync(ctx.pso_pathtrace()?, &path_args(gpu_scene, scratch), w, h)?;
+            let (mut sum, before) = scratch
+                .traced
+                .take()
+                .filter(|(p, _)| p.len() == n)
+                .unwrap_or_else(|| (vec![GpuPixelOut::default(); n], 0));
+            let new = scratch.out_buf.as_ref().expect("out_buf ensured").as_slice::<GpuPixelOut>(n);
+            let k = spp as f32 / (before + spp) as f32;
+            let sum_ptr = sum.as_mut_ptr() as usize;
+            parallel_for_chunks(h, |y| {
+                // SAFETY: each row writes only its own `[y*w .. (y+1)*w)` pixels.
+                let row = unsafe { std::slice::from_raw_parts_mut((sum_ptr as *mut GpuPixelOut).add(y * w), w) };
+                for (a, b) in row.iter_mut().zip(&new[y * w..]) {
+                    let (id, bypass, depth) = if before == 0 {
+                        (b.meta[1], b.meta[2], b.normal_depth[3])
+                    } else {
+                        let bits = a.meta[2].to_bits() | b.meta[2].to_bits();
+                        (a.meta[1], f32::from_bits(bits), a.normal_depth[3].min(b.normal_depth[3]))
+                    };
+                    for (x, y) in [
+                        (&mut a.beauty_alpha, &b.beauty_alpha),
+                        (&mut a.albedo_rough, &b.albedo_rough),
+                        (&mut a.normal_depth, &b.normal_depth),
+                        (&mut a.meta, &b.meta),
+                    ] {
+                        for c in 0..4 {
+                            x[c] += (y[c] - x[c]) * k;
+                        }
+                    }
+                    (a.meta[1], a.meta[2], a.normal_depth[3]) = (id, bypass, depth);
+                }
+            });
+            scratch.traced = Some((sum, before + spp));
+            left -= spp;
+        }
+        Ok(())
+    }
+
     /// Render against an already-uploaded GPU scene reusing `scratch` GPU buffers across frames.
     pub fn render_uploaded_scene_gpu_with_scratch(
         ctx: &GpuContext,
@@ -1196,33 +1366,17 @@ mod imp {
                     .map(|v| v.clamp(0.1, 1.0))
                     .unwrap_or(1.0);
                 let max_chunk_spp: u32 = if gpu_load < 0.99 { 64 } else { 128 };
-                let multi_pass = total_spp > max_chunk_spp;
+                let multi_pass = total_spp > max_chunk_spp && scratch.traced.is_none();
                 let need_rr = (!multi_pass && cfg.denoise != DenoiseMode::Off) || dump_aov_dir.is_some();
                 scratch.ensure(ctx, n, need_rr)?;
 
+                let traced = scratch.take_traced()?;
+                let fp = path_frame_params(gpu_scene, scene, cfg, need_rr);
+                scratch.fp_buf.as_mut().expect("fp_buf ensured").as_mut_slice::<GpuFrameParams>(1)[0] = fp;
+                let scratch = &*scratch;
+                let pt_args = path_args(gpu_scene, scratch);
                 let out_buf = scratch.out_buf.as_ref().expect("out_buf ensured");
-                let fp_buf = scratch.fp_buf.as_mut().expect("fp_buf ensured");
                 let dummy = scratch.dummy_buf.as_ref().expect("dummy_buf ensured");
-
-                let mut fp = build_frame_params(
-                    &scene.camera,
-                    cfg,
-                    gpu_scene.num_decals,
-                    gpu_scene.num_lights,
-                    gpu_scene.scene_opts_bits(need_rr),
-                    0,
-                    (0.0, 0.0),
-                    None,
-                    0.0,
-                    true,
-                );
-                if let Some(s) = scene.cycles_sampling {
-                    fp.dims_spp_bounces[3] = s.max_bounces;
-                    fp.path_clamp = [s.direct_clamp, s.indirect_clamp, 1.0, fp.path_clamp[3]];
-                }
-                fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
-                let fp_buf: &Buffer = fp_buf;
-
                 let (rr_diff_a, rr_diff_b, rr_spec_a, rr_spec_b, rr_diff_alb, rr_spec_alb, rr_wpos, rr_emit, sharc_buf) =
                     if let Some(ref rr) = scratch.rr {
                         (
@@ -1239,32 +1393,6 @@ mod imp {
                     } else {
                         (dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy)
                     };
-
-                let pt_args: [Arg<'_>; 23] = [
-                    Arg::Accel(&gpu_scene.accel),
-                    Arg::Buffer(&gpu_scene.verts),
-                    Arg::Buffer(&gpu_scene.tri_indices),
-                    Arg::Buffer(&gpu_scene.tri_mats),
-                    Arg::Buffer(&gpu_scene.instances),
-                    Arg::Buffer(&gpu_scene.materials),
-                    Arg::Buffer(&gpu_scene.tex_descs),
-                    Arg::Buffer(&gpu_scene.tex_pixels),
-                    Arg::Buffer(&gpu_scene.lights),
-                    Arg::Buffer(&gpu_scene.env_header),
-                    Arg::Buffer(&gpu_scene.env_pixels),
-                    Arg::Buffer(&gpu_scene.env_row_cdf),
-                    Arg::Buffer(&gpu_scene.env_cond_cdf),
-                    Arg::Buffer(fp_buf),
-                    Arg::Buffer(out_buf),
-                    Arg::Buffer(rr_diff_a),
-                    Arg::Buffer(rr_spec_a),
-                    Arg::Buffer(rr_diff_alb),
-                    Arg::Buffer(rr_spec_alb),
-                    Arg::Buffer(rr_wpos),
-                    Arg::Buffer(rr_emit),
-                    Arg::Buffer(&gpu_scene.shader_ops),
-                    Arg::Buffer(&gpu_scene.decals),
-                ];
 
                 let dump_raw_aovs = |dir: &std::path::Path| -> Result<(), String> {
                     std::fs::create_dir_all(dir)
@@ -1361,8 +1489,9 @@ mod imp {
                 } else {
                 let safe_rows = (1_200_000 / w.max(1) / total_spp as usize).clamp(1, h);
                 let rows = if gpu_load < 0.99 { safe_rows.min(64) } else { safe_rows };
-                let tiled = (rows < h && total_spp > 128) || (gpu_load < 0.99 && rows < h);
-                if tiled {
+                // Averaged moments already sit in `out_buf`, so only the denoiser runs.
+                let tiled = traced || (rows < h && total_spp > 128) || (gpu_load < 0.99 && rows < h);
+                if tiled && !traced {
                     for y in (0..h).step_by(rows) {
                         let t_tile = Instant::now();
                         let mut tile = fp;
@@ -2551,6 +2680,16 @@ mod imp {
         Err("No GPU backend for this operating system".into())
     }
 
+    pub fn trace_shutter_moment(
+        _ctx: &GpuContext,
+        _gpu_scene: &GpuUploadedScene,
+        _scene: &Scene,
+        _cfg: &RenderConfig,
+        _scratch: &mut GpuPathScratch,
+    ) -> Result<(), String> {
+        Err("No GPU backend for this operating system".into())
+    }
+
     pub fn render_realtime_step_gpu(
         _ctx: &GpuContext,
         _gpu_scene: &GpuUploadedScene,
@@ -2564,7 +2703,7 @@ mod imp {
 
 pub use imp::{
     render_realtime_step_gpu, render_scene_gpu, render_uploaded_scene_gpu,
-    render_uploaded_scene_gpu_with_scratch, GpuContext, GpuPathScratch, GpuReadbackMode,
+    render_uploaded_scene_gpu_with_scratch, trace_shutter_moment, GpuContext, GpuPathScratch, GpuReadbackMode,
     GpuRealtimeSession, GpuUploadedScene, BACKEND_NAME,
 };
 
@@ -3223,7 +3362,7 @@ mod tests {
     fn gpu_scene_packing_and_render_parity() {
         let scene = make_test_scene();
         let env = BakedEnv::build(&scene.env);
-        let plan = upload::plan_instanced_scene(&scene, false, 0);
+        let plan = upload::plan_instanced_scene(&scene, false, 0, false);
         assert_eq!(plan.meshes.len(), scene.meshes.len());
         assert_eq!(plan.gpu_instances.len(), scene.objects.len());
         let packed = upload::pack_scene_non_geometry_only(
@@ -3302,7 +3441,7 @@ mod tests {
         let b = scene.hero_bounds(false, 0);
         scene.camera.frame_aabb(b, 0.72, 32.0, 22.0, 1.0);
 
-        let plan = upload::plan_instanced_scene(&scene, false, 0);
+        let plan = upload::plan_instanced_scene(&scene, false, 0, false);
         assert_eq!(plan.meshes.len(), 2, "2 unique meshes (floor + 1 shared sphere BLAS)");
         assert_eq!(plan.tlas_instances.len(), 3, "3 TLAS instances (floor + 2 spheres)");
         assert_eq!(plan.tlas_instances[1].blas_index, plan.tlas_instances[2].blas_index);

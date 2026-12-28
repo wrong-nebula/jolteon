@@ -1761,3 +1761,28 @@ kernel void oidn3_output_filter(
         dst_half[gid.y * p.out_w + gid.x] = half4(half3(acc), half(0.0h));
     }
 }
+
+// Mirror a `GpuPixelOut` image (4 float4 per pixel) into a frame with `border` more pixels per side.
+kernel void oidn3_pad_border(
+    device const float4* src [[buffer(0)]],
+    device float4* dst [[buffer(1)]],
+    constant uint4& p [[buffer(2)]], // width, height, border
+    uint2 id [[thread_position_in_grid]]
+) {
+    int2 size = int2(p.xy);
+    int2 q = abs(int2(id) - int(p.z));
+    q = clamp(min(q, 2 * (size - 1) - q), int2(0), size - 1);
+    uint from = (uint(q.y) * p.x + uint(q.x)) * 4u;
+    uint to = (id.y * (p.x + 2u * p.z) + id.x) * 4u;
+    for (uint i = 0u; i < 4u; ++i) dst[to + i] = src[from + i];
+}
+
+// Copy the denoised colour of the padded image back.
+kernel void oidn3_crop_border(
+    device const float4* src [[buffer(0)]],
+    device float4* dst [[buffer(1)]],
+    constant uint4& p [[buffer(2)]],
+    uint2 id [[thread_position_in_grid]]
+) {
+    dst[(id.y * p.x + id.x) * 4u] = src[((id.y + p.z) * (p.x + 2u * p.z) + id.x + p.z) * 4u];
+}
