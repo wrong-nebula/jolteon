@@ -106,7 +106,7 @@ struct GpuEnvHeader {
     float4 sh_l2[9];
     uint4 dims;
     uint4 mip_info;
-    uint4 _pad;
+    uint4 _pad;        // bg blur bits, bg exposure bits, glowing quad count, index of the first one in `lights`
     float4 vol_sigma;  // rgb = scatter_albedo (0..1), w = extinction density sigma_t (m^-1)
     float4 vol_params; // x = anisotropy g, y = max_distance, z = height_falloff k, w = height_base z0
     float4 vol_emit;   // rgb = volumetric emission radiance/m, w = 0
@@ -790,6 +790,7 @@ struct Surface {
     uint obj_id;
     bool shadow_catcher;
     bool front;
+    float weight; // share of the closure kept by a Mix Shader
 };
 
 inline void make_onb(float3 n, thread float3& t, thread float3& b) {
@@ -819,59 +820,242 @@ inline float value_noise(float3 p) {
     return mix(mix(rows[0], rows[1], t.y), mix(rows[2], rows[3], t.y), t.z);
 }
 
-inline void shade_program(thread Surface& sp, float2 uv, device const uint4* program, uint offset, uint count) {
+// Blender-compatible 4D procedural textures, adapted from Cycles (Apache-2.0,
+// Copyright 2011-2022 Blender Foundation): util/hash.h, svm/noise.h, svm/voronoi.h.
+inline uint rotl(uint x, uint k) { return (x << k) | (x >> (32u - k)); }
+
+inline uint hash_uint4(uint4 k) {
+    uint a = 0xdeadbeefu + 29u + k.x, b = 0xdeadbeefu + 29u + k.y, c = 0xdeadbeefu + 29u + k.z;
+    a -= c; a ^= rotl(c, 4u);  c += b;
+    b -= a; b ^= rotl(a, 6u);  a += c;
+    c -= b; c ^= rotl(b, 8u);  b += a;
+    a -= c; a ^= rotl(c, 16u); c += b;
+    b -= a; b ^= rotl(a, 19u); a += c;
+    c -= b; c ^= rotl(b, 4u);  b += a;
+    a += k.w;
+    c ^= b; c -= rotl(b, 14u);
+    a ^= c; a -= rotl(c, 11u);
+    b ^= a; b -= rotl(a, 25u);
+    c ^= b; c -= rotl(b, 16u);
+    a ^= c; a -= rotl(c, 4u);
+    b ^= a; b -= rotl(a, 14u);
+    c ^= b; c -= rotl(b, 24u);
+    return c;
+}
+
+inline float perlin4_weight(float4 fade, uint4 on) {
+    float4 w = mix(1.0f - fade, fade, float4(on));
+    return w.x * w.y * w.z * w.w;
+}
+
+inline float perlin4_corner(uint h, float4 d) {
+    float u = h < 24u ? d.x : d.y;
+    float v = h < 16u ? d.y : d.z;
+    float s = h < 8u ? d.z : d.w;
+    return (h & 1u ? -u : u) + (h & 2u ? -v : v) + (h & 4u ? -s : s);
+}
+
+inline float perlin4(float4 p) {
+    float4 cell = floor(p);
+    float4 f = p - cell;
+    float4 fade = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    int4 base = int4(cell);
+    float sum = 0.0f;
+    for (uint corner = 0u; corner < 16u; ++corner) {
+        uint4 on = uint4(corner & 1u, (corner >> 1u) & 1u, (corner >> 2u) & 1u, corner >> 3u);
+        float weight = perlin4_weight(fade, on);
+        if (weight < 1e-7f) continue; // half of the corners on a flat surface
+        sum += weight * perlin4_corner(hash_uint4(uint4(base + int4(on))) & 31u, f - float4(on));
+    }
+    return sum * 0.8344f;
+}
+
+// Three nearby points, as bump mapping needs them. Within one lattice cell they share the hashes.
+inline float3 perlin4_near(float4 p0, float4 p1, float4 p2) {
+    float4 cell = floor(p0);
+    if (any(floor(p1) != cell) || any(floor(p2) != cell)) return float3(perlin4(p0), perlin4(p1), perlin4(p2));
+    float4 f0 = p0 - cell, f1 = p1 - cell, f2 = p2 - cell;
+    float4 fade0 = f0 * f0 * f0 * (f0 * (f0 * 6.0f - 15.0f) + 10.0f);
+    float4 fade1 = f1 * f1 * f1 * (f1 * (f1 * 6.0f - 15.0f) + 10.0f);
+    float4 fade2 = f2 * f2 * f2 * (f2 * (f2 * 6.0f - 15.0f) + 10.0f);
+    int4 base = int4(cell);
+    float3 sum = float3(0.0f);
+    for (uint corner = 0u; corner < 16u; ++corner) {
+        uint4 on = uint4(corner & 1u, (corner >> 1u) & 1u, (corner >> 2u) & 1u, corner >> 3u);
+        float3 weight = float3(perlin4_weight(fade0, on), perlin4_weight(fade1, on), perlin4_weight(fade2, on));
+        if (max(max(weight.x, weight.y), weight.z) < 1e-7f) continue;
+        uint h = hash_uint4(uint4(base + int4(on))) & 31u;
+        float4 at = float4(on);
+        sum += weight * float3(perlin4_corner(h, f0 - at), perlin4_corner(h, f1 - at), perlin4_corner(h, f2 - at));
+    }
+    return sum * 0.8344f;
+}
+
+inline float noise4(float4 p, float detail) {
+    detail = clamp(detail, 0.0f, 15.0f);
+    float scale = 1.0f, amp = 1.0f, max_amp = 0.0f, sum = 0.0f;
+    for (uint i = 0u; i <= uint(detail); ++i) {
+        sum += perlin4(p * scale) * amp;
+        max_amp += amp;
+        amp *= 0.5f;
+        scale *= 2.0f;
+    }
+    float value = 0.5f * sum / max_amp + 0.5f;
+    float rest = fract(detail);
+    if (rest == 0.0f) return value;
+    return mix(value, 0.5f * (sum + perlin4(p * scale) * amp) / (max_amp + amp) + 0.5f, rest);
+}
+
+// `noise4` at three nearby points.
+inline float3 noise4_near(float4 p0, float4 p1, float4 p2, float detail) {
+    detail = clamp(detail, 0.0f, 15.0f);
+    float scale = 1.0f, amp = 1.0f, max_amp = 0.0f;
+    float3 sum = float3(0.0f);
+    for (uint i = 0u; i <= uint(detail); ++i) {
+        sum += perlin4_near(p0 * scale, p1 * scale, p2 * scale) * amp;
+        max_amp += amp;
+        amp *= 0.5f;
+        scale *= 2.0f;
+    }
+    float3 value = 0.5f * sum / max_amp + 0.5f;
+    float rest = fract(detail);
+    if (rest == 0.0f) return value;
+    return mix(value, 0.5f * (sum + perlin4_near(p0 * scale, p1 * scale, p2 * scale) * amp) / (max_amp + amp) + 0.5f, rest);
+}
+
+inline float voronoi4(float4 p, float smoothness) {
+    float4 cell = floor(p);
+    float4 local = p - cell;
+    int4 base = int4(cell);
+    float smoothing = clamp(0.5f * smoothness, 1e-4f, 0.5f);
+    float result = 0.0f;
+    for (int n = 0; n < 625; ++n) {
+        int4 offset = int4(n % 5, (n / 5) % 5, (n / 25) % 5, n / 125) - 2;
+        // Unsigned arithmetic keeps wrap-around defined; only the shift is signed.
+        uint4 v = uint4(base + offset) * 1664525u + 1013904223u;
+        v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+        v ^= uint4(int4(v) >> 16);
+        v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+        float d = length(float4(offset) + float4(v & 0x7fffffffu) / 2147483647.0f - local);
+        float h = n == 0 ? 1.0f : smoothstep(0.0f, 1.0f, 0.5f + 0.5f * (result - d) / smoothing);
+        result = mix(result, d, h) - smoothing * h * (1.0f - h);
+    }
+    return result;
+}
+
+// Z-up object-space position of a world point (glTF meshes are stored Y-up).
+inline float3 object_position(GpuInstance inst, float3 p) {
+    float3 d = p - float3(inst.xform_r0.w, inst.xform_r1.w, inst.xform_r2.w);
+    float3 l = inst.nrm_r0.xyz * d.x + inst.nrm_r1.xyz * d.y + inst.nrm_r2.xyz * d.z;
+    return float3(l.x, -l.z, l.y);
+}
+
+// Inputs of a surface program that stay fixed while it runs.
+struct ShadePoint {
+    float2 uv;
+    GpuInstance inst;
+    float ray_length;
+    bool camera_ray;
+    float3 bump_t, bump_b;
+    float bump_step;
+};
+
+inline ShadePoint shade_point(thread const Surface& sp, float2 uv, GpuInstance inst, float ray_length, bool camera_ray) {
+    ShadePoint at;
+    at.uv = uv;
+    at.inst = inst;
+    at.ray_length = ray_length;
+    at.camera_ray = camera_ray;
+    make_onb(sp.n, at.bump_t, at.bump_b);
+    at.bump_step = max(ray_length * 5e-4f, 1e-4f);
+    return at;
+}
+
+// One instruction. With a constant `op.x` the compiler keeps a single case.
+inline float3 shade_op(uint4 op, float3 a, float3 b, float3 c, thread Surface& sp, thread const ShadePoint& at) {
+    float3 v = float3(0.0f);
+    switch (op.x) {
+        case SVM_CONSTANT: v = as_type<float>(op.y); break;
+        case SVM_VECTOR: v = float3(as_type<float>(op.y), as_type<float>(op.z), as_type<float>(op.w)); break;
+        case SVM_POSITION: v = sp.pos; break;
+        case SVM_NORMAL: v = sp.n; break;
+        case SVM_UV: v = float3(at.uv, 0.0f); break;
+        case SVM_BASE: v = sp.base_color; break;
+        case SVM_ROUGH: v = sp.roughness; break;
+        case SVM_METALLIC: v = sp.metalness; break;
+        case SVM_EMISSION: v = sp.emission; break;
+        case SVM_TRANS_COLOR: v = sp.trans_col; break;
+        case SVM_SET_TRANS_COLOR: sp.trans_col = saturate(a); v = sp.trans_col; break;
+        case SVM_IOR: v = sp.ior; break;
+        case SVM_DISPERSION: v = sp.dispersion; break;
+        case SVM_COAT: v = sp.coat_w; break;
+        case SVM_SET_IOR: sp.ior = clamp(a.x, 1.01f, 3.0f); v = sp.ior; break;
+        case SVM_SET_DISPERSION: sp.dispersion = max(a.x, 0.0f); v = sp.dispersion; break;
+        case SVM_SET_COAT: sp.coat_w = saturate(a.x); v = sp.coat_w; break;
+        case SVM_ADD: v = a + b; break;
+        case SVM_SUB: v = a - b; break;
+        case SVM_MUL: v = a * b; break;
+        case SVM_DIV: v = all(b != 0.0f) ? a / b : float3(0.0f); break;
+        case SVM_NEG: v = -a; break;
+        case SVM_SIN: v = sin(a); break;
+        case SVM_COS: v = cos(a); break;
+        case SVM_ABS: v = abs(a); break;
+        case SVM_FLOOR: v = floor(a); break;
+        case SVM_FRACT: v = fract(a); break;
+        case SVM_MIN: v = min(a, b); break;
+        case SVM_MAX: v = max(a, b); break;
+        case SVM_MIX: v = mix(a, b, c); break;
+        case SVM_RGB: v = float3(a.x, b.x, c.x); break;
+        case SVM_DOT: v = dot(a, b); break;
+        case SVM_LENGTH: v = length(a); break;
+        case SVM_X: v = a.x; break;
+        case SVM_Y: v = a.y; break;
+        case SVM_Z: v = a.z; break;
+        case SVM_NOISE: v = value_noise(a); break;
+        case SVM_SET_BASE: sp.base_color = saturate(a); v = sp.base_color; break;
+        case SVM_SET_ROUGH: sp.roughness = clamp(a.x, 0.015f, 1.0f); v = sp.roughness; break;
+        case SVM_SET_METALLIC: sp.metalness = saturate(a.x); v = sp.metalness; break;
+        case SVM_SET_EMISSION: sp.emission = max(a, 0.0f); v = sp.emission; break;
+        case SVM_POW: v = pow(a, b); break;
+        case SVM_EXP: v = exp(a); break;
+        case SVM_RAY_LENGTH: v = at.ray_length; break;
+        case SVM_BACKFACING: v = sp.front ? 0.0f : 1.0f; break;
+        case SVM_CAMERA_RAY: v = at.camera_ray ? 1.0f : 0.0f; break;
+        case SVM_OBJECT: v = object_position(at.inst, sp.pos); break;
+        case SVM_OBJECT_DX: v = object_position(at.inst, sp.pos + at.bump_t * at.bump_step); break;
+        case SVM_OBJECT_DY: v = object_position(at.inst, sp.pos + at.bump_b * at.bump_step); break;
+        case SVM_NOISE4: v = noise4(float4(a, b.x), c.x); break;
+        case SVM_VORONOI4: v = voronoi4(float4(a, b.x), c.x); break;
+        case SVM_GATE: v = a; break;
+        case SVM_SELECT: v = a.x == 0.0f ? float3(0.0f) : b; break;
+        case SVM_BUMP: v = normalize(sp.n - (at.bump_t * (b.x - a.x) + at.bump_b * (c.x - a.x)) / at.bump_step); break;
+        case SVM_SET_NORMAL: if (dot(a, a) > 1e-12f) sp.n = normalize(a); v = sp.n; break;
+        case SVM_WEIGHT: v = sp.weight; break;
+        case SVM_SET_WEIGHT: sp.weight = saturate(a.x); v = sp.weight; break;
+    }
+    return all(isfinite(v)) ? v : float3(0.0f);
+}
+
+#ifdef SHADE_COMPILED
+SHADE_COMPILED
+#else
+inline void shade_program(thread Surface& sp, float2 uv, GpuInstance inst, float ray_length, bool camera_ray,
+                          device const uint4* program, uint offset, uint range) {
+    ShadePoint at = shade_point(sp, uv, inst, ray_length, camera_ray);
+    uint skip_to = 0u;
     float3 reg[SVM_LIMIT];
-    for (uint pc = 0; pc < min(count, uint(SVM_LIMIT)); ++pc) {
-        uint4 inst = program[offset + pc];
-        float3 a = inst.y < pc ? reg[inst.y] : float3(0.0f);
-        float3 b = inst.z < pc ? reg[inst.z] : float3(0.0f);
-        float3 c = inst.w < pc ? reg[inst.w] : float3(0.0f);
-        float3 v = float3(0.0f);
-        switch (inst.x) {
-            case SVM_CONSTANT: v = as_type<float>(inst.y); break;
-            case SVM_POSITION: v = sp.pos; break;
-            case SVM_NORMAL: v = sp.n; break;
-            case SVM_UV: v = float3(uv, 0.0f); break;
-            case SVM_BASE: v = sp.base_color; break;
-            case SVM_ROUGH: v = sp.roughness; break;
-            case SVM_METALLIC: v = sp.metalness; break;
-            case SVM_EMISSION: v = sp.emission; break;
-            case SVM_TRANS_COLOR: v = sp.trans_col; break;
-            case SVM_SET_TRANS_COLOR: sp.trans_col = saturate(a); v = sp.trans_col; break;
-            case SVM_IOR: v = sp.ior; break;
-            case SVM_DISPERSION: v = sp.dispersion; break;
-            case SVM_COAT: v = sp.coat_w; break;
-            case SVM_SET_IOR: sp.ior = clamp(a.x, 1.01f, 3.0f); v = sp.ior; break;
-            case SVM_SET_DISPERSION: sp.dispersion = max(a.x, 0.0f); v = sp.dispersion; break;
-            case SVM_SET_COAT: sp.coat_w = saturate(a.x); v = sp.coat_w; break;
-            case SVM_ADD: v = a + b; break;
-            case SVM_SUB: v = a - b; break;
-            case SVM_MUL: v = a * b; break;
-            case SVM_DIV: v = all(b != 0.0f) ? a / b : float3(0.0f); break;
-            case SVM_NEG: v = -a; break;
-            case SVM_SIN: v = sin(a); break;
-            case SVM_COS: v = cos(a); break;
-            case SVM_ABS: v = abs(a); break;
-            case SVM_FLOOR: v = floor(a); break;
-            case SVM_FRACT: v = fract(a); break;
-            case SVM_MIN: v = min(a, b); break;
-            case SVM_MAX: v = max(a, b); break;
-            case SVM_MIX: v = mix(a, b, c); break;
-            case SVM_RGB: v = float3(a.x, b.x, c.x); break;
-            case SVM_DOT: v = dot(a, b); break;
-            case SVM_LENGTH: v = length(a); break;
-            case SVM_X: v = a.x; break;
-            case SVM_Y: v = a.y; break;
-            case SVM_Z: v = a.z; break;
-            case SVM_NOISE: v = value_noise(a); break;
-            case SVM_SET_BASE: sp.base_color = saturate(a); v = sp.base_color; break;
-            case SVM_SET_ROUGH: sp.roughness = clamp(a.x, 0.015f, 1.0f); v = sp.roughness; break;
-            case SVM_SET_METALLIC: sp.metalness = saturate(a.x); v = sp.metalness; break;
-            case SVM_SET_EMISSION: sp.emission = max(a, 0.0f); v = sp.emission; break;
-        }
-        reg[pc] = all(isfinite(v)) ? v : float3(0.0f);
+    // The high bits of `range` identify the program for compiled shaders.
+    for (uint pc = 0; pc < min(range & 0xFFu, uint(SVM_LIMIT)); ++pc) {
+        if (pc < skip_to) { reg[pc] = float3(0.0f); continue; }
+        uint4 op = program[offset + pc];
+        float3 a = op.y < pc ? reg[op.y] : float3(0.0f);
+        float3 b = op.z < pc ? reg[op.z] : float3(0.0f);
+        float3 c = op.w < pc ? reg[op.w] : float3(0.0f);
+        reg[pc] = shade_op(op, a, b, c, sp, at);
+        if (op.x == SVM_GATE && a.x == 0.0f) skip_to = pc + 1u + op.z;
     }
 }
+#endif
 
 inline Surface resolve_surface(
     HitInfo hit,
@@ -967,6 +1151,7 @@ inline Surface resolve_surface(
     sp.obj_id = packed_oid & 0x3FFFFFFFu;
     sp.shadow_catcher = (packed_oid & 0x80000000u) != 0u;
     sp.front = front;
+    sp.weight = 1.0f;
     float3 surf_t, surf_b;
     make_onb(sp.n, surf_t, surf_b);
     if ((inst.meta.y & 2u) != 0u) {
@@ -1043,13 +1228,15 @@ inline Surface resolve_surface(
             }
         }
     }
-    if (m.shader_range.y > 0u) shade_program(sp, uv, shader_ops, m.shader_range.x, m.shader_range.y);
+    if (m.shader_range.y > 0u) shade_program(sp, uv, inst, hit.t, bounce == 0u, shader_ops, m.shader_range.x, m.shader_range.y);
     if (as_type<uint>(m.tex_ids_b.w) & 4u) sp.dispersion = 0.0f; // thin-walled surface
     // Clamp shading normal facing view to avoid dark grazing rims on decimated/normal-mapped meshes
     float3 wo = normalize(-ray_d);
     float ndv = dot(sp.n, wo);
-    if (ndv < 0.02f) {
-        sp.n = normalize(sp.n + wo * (0.04f - ndv));
+    // A flat surface seen at such an angle is right as it is; only a normal bent off its face needs it.
+    float ndv_min = min(0.02f, 0.5f * abs(dot(gn, wo)));
+    if (ndv < ndv_min) {
+        sp.n = normalize(sp.n + wo * (2.0f * ndv_min - ndv));
     }
     float3 t_o = sp.tangent - sp.n * dot(sp.tangent, sp.n);
     float tl_o = length(t_o);
@@ -2095,8 +2282,9 @@ inline void apply_surface_detail_and_decals(
     // Finalize shading normal, view-clamp & anisotropic roughness frame
     float3 wo = normalize(-ray_d);
     float ndv = dot(sn, wo);
-    if (ndv < 0.02f) {
-        sn = normalize(sn + wo * (0.04f - ndv));
+    float ndv_min = min(0.02f, 0.5f * abs(dot(sp.geom_n, wo)));
+    if (ndv < ndv_min) {
+        sn = normalize(sn + wo * (2.0f * ndv_min - ndv));
     }
     sp.n = sn;
     float3 t_o = sp.tangent - sp.n * dot(sp.tangent, sp.n);
@@ -2188,8 +2376,10 @@ inline float ggx_lambda_aniso(Surface sp, float3 v) {
 
 inline float ggx_vis_aniso(Surface sp, float3 wo, float3 wi, float ndv, float ndl) {
     if (abs(sp.alpha_x - sp.alpha_y) <= 1e-4f) {
-        float a = sp.alpha_x;
-        return 0.5f / max(ndl * (ndv * (1.0f - a) + a) + ndv * (ndl * (1.0f - a) + a), 1e-5f);
+        // Height-correlated Smith, as on the CPU. The linear blend without square roots lost a
+        // tenth of the reflection at grazing angles even on a nearly smooth surface.
+        float a2 = sp.alpha_x * sp.alpha_x;
+        return 0.5f / max(ndl * sqrt(ndv * ndv * (1.0f - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0f - a2) + a2), 1e-7f);
     }
     float g2 = 1.0f / (1.0f + ggx_lambda_aniso(sp, wo) + ggx_lambda_aniso(sp, wi));
     return g2 / max(4.0f * ndv * ndl, 1e-5f);
@@ -2265,7 +2455,7 @@ inline void eval_bsdf_pbr_split(Surface sp, float3 wo, float3 wi, thread float3&
         eval_rough_transmission_gpu(sp, wo, wi, out_spec, tpdf);
         return;
     }
-    float ndv = max(dot(sp.n, wo), 0.01f);
+    float ndv = max(dot(sp.n, wo), 1e-4f);
     if (ndl <= 0.0f) { out_diff = float3(0.0f); out_spec = float3(0.0f); return; }
     float3 h = normalize(wo + wi);
     float ndh = max(dot(sp.n, h), 0.0f);
@@ -2334,11 +2524,26 @@ inline float3 eval_bsdf_pbr(Surface sp, float3 wo, float3 wi) {
     return d + s;
 }
 
-inline float specular_pick_probability(Surface sp) {
+// Share of the reflected light that the specular lobe carries towards `wo`. A dark dielectric such as
+// water reflects nearly everything there, however weak its Fresnel term is.
+inline float specular_pick_probability(Surface sp, float ndv) {
     if (sp.coat_w == 0.0f && sp.spec_w == 0.0f && sp.metalness == 0.0f) return 0.0f;
-    if (sp.material_flags & (1u << 15)) return sp.metalness;
-    if (sp.trans_w >= 0.999f) return 1.0f;
-    return clamp(mix(0.25f, 0.92f, sp.metalness + (1.0f - sp.roughness) * 0.35f), 0.1f, 0.95f);
+    if (sp.trans_w >= 0.999f && !(sp.material_flags & (1u << 15))) return 1.0f;
+    float om = 1.0f - clamp(ndv, 0.0f, 1.0f);
+    float om5 = om * om * om * om * om;
+    float base = luma(sp.base_color);
+    float spec, diff;
+    if (sp.material_flags & (1u << 15)) {
+        spec = luma(sp.specular_color) * sp.metalness;
+        diff = base * (1.0f - sp.metalness);
+    } else {
+        float f_diel = sp.spec_w * mix(pow((sp.ior - 1.0f) / (sp.ior + 1.0f), 2.0f), 1.0f, om5);
+        float coat = sp.coat_w * (0.04f + 0.96f * om5);
+        spec = mix(f_diel, mix(base, 1.0f, om5), sp.metalness) * (1.0f - coat) + coat;
+        diff = base * (1.0f - f_diel) * (1.0f - sp.metalness) * (1.0f - sp.trans_w) * (1.0f - coat) + sp.fuzz_w * luma(sp.fuzz_col);
+    }
+    if (diff <= 0.0f && spec > 0.0f) return 1.0f;
+    return clamp(spec / max(spec + diff, 1e-6f), 0.1f, 0.9f);
 }
 
 inline float eval_bsdf_pdf_pbr(Surface sp, float3 wo, float3 wi) {
@@ -2351,14 +2556,15 @@ inline float eval_bsdf_pdf_pbr(Surface sp, float3 wo, float3 wi) {
     }
     if (ndl <= 0.0f) return 0.0f;
     float3 h = normalize(wo + wi);
-    float ndh = max(dot(sp.n, h), 0.0f);
-    float voh = max(dot(wo, h), 1e-4f);
     float D = ggx_d_aniso(sp, h);
-    float p_trans = gpu_trans_pick_prob(sp, max(dot(sp.n, wo), 1e-5f));
+    float ndv = max(dot(sp.n, wo), 1e-5f);
+    float p_trans = gpu_trans_pick_prob(sp, ndv);
     float p_refl = 1.0f - p_trans;
-    float p_spec = specular_pick_probability(sp);
+    float p_spec = specular_pick_probability(sp, ndv);
     float pdf_diff = ndl * INV_PI;
-    float pdf_spec = (D * ndh) / max(4.0f * voh, 1e-5f);
+    // Visible normals (Heitz 2018): D * G1 / (4 * ndv), written without a division by ndv.
+    float2 v = float2(dot(wo, sp.tangent) * sp.alpha_x, dot(wo, sp.bitangent) * sp.alpha_y);
+    float pdf_spec = D / (2.0f * (ndv + sqrt(ndv * ndv + dot(v, v))));
     return p_refl * (p_spec * pdf_spec + (1.0f - p_spec) * pdf_diff);
 }
 
@@ -2414,6 +2620,22 @@ inline float2 undistort_brown_conrady_from(float2 pd, float2 init, float4 dk, fl
 
 inline float2 undistort_brown_conrady(float2 pd, float4 dk, float2 dp) {
     return undistort_brown_conrady_from(pd, pd, dk, dp);
+}
+
+// Warps uniform [0,1) samples to a Blackman-Harris pixel filter centred on 0.5. Cycles doubles the authored
+// width for this filter, so its default 1.5 px setting spans 3 px.
+// Bisection on the closed-form CDF: 12 steps give 3 / 4096 px precision and are cheap next to one ray.
+inline float2 blackman_harris_pixel(float2 u) {
+    float2 lo = float2(0.0f), hi = float2(1.0f);
+    for (uint i = 0u; i < 12u; ++i) {
+        float2 t = 0.5f * (lo + hi);
+        float2 a = TAU * t;
+        float2 cdf = t - 0.21662f * sin(a) + 0.031338f * sin(2.0f * a) - 0.0017272f * sin(3.0f * a);
+        bool2 below = cdf < u;
+        lo = select(lo, t, below);
+        hi = select(t, hi, below);
+    }
+    return 0.5f + 3.0f * (0.5f * (lo + hi) - 0.5f);
 }
 
 inline float3 generate_primary_dir_seeded(uint2 gid, thread const GpuFrameParams& fp, float2 u_pix, float2 dist_seed, bool has_seed, thread float3& out_o) {
@@ -2520,7 +2742,8 @@ inline bool intersect_area_lights(device const GpuLight* lights, uint count, flo
     bool found = false;
     for (uint i = 0; i < count; ++i) {
         GpuLight l = lights[i];
-        if ((primary && !bool(l.profile.z)) || (l.pos_kind.w != 3.0f && l.pos_kind.w != 4.0f)) continue;
+        // Lights hidden from glossy rays are sampled by next-event estimation only.
+        if ((primary ? !bool(l.profile.z) : l.shape.z != 0.0f) || (l.pos_kind.w != 3.0f && l.pos_kind.w != 4.0f)) continue;
         float cos_l = -dot(d, l.dir_power.xyz);
         if (cos_l <= 1e-5f) continue;
         float t = dot(o - l.pos_kind.xyz, l.dir_power.xyz) / cos_l;
@@ -2576,6 +2799,68 @@ inline float light_proxy_weight(GpuLight l, float3 pos, float3 n) {
     float ndl = max(dot(n, dir), 0.08f);
     float cos_l = max(dot(-dir, l.dir_power.xyz), 0.05f);
     return (col_l * area * ndl * cos_l) / ((d2 + area) * pick_p);
+}
+
+// Glowing mesh quads (softboxes) that are not lights. Their emission may come from a surface program, so
+// they cannot be sampled as area lights. A path is steered towards them instead and shades them when it
+// arrives, which costs no extra ray. Only the choice of direction uses their entries in `lights`.
+struct QuadGuide {
+    uint first, end; // range in `lights`
+    float w_sum;
+    float share; // probability of steering
+};
+
+// Rough guess of the light a quad gives to a point; mesh emission has no back side.
+inline float quad_guide_weight(GpuLight q, float3 p, float3 n) {
+    float3 to = q.pos_kind.xyz - p;
+    float d2 = max(dot(to, to), 1e-6f);
+    if (abs(dot(to, q.dir_power.xyz)) <= 1e-3f) return 0.0f;
+    float3 dir = to * rsqrt(d2);
+    float area = q.up_sx.w * q.color_sy.w;
+    return luma(q.color_sy.xyz) * area * max(dot(n, dir), 0.08f) * max(abs(dot(dir, q.dir_power.xyz)), 0.05f) / (d2 + area);
+}
+
+inline QuadGuide make_quad_guide(device const GpuLight* lights, uint first, uint count, Surface sp, float p_spec) {
+    QuadGuide g = { first, first + count, 0.0f, 0.0f };
+    if (count == 0u || sp.trans_w > 1e-4f) return g;
+    // A sharp reflection finds the quads by itself.
+    float share = 0.5f * mix(1.0f, smoothstep(0.1f, 0.35f, sp.roughness), p_spec);
+    if (share < 0.05f) return g;
+    for (uint i = g.first; i < g.end; ++i) g.w_sum += quad_guide_weight(lights[i], sp.pos, sp.n);
+    if (g.w_sum > 0.0f) g.share = share;
+    return g;
+}
+
+inline float3 sample_quad_guide(device const GpuLight* lights, QuadGuide g, Surface sp, float u_pick, float2 u) {
+    float left = u_pick * g.w_sum;
+    uint pick = g.first;
+    for (uint i = g.first; i < g.end; ++i) {
+        float w = quad_guide_weight(lights[i], sp.pos, sp.n);
+        if (w <= 0.0f) continue;
+        pick = i;
+        left -= w;
+        if (left < 0.0f) break;
+    }
+    GpuLight q = lights[pick];
+    float3 to = q.pos_kind.xyz + q.up_sx.xyz * ((u.x - 0.5f) * q.up_sx.w) + q.extra.xyz * ((u.y - 0.5f) * q.color_sy.w);
+    return normalize(to - sp.pos);
+}
+
+// Solid-angle density of the directions picked by the BSDF and by the guide together.
+inline float path_dir_pdf(device const GpuLight* lights, QuadGuide g, Surface sp, float3 wo, float3 wi) {
+    float pdf = eval_bsdf_pdf_pbr(sp, wo, wi);
+    if (g.share <= 0.0f) return pdf;
+    float sum = 0.0f;
+    for (uint i = g.first; i < g.end; ++i) {
+        GpuLight q = lights[i];
+        float cos_q = dot(wi, q.dir_power.xyz);
+        if (abs(cos_q) <= 1e-5f) continue;
+        float t = dot(q.pos_kind.xyz - sp.pos, q.dir_power.xyz) / cos_q;
+        float3 v = sp.pos + wi * t - q.pos_kind.xyz;
+        if (t <= 0.0f || abs(dot(v, q.up_sx.xyz)) > 0.5f * q.up_sx.w || abs(dot(v, q.extra.xyz)) > 0.5f * q.color_sy.w) continue;
+        sum += quad_guide_weight(q, sp.pos, sp.n) * t * t / (q.up_sx.w * q.color_sy.w * abs(cos_q));
+    }
+    return mix(pdf, sum / g.w_sum, g.share);
 }
 
 inline float3 shadow_transmittance(instance_acceleration_structure accel, uint flags,
@@ -3032,6 +3317,9 @@ kernel void kernel_realtime(
     }
 
     Surface sp = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops);
+    sp.base_color *= sp.weight;
+    sp.spec_w *= sp.weight;
+    sp.coat_w *= sp.weight;
     float3 wo = normalize(-ray_d);
     float3 sh_o = sp.pos + sp.geom_n * 2e-4f;
 
@@ -3291,6 +3579,14 @@ kernel void kernel_shadow_denoise(
     }
 }
 
+// Metal builds the path tracer per scene and sets the features it can meet; the rest compiles away.
+constant uint RIS_ALL_LIGHTS = 32u;
+#ifndef PT_FEATURES
+#define PT_FEATURES 0xFFFFFFFFu
+#endif
+#define PT_VOLUME (1u << 16u)
+#define PT_DISPERSION (1u << 17u)
+
 // ── KERNEL 2: GPU Cycles-Lite Unbiased Path Tracer (2-Level HW-BVH + ZSobol + Power-CDF/RIS + Adaptive + Hero Dispersion) ──
 kernel void kernel_pathtrace(
     instance_acceleration_structure accel [[buffer(0)]],
@@ -3319,6 +3615,7 @@ kernel void kernel_pathtrace(
     uint2 gid [[thread_position_in_grid]]
 ) {
     GpuFrameParams fp = *fp_ptr;
+    fp.opts.x &= PT_FEATURES;
     uint w = fp.dims_spp_bounces.x, h = fp.dims_spp_bounces.y;
     gid.y += fp.flags_seed.w; // first scanline of this path-tracing dispatch
     if (gid.x >= w || gid.y >= h) return;
@@ -3334,6 +3631,7 @@ kernel void kernel_pathtrace(
     bool has_collimated = (fp.opts.x & 8u) != 0u;
     bool has_surface_detail = (fp.opts.x & 16u) != 0u;
     bool write_rr_aovs = (fp.opts.x & 32u) != 0u;
+    bool average_guides = (fp.opts.x & 64u) != 0u;
     float adaptive_thr = fp.path_clamp.w;
     uint log2_spp = 0u;
     {
@@ -3363,6 +3661,9 @@ kernel void kernel_pathtrace(
     float prim_z = 1e30f;
     float prim_r = 1.0f;
     float prim_valid = 0.0f;
+    // Pixel-averaged OIDN guides: one sample per pixel leaves jagged edges in the guide and in the output.
+    float3 guide_alb = float3(0.0f), guide_n = float3(0.0f);
+    float guide_hits = 0.0f;
     float refl_dist_acc = 0.0f;
     float refl_dist_cnt = 0.0f;
     uint prim_oid = 0u;
@@ -3399,6 +3700,8 @@ kernel void kernel_pathtrace(
             // Owen-scrambled ZSobol for blue-noise pixel AA + lens bokeh (zero live registers inside bounce loop).
             ZSobolState zs = zsobol_init(gid.x, gid.y, s, log2_spp, fp.flags_seed.z);
             if (spp > 1u) u_pix = zsobol_next_2d(zs);
+            // Assumes the Cycles default filter and width; the exporter does not pass filter_type/filter_width yet.
+            if (spp > 1u && fp.path_clamp.z > 0.5f) u_pix = blackman_harris_pixel(u_pix);
             u_lens = zsobol_lens_sample(zs, fp.lens.x > 0.0f);
         }
         float3 ray_o;
@@ -3484,7 +3787,7 @@ kernel void kernel_pathtrace(
                 // - Bounce 0 (camera ray): variance-reduced transmittance split (deterministic T on surface +
                 //   truncated-CDF single-scattering NEE weighted by 1 - T on every sample, keeping MetalRR G-buffer 100% intact).
                 // - Bounce >= 1: full free-flight volumetric multi-scattering with Henyey-Greenstein phase sampling.
-                if (env_hdr->vol_sigma.w > 1e-6f) {
+                if ((PT_FEATURES & PT_VOLUME) != 0u && env_hdr->vol_sigma.w > 1e-6f) {
                     float vol_max_d = env_hdr->vol_params.y;
                     float t_seg = min(t_best, vol_max_d);
                     float vol_d0 = env_hdr->vol_sigma.w;
@@ -3660,7 +3963,7 @@ kernel void kernel_pathtrace(
                 if (!sp.front && sp.transmission_depth > 1e-4f && sp.trans_w > 0.01f) {
                     thru *= pow(clamp(sp.trans_col, 0.01f, 1.0f), float3(hit.t / sp.transmission_depth));
                 }
-                if (sp.dispersion > 0.0f && sp.trans_w > 0.0f) {
+                if ((PT_FEATURES & PT_DISPERSION) != 0u && sp.dispersion > 0.0f && sp.trans_w > 0.0f) {
                     pass_limit = use_hero_cv ? 2u : n_bands;
                     float offset = path_spectrum[band].x;
                     sp.ior = max(1.0f, sp.ior + (sp.ior - 1.0f) * sp.dispersion * offset);
@@ -3673,6 +3976,11 @@ kernel void kernel_pathtrace(
                     refl_dist_cnt += 1.0f;
                 }
 
+                if (pass == 0u && bounce == 0u) {
+                    guide_alb += sp.base_color * sp.weight;
+                    guide_n += sp.n;
+                    guide_hits += 1.0f;
+                }
                 if (pass == 0u && bounce == 0u && s == 0u) {
                     prim_alb = sp.base_color;
                     prim_n = sp.n;
@@ -3711,20 +4019,37 @@ kernel void kernel_pathtrace(
                     }
                 }
                 if (bounce == max_b && fp.path_clamp.z == 0.0f) break;
+                if (sp.weight <= 0.0f) break;
+                thru *= sp.weight;
 
                 float3 sh_o = sp.pos + sp.geom_n * 2e-4f;
                 uint shadow_flags = (bounce >= 2u) ? (fp.opts.x & ~1u) : fp.opts.x;
                 bool nee_transmits = (sp.trans_w > 1e-4f) && (sp.metalness < 0.9999f) && (sp.roughness >= 0.04f);
 
-                // Direct Analytical Light NEE: Zero-register 4-candidate light-index RIS at bounce 0 (>2 lights), Power-CDF otherwise
+                float ndv_s = max(dot(sp.n, wo), 1e-5f);
+                float p_refl_spec = specular_pick_probability(sp, ndv_s);
+                QuadGuide guide = make_quad_guide(lights, env_hdr->_pad.w, bounce < max_b ? env_hdr->_pad.z : 0u, sp, p_refl_spec);
+
+                // Direct Analytical Light NEE: one light, picked by its estimated contribution (resampled from the power CDF when there are many)
                 if (n_lights > 0u) {
-                    uint li = pick_light_cdf(lights, n_lights, rng_f32(rng));
+                    uint li = 0u;
                     float ris_mul = 1.0f;
-                    if (bounce == 0u && n_lights > 2u) {
-                        uint ris_m = min(n_lights, 4u);
+                    if (n_lights <= RIS_ALL_LIGHTS) {
+                        // Few enough lights to weigh each by what it gives to this very point.
+                        float u = rng_f32(rng), w_sum = 0.0f, win_w = 0.0f;
+                        for (uint i = 0u; i < n_lights; ++i) {
+                            float w_i = light_proxy_weight(lights[i], sh_o, sp.n) * lights[i].cdf_info.x;
+                            w_sum += w_i;
+                            float p = w_i / max(w_sum, 1e-20f);
+                            if (u < p) { li = i; win_w = w_i; u /= p; }
+                            else u = (u - p) / max(1.0f - p, 1e-7f);
+                        }
+                        if (win_w > 0.0f) ris_mul = lights[li].cdf_info.x * w_sum / win_w;
+                    } else {
+                        li = pick_light_cdf(lights, n_lights, rng_f32(rng));
                         float win_w = light_proxy_weight(lights[li], sh_o, sp.n);
                         float w_sum = win_w;
-                        for (uint c_i = 1u; c_i < ris_m; ++c_i) {
+                        for (uint c_i = 1u; c_i < 4u; ++c_i) {
                             uint cand = pick_light_cdf(lights, n_lights, rng_f32(rng));
                             float cw = light_proxy_weight(lights[cand], sh_o, sp.n);
                             w_sum += cw;
@@ -3733,9 +4058,7 @@ kernel void kernel_pathtrace(
                                 win_w = cw;
                             }
                         }
-                        if (win_w > 1e-9f) {
-                            ris_mul = (w_sum / float(ris_m)) / win_w;
-                        }
+                        if (win_w > 1e-9f) ris_mul = (w_sum * 0.25f) / win_w;
                     }
                     float l_pick_pdf = lights[li].cdf_info.x;
                     float3 wi, lrad;
@@ -3746,6 +4069,7 @@ kernel void kernel_pathtrace(
                         if (ndl > 1e-5f || (nee_transmits && ndl < -1e-5f)) {
                             float3 fd, fs;
                             eval_bsdf_pbr_split(sp, wo, wi, fd, fs);
+                            if (lights[li].shape.z != 0.0f) { fs = float3(0.0f); is_d = true; }
                             float3 f = fd + fs;
                             float p_src = max(lpdf * l_pick_pdf, 1e-6f);
                             float3 scale_l = thru * lrad * ((abs(ndl) * ris_mul) / p_src);
@@ -3758,11 +4082,11 @@ kernel void kernel_pathtrace(
                                 float sh_max_t = max(ldist - (below ? 5e-4f : 1e-4f), 1e-4f);
                                 float3 tr = shadow_transmittance(accel, sh_flags_use, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, wi, sh_max_t);
                                 if (any(tr > 0.0f)) {
-                                    if (env_hdr->vol_sigma.w > 1e-6f) {
+                                    if ((PT_FEATURES & PT_VOLUME) != 0u && env_hdr->vol_sigma.w > 1e-6f) {
                                         tr *= exp(-vol_optical_depth(sh_o_use, wi, min(ldist, env_hdr->vol_params.y), *env_hdr));
                                     }
                                     scale_l *= tr;
-                                    float w_mis = is_d ? 1.0f : power_heuristic(p_src, eval_bsdf_pdf_pbr(sp, wo, wi));
+                                    float w_mis = is_d ? 1.0f : power_heuristic(p_src, path_dir_pdf(lights, guide, sp, wo, wi));
                                     float3 c = unocc * tr * w_mis;
                                     c = clamp_path(c, bounce, fp.path_clamp);
                                     rad += c;
@@ -3800,11 +4124,11 @@ kernel void kernel_pathtrace(
                             uint sh_flags_use = below ? (shadow_flags & ~1u) : shadow_flags;
                             float3 tr = shadow_transmittance(accel, sh_flags_use, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, wi_e, 1e6f);
                             if (any(tr > 0.0f)) {
-                                if (env_hdr->vol_sigma.w > 1e-6f) {
+                                if ((PT_FEATURES & PT_VOLUME) != 0u && env_hdr->vol_sigma.w > 1e-6f) {
                                     tr *= exp(-vol_optical_depth(sh_o_use, wi_e, env_hdr->vol_params.y, *env_hdr));
                                 }
                                 scale_e *= tr;
-                                float w_mis = power_heuristic(epdf, eval_bsdf_pdf_pbr(sp, wo, wi_e));
+                                float w_mis = power_heuristic(epdf, path_dir_pdf(lights, guide, sp, wo, wi_e));
                                 float3 c = unocc * tr * w_mis;
                                 c = clamp_path(c, bounce, fp.path_clamp);
                                 rad += c;
@@ -3828,12 +4152,29 @@ kernel void kernel_pathtrace(
                 make_onb(sp.n, t_b, b_b);
                 float u_lobe = rng_f32(rng);
                 float2 u_b = rng_f32_2(rng);
-                float ndv_s = max(dot(sp.n, wo), 1e-5f);
                 float p_trans = gpu_trans_pick_prob(sp, ndv_s);
-                float p_spec = (1.0f - p_trans) * specular_pick_probability(sp);
+                float p_spec = (1.0f - p_trans) * p_refl_spec;
 
                 float3 wi;
-                if (u_lobe < p_trans) {
+                bool steer = false;
+                if (guide.share > 0.0f) {
+                    // Reuse the lobe number: the part below `share` steers, the rest picks a BSDF lobe.
+                    steer = u_lobe < guide.share;
+                    u_lobe = steer ? u_lobe / guide.share : (u_lobe - guide.share) / (1.0f - guide.share);
+                }
+                if (steer) {
+                    if (bounce == 0u) first_is_spec = p_refl_spec > 0.5f;
+                    wi = sample_quad_guide(lights, guide, sp, u_lobe, u_b);
+                    float ndl = dot(sp.n, wi);
+                    if (ndl <= 1e-5f) break;
+                    float pdf = max(path_dir_pdf(lights, guide, sp, wo, wi), 1e-5f);
+                    thru *= eval_bsdf_pbr(sp, wo, wi) * (ndl / pdf);
+                    if (bounce == 0u) thru *= mix(sp.baked_ao, 1.0f, p_refl_spec);
+                    last_delta = false;
+                    last_pdf = pdf;
+                    min_r = max(min_r, min(sp.roughness, 0.35f));
+                    ray_o = sp.pos + sp.geom_n * 2e-4f;
+                } else if (u_lobe < p_trans) {
                     if (bounce == 0u) first_is_spec = true;
                     bool thin_walled = (sp.material_flags & 4u) != 0u;
                     float eta_i = (sp.front || thin_walled) ? 1.0f : max(sp.ior, 1.01f);
@@ -3899,26 +4240,16 @@ kernel void kernel_pathtrace(
                     }
                 } else if (u_lobe < p_trans + p_spec) {
                     if (bounce == 0u) first_is_spec = true;
-                    float3 H;
-                    if (abs(sp.alpha_x - sp.alpha_y) <= 1e-4f) {
-                        float a = sp.alpha_x;
-                        float phi = u_b.x * TAU;
-                        float cos_t = sqrt((1.0f - u_b.y) / max(1.0f + (a * a - 1.0f) * u_b.y, 1e-6f));
-                        float sin_t = sqrt(max(1.0f - cos_t * cos_t, 0.0f));
-                        H = normalize(sp.tangent * (sin_t * cos(phi)) + sp.bitangent * (sin_t * sin(phi)) + sp.n * cos_t);
-                    } else {
-                        float phi = atan2(sp.alpha_y * sin(u_b.x * TAU), sp.alpha_x * cos(u_b.x * TAU));
-                        float cp = cos(phi), sp_i = sin(phi);
-                        float denom_a = (cp * cp) / (sp.alpha_x * sp.alpha_x) + (sp_i * sp_i) / (sp.alpha_y * sp.alpha_y);
-                        float tan2_t = u_b.y / max((1.0f - u_b.y) * denom_a, 1e-6f);
-                        float cos_t = 1.0f / sqrt(1.0f + tan2_t);
-                        float sin_t = sqrt(max(1.0f - cos_t * cos_t, 0.0f));
-                        H = normalize(sp.tangent * (sin_t * cp) + sp.bitangent * (sin_t * sp_i) + sp.n * cos_t);
-                    }
+                    // Sample the visible normals only (Dupuy and Benyoub 2023, spherical caps).
+                    float3 v = normalize(float3(dot(wo, sp.tangent) * sp.alpha_x, dot(wo, sp.bitangent) * sp.alpha_y, ndv_s));
+                    float cap_z = (1.0f - u_b.y) * (1.0f + v.z) - v.z;
+                    float cap_r = sqrt(max(0.0f, 1.0f - cap_z * cap_z));
+                    float3 cap = v + float3(cap_r * cos(TAU * u_b.x), cap_r * sin(TAU * u_b.x), cap_z);
+                    float3 H = normalize(sp.tangent * (sp.alpha_x * cap.x) + sp.bitangent * (sp.alpha_y * cap.y) + sp.n * max(cap.z, 1e-6f));
                     wi = normalize(reflect(-wo, H));
                     float ndl = dot(sp.n, wi);
                     if (ndl <= 1e-5f) break;
-                    float pdf = max(eval_bsdf_pdf_pbr(sp, wo, wi), 1e-5f);
+                    float pdf = max(path_dir_pdf(lights, guide, sp, wo, wi), 1e-5f);
                     float3 f = eval_bsdf_pbr(sp, wo, wi);
                     thru *= f * (ndl / pdf);
                     last_delta = false;
@@ -3932,7 +4263,7 @@ kernel void kernel_pathtrace(
                     wi = normalize(t_b * (r * cos(phi)) + b_b * (r * sin(phi)) + sp.n * sqrt(max(1.0f - u_b.x, 0.0f)));
                     float ndl = dot(sp.n, wi);
                     if (ndl <= 1e-5f) break;
-                    float pdf = max(eval_bsdf_pdf_pbr(sp, wo, wi), 1e-5f);
+                    float pdf = max(path_dir_pdf(lights, guide, sp, wo, wi), 1e-5f);
                     float3 f = eval_bsdf_pbr(sp, wo, wi);
                     thru *= f * (ndl / pdf);
                     if (bounce == 0u) thru *= sp.baked_ao;
@@ -3942,11 +4273,12 @@ kernel void kernel_pathtrace(
                     ray_o = sp.pos + sp.geom_n * 2e-4f;
                 }
 
-                // Unbiased Russian Roulette at bounce >= 1 when throughput drops below 0.95 (keeps mirrors/glass intact)
+                // Unbiased Russian Roulette at bounce >= 1 when throughput drops below 0.95 (keeps mirrors/glass intact).
+                // The square root is the Cycles rule: with the plain value a reflection in dark water keeps one path in twenty.
                 if (bounce >= 1u) {
                     float max_thru = max(max(thru.x, thru.y), thru.z);
                     if (bounce >= 2u || max_thru < 0.95f) {
-                        float p_surv = clamp(max_thru, 0.05f, 0.95f);
+                        float p_surv = clamp(sqrt(max_thru), 0.05f, 0.95f);
                         if (rng_f32(rng) > p_surv) break;
                         thru *= (1.0f / p_surv);
                     }
@@ -4001,6 +4333,12 @@ kernel void kernel_pathtrace(
     float inv_n = 1.0f / float(max(samples_taken, 1u));
     GpuPixelOut po;
     po.beauty_alpha = float4(max(sum_rad * inv_n, float3(0.0f)), clamp(alpha_acc * inv_n, 0.0f, 1.0f));
+    if (average_guides) {
+        // Samples that miss count as white albedo and zero normal, same as a fully missed pixel.
+        guide_alb += float3(max(float(samples_taken) - guide_hits, 0.0f));
+        prim_alb = guide_alb * inv_n;
+        prim_n = guide_n * inv_n;
+    }
     po.albedo_rough = float4(prim_alb, prim_r);
     po.normal_depth = float4(prim_n, prim_z);
     float var = (samples_taken > 1u) ? (w_m2 / float(samples_taken * (samples_taken - 1u))) : 0.0f;

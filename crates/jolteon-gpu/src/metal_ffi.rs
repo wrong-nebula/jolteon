@@ -294,9 +294,8 @@ impl MetalDevice {
         unsafe {
             let tri_cls = objc_getClass(c"MTLAccelerationStructureTriangleGeometryDescriptor".as_ptr());
             let prim_cls = objc_getClass(c"MTLPrimitiveAccelerationStructureDescriptor".as_ptr());
-            let inst_cls = objc_getClass(c"MTLInstanceAccelerationStructureDescriptor".as_ptr());
             let nsarray_cls = objc_getClass(c"NSArray".as_ptr());
-            if tri_cls.is_null() || prim_cls.is_null() || inst_cls.is_null() || nsarray_cls.is_null() {
+            if tri_cls.is_null() || prim_cls.is_null() || nsarray_cls.is_null() {
                 return Err("Metal HW-BVH: acceleration structure classes unavailable".into());
             }
 
@@ -353,57 +352,16 @@ impl MetalDevice {
             }
 
             // 2. Prepare TLAS descriptor & buffers before committing a single unified command buffer.
-            let metal_insts: Vec<MetalInstanceDescriptor> = instances
-                .iter()
-                .map(|inst| {
-                    let c = inst.transform.cols;
-                    // MTLAccelerationStructureInstanceOptionDisableTriangleCulling = 1,
-                    // Opaque = 4, NonOpaque = 8
-                    let opts = 1u32 | if inst.opaque { 4u32 } else { 8u32 };
-                    MetalInstanceDescriptor {
-                        columns: [
-                            [c[0][0], c[0][1], c[0][2]],
-                            [c[1][0], c[1][1], c[1][2]],
-                            [c[2][0], c[2][1], c[2][2]],
-                            [c[3][0], c[3][1], c[3][2]],
-                        ],
-                        options: opts,
-                        mask: inst.mask,
-                        intersection_function_table_offset: 0,
-                        acceleration_structure_index: inst.blas_index,
+            let TlasBuild { tlas, desc: tlas_desc, scratch_size: tlas_scratch_aligned, inst_buf: _inst_buf } =
+                match self.prepare_tlas(&blases, instances) {
+                    Ok(build) => build,
+                    Err(e) => {
+                        for b in blases {
+                            msg0_void(b, sel("release"));
+                        }
+                        return Err(e);
                     }
-                })
-                .collect();
-            let inst_buf = self.new_buffer_from_slice(&metal_insts)?;
-            let array_with_objs: extern "C" fn(Id, Sel, *const Id, usize) -> Id =
-                std::mem::transmute(objc_msgSend as *const c_void);
-            let blas_array = array_with_objs(
-                nsarray_cls,
-                sel("arrayWithObjects:count:"),
-                blases.as_ptr(),
-                blases.len(),
-            );
-
-            let tlas_desc = msg0_id(inst_cls, sel("descriptor"));
-            msg1_void(tlas_desc, sel("setInstanceDescriptorBuffer:"), inst_buf.raw);
-            set_usize(tlas_desc, sel("setInstanceDescriptorBufferOffset:"), 0);
-            set_usize(tlas_desc, sel("setInstanceDescriptorStride:"), 64);
-            set_usize(tlas_desc, sel("setInstanceCount:"), metal_insts.len());
-            msg1_void(tlas_desc, sel("setInstancedAccelerationStructures:"), blas_array);
-
-            let tlas_sizes = get_sizes(self.raw, sel("accelerationStructureSizesWithDescriptor:"), tlas_desc);
-            let tlas = new_accel(
-                self.raw,
-                sel("newAccelerationStructureWithSize:"),
-                tlas_sizes.acceleration_structure_size.max(256),
-            );
-            if tlas.is_null() {
-                for b in blases {
-                    msg0_void(b, sel("release"));
-                }
-                return Err("Metal HW-BVH: TLAS allocation failed".into());
-            }
-            let tlas_scratch_aligned = (tlas_sizes.build_scratch_buffer_size.max(256) + 255) & !255;
+                };
 
             const SCRATCH_BUDGET: usize = 64 * 1024 * 1024;
             let total_scratch: usize = blas_descs.iter().map(|&(_, s)| s).sum();
@@ -481,6 +439,119 @@ impl MetalDevice {
                 }
             };
             Ok((MetalAccelerationStructure { raw: tlas, blases }, extra))
+        }
+    }
+
+    /// Allocate a TLAS over existing BLASes. Must run inside an autorelease pool.
+    unsafe fn prepare_tlas(&self, blases: &[Id], instances: &[TlasInstanceDesc]) -> Result<TlasBuild, String> {
+        unsafe {
+            let inst_cls = objc_getClass(c"MTLInstanceAccelerationStructureDescriptor".as_ptr());
+            let nsarray_cls = objc_getClass(c"NSArray".as_ptr());
+            if inst_cls.is_null() || nsarray_cls.is_null() {
+                return Err("Metal HW-BVH: acceleration structure classes unavailable".into());
+            }
+            let set_usize: extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc_msgSend as *const c_void);
+            let get_sizes: extern "C" fn(Id, Sel, Id) -> MTLAccelerationStructureSizes =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let new_accel: extern "C" fn(Id, Sel, usize) -> Id =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let metal_insts: Vec<MetalInstanceDescriptor> = instances
+                .iter()
+                .map(|inst| {
+                    let c = inst.transform.cols;
+                    // MTLAccelerationStructureInstanceOptionDisableTriangleCulling = 1,
+                    // Opaque = 4, NonOpaque = 8
+                    let opts = 1u32 | if inst.opaque { 4u32 } else { 8u32 };
+                    MetalInstanceDescriptor {
+                        columns: [
+                            [c[0][0], c[0][1], c[0][2]],
+                            [c[1][0], c[1][1], c[1][2]],
+                            [c[2][0], c[2][1], c[2][2]],
+                            [c[3][0], c[3][1], c[3][2]],
+                        ],
+                        options: opts,
+                        mask: inst.mask,
+                        intersection_function_table_offset: 0,
+                        acceleration_structure_index: inst.blas_index,
+                    }
+                })
+                .collect();
+            let inst_buf = self.new_buffer_from_slice(&metal_insts)?;
+            let array_with_objs: extern "C" fn(Id, Sel, *const Id, usize) -> Id =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let blas_array = array_with_objs(
+                nsarray_cls,
+                sel("arrayWithObjects:count:"),
+                blases.as_ptr(),
+                blases.len(),
+            );
+
+            let tlas_desc = msg0_id(inst_cls, sel("descriptor"));
+            msg1_void(tlas_desc, sel("setInstanceDescriptorBuffer:"), inst_buf.raw);
+            set_usize(tlas_desc, sel("setInstanceDescriptorBufferOffset:"), 0);
+            set_usize(tlas_desc, sel("setInstanceDescriptorStride:"), 64);
+            set_usize(tlas_desc, sel("setInstanceCount:"), metal_insts.len());
+            msg1_void(tlas_desc, sel("setInstancedAccelerationStructures:"), blas_array);
+
+            let tlas_sizes = get_sizes(self.raw, sel("accelerationStructureSizesWithDescriptor:"), tlas_desc);
+            let tlas = new_accel(
+                self.raw,
+                sel("newAccelerationStructureWithSize:"),
+                tlas_sizes.acceleration_structure_size.max(256),
+            );
+            if tlas.is_null() {
+                return Err("Metal HW-BVH: TLAS allocation failed".into());
+            }
+            Ok(TlasBuild {
+                tlas,
+                desc: tlas_desc,
+                scratch_size: (tlas_sizes.build_scratch_buffer_size.max(256) + 255) & !255,
+                inst_buf,
+            })
+        }
+    }
+
+    /// Move, show or hide instances without touching the resident BLASes.
+    pub fn rebuild_tlas(
+        &self,
+        queue: &MetalCommandQueue,
+        accel: &mut MetalAccelerationStructure,
+        instances: &[TlasInstanceDesc],
+    ) -> Result<(), String> {
+        let _pool = AutoreleasePool::new();
+        unsafe {
+            let build_fn: extern "C" fn(Id, Sel, Id, Id, Id, usize) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let build = self.prepare_tlas(&accel.blases, instances)?;
+            let scratch = match self.new_buffer_empty(build.scratch_size) {
+                Ok(b) => b,
+                Err(e) => {
+                    msg0_void(build.tlas, sel("release"));
+                    return Err(e);
+                }
+            };
+            let cmd = msg0_id(queue.raw, sel("commandBuffer"));
+            let enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
+            build_fn(
+                enc,
+                sel("buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:"),
+                build.tlas,
+                build.desc,
+                scratch.raw,
+                0,
+            );
+            msg0_void(enc, sel("endEncoding"));
+            msg0_void(cmd, sel("commit"));
+            msg0_void(cmd, sel("waitUntilCompleted"));
+            let err = msg0_id(cmd, sel("error"));
+            if !err.is_null() {
+                let msg = nserror_to_string(err);
+                msg0_void(build.tlas, sel("release"));
+                return Err(format!("Metal HW-BVH TLAS build failed: {msg}"));
+            }
+            msg0_void(accel.raw, sel("release"));
+            accel.raw = build.tlas;
+            Ok(())
         }
     }
 
@@ -693,6 +764,14 @@ impl Drop for MetalBuffer {
     fn drop(&mut self) { unsafe { msg0_void(self.raw, sel("release")); } }
 }
 
+struct TlasBuild {
+    tlas: Id,
+    desc: Id,
+    scratch_size: usize,
+    /// Read by the GPU during the build, so it must outlive the command buffer.
+    inst_buf: MetalBuffer,
+}
+
 pub struct MetalAccelerationStructure {
     raw: Id,
     blases: Vec<Id>,
@@ -735,6 +814,7 @@ unsafe fn bind_metal_args(enc: Id, args: &[MetalArg<'_>]) {
 }
 
 /// Explicit Metal compute dispatch specification (threadgrid or threadgroup grid).
+#[derive(Clone, Copy)]
 pub struct MetalDispatch<'a> {
     pub pso: &'a MetalComputePipeline,
     pub args: &'a [MetalArg<'a>],

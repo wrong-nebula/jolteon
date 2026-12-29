@@ -237,6 +237,14 @@ pub fn format_frame_path(template: &str, index: usize, total: usize) -> String {
     }
 }
 
+/// Parse `FIRST..LAST` or `FIRST..LAST:STEP`, both ends included.
+pub fn parse_frame_range(text: &str) -> Option<(i32, i32, i32)> {
+    let (range, step) = text.split_once(':').unwrap_or((text, "1"));
+    let (first, last) = range.split_once("..")?;
+    let (first, last, step) = (first.parse().ok()?, last.parse().ok()?, step.parse().ok()?);
+    (first <= last && step > 0).then_some((first, last, step))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +256,14 @@ mod tests {
         assert_eq!(format_frame_path("out/f_{}.png", 3, 10), "out/f_3.png");
         assert_eq!(format_frame_path("out/frame.png", 4, 10), "out/frame_00004.png");
         assert_eq!(format_frame_path("out/frame.png", 0, 1), "out/frame.png");
+    }
+
+    #[test]
+    fn frame_ranges() {
+        assert_eq!(parse_frame_range("1..48"), Some((1, 48, 1)));
+        assert_eq!(parse_frame_range("-4..10:2"), Some((-4, 10, 2)));
+        assert_eq!(parse_frame_range("9..3"), None);
+        assert_eq!(parse_frame_range("5"), None);
     }
 
     #[test]

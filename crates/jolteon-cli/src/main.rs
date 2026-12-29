@@ -147,6 +147,8 @@ fn print_usage() {
 Usage:
   jolteon spec [--gbnf]
   jolteon render <file.glb|obj|stl|usda|blend|-> [options]
+  jolteon render <scene.py> [options] -- [script arguments]
+    Run a Blender Python script, but record its bpy.ops.render.render calls and render them here.
   jolteon eval [script.jolt] [options]
   jolteon eval-worker [--backend auto|cpu|gpu] [--no-strict] [--no-audit]
     Keep the device, last imported asset, and resident GPU acceleration structures open across
@@ -168,7 +170,7 @@ Render options:
   --no-fxaa                Disable FXAA 3.11 in Real-Time mode
   --turntable-bench N      Benchmark N consecutive Real-Time orbit frames (reusing BVH/IBL + TAA)
   --tone agx|agx_punchy|pbr_neutral|aces|filmic|standard  Tone mapper (default: agx)
-  --denoise atrous|fast|oidn3|oidn3_temporal|off  Denoiser (default: atrous; oidn3/oidn3_temporal load .tza weights at runtime)
+  --denoise atrous|fast|oidn3|oidn3_temporal|off  Denoiser (default: oidn3 for pt when its weights are installed, else atrous; oidn3/oidn3_temporal load .tza weights at runtime)
   --env PRESET|path.exr|hdr|png|jpg  studio_soft|studio_3point|product_dark_rim|arch_overcast|clear_day_sky|golden_hour_sky|sky or custom map
   --env-rot DEG            Environment HDRI azimuth rotation in degrees (default: 0.0)
   --env-ev FLOAT           Environment HDRI exposure EV offset (default: 0.0)
@@ -188,6 +190,9 @@ Render options:
   --far M|inf              Camera far clip distance in meters, or `inf` (default: inf)
   --distortion k1,k2[,k3,k4,p1,p2]  Brown-Conrady lens distortion coefficients
   --cameras FILE.json      Render a camera trajectory against one resident scene upload
+  --frames A..B[:STEP]     Render an animated .blend over one resident upload (requires Blender)
+  --motion-blur SHUTTER    Exposure time in frames for --frames and scripts, 0 = off (default: scene setting)
+  --motion-steps N         Moments traced inside the exposure (default: --spp, at most 32)
   --az DEG --el DEG        Camera orbit azimuth / elevation (default: 32, 22)
   --fill FLOAT             Hero framing fill factor (default: 0.72)
   --format glb|obj|stl|usda  Format when reading from stdin `-`
@@ -238,14 +243,23 @@ fn cmd_render(args: &[String]) -> ExitCode {
     let mut far_override: Option<f32> = None;
     let mut distortion_override: Option<LensDistortion> = None;
     let mut cameras_path: Option<String> = None;
+    let mut frame_range: Option<(i32, i32, i32)> = None;
+    let mut motion_blur: Option<f32> = None;
+    let mut motion_steps: Option<u32> = None;
+    let mut res_set = false;
     let mut user_framed = false;
     let mut tone_override = None;
     let mut exposure_override = None;
     let mut eval_blender = false;
+    let mut denoise_set = false;
     let mut add_key_light = true;
     let mut turntable_bench: u32 = 0;
     let mut backend = BackendPref::default_for_build();
 
+    let (args, script_args) = match args.iter().position(|a| a == "--") {
+        Some(split) => (&args[..split], &args[split + 1..]),
+        None => (args, &args[..0]),
+    };
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -267,7 +281,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
             "--res" if i + 1 < args.len() => {
                 i += 1;
                 if let Some((w, h)) = args[i].split_once('x').or_else(|| args[i].split_once('X')) {
-                    if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) { cfg.width = w; cfg.height = h; }
+                    if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) { cfg.width = w; cfg.height = h; res_set = true; }
                 }
             }
             "--spp" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { cfg.spp = v; } }
@@ -284,6 +298,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
             }
             "--denoise" if i + 1 < args.len() => {
                 i += 1;
+                denoise_set = true;
                 cfg.denoise = match DenoiseMode::from_str_opt(&args[i]) {
                     Some(m) => m,
                     None => {
@@ -350,6 +365,30 @@ fn cmd_render(args: &[String]) -> ExitCode {
                 }
             }
             "--cameras" if i + 1 < args.len() => { i += 1; cameras_path = Some(args[i].clone()); }
+            "--frames" => {
+                i += 1;
+                frame_range = args.get(i).and_then(|v| cameras::parse_frame_range(v));
+                if frame_range.is_none() {
+                    eprintln!("ERR: --frames requires FIRST..LAST or FIRST..LAST:STEP");
+                    return ExitCode::from(2);
+                }
+            }
+            "--motion-blur" => {
+                i += 1;
+                motion_blur = args.get(i).and_then(|v| v.parse().ok()).filter(|v: &f32| (0.0..=2.0).contains(v));
+                if motion_blur.is_none() {
+                    eprintln!("ERR: --motion-blur requires an exposure time of 0..2 frames");
+                    return ExitCode::from(2);
+                }
+            }
+            "--motion-steps" => {
+                i += 1;
+                motion_steps = args.get(i).and_then(|v| v.parse().ok()).filter(|v| *v > 0);
+                if motion_steps.is_none() {
+                    eprintln!("ERR: --motion-steps requires a positive number");
+                    return ExitCode::from(2);
+                }
+            }
             "--auto-frame" => user_framed = true,
             "--format" if i + 1 < args.len() => { i += 1; stdin_fmt = args[i].clone(); }
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
@@ -374,6 +413,25 @@ fn cmd_render(args: &[String]) -> ExitCode {
         i += 1;
     }
 
+    let extension = Path::new(input).extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let animated = extension == "py" || frame_range.is_some();
+    if animated && (backend == BackendPref::Cpu || cameras_path.is_some() || sheet_kind.is_some() || turntable_bench > 0) {
+        eprintln!("ERR: animations need the GPU backend and cannot be combined with --cameras, --sheet or --turntable-bench");
+        return ExitCode::from(2);
+    }
+    if frame_range.is_some() && extension != "blend" {
+        eprintln!("ERR: --frames needs a .blend file");
+        return ExitCode::from(2);
+    }
+
+    // OIDN 3 is far closer to a converged path trace than à-trous; use it whenever its weights are installed.
+    if !denoise_set
+        && cfg.engine == RenderEngineKind::Path
+        && jolteon_cpu::oidn3::resolve_weights_path(jolteon_cpu::oidn3::Oidn3ModelKind::Spatial).is_ok()
+    {
+        cfg.denoise = DenoiseMode::Oidn3;
+    }
+
     let mut session = Session::new();
     session.config = cfg;
 
@@ -390,7 +448,8 @@ fn cmd_render(args: &[String]) -> ExitCode {
         }
     }
 
-    let load_and_setup = |session: &mut Session| -> Result<(), ExitCode> {
+    let mut film = None;
+    let load_and_setup = |session: &mut Session, film: &mut Option<jolteon_cpu::film::Film>| -> Result<(), ExitCode> {
         if input == "-" {
             let mut buf = Vec::new();
             if let Err(e) = io::stdin().read_to_end(&mut buf) {
@@ -405,7 +464,21 @@ fn cmd_render(args: &[String]) -> ExitCode {
             let path = Path::new(input);
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("glb").to_ascii_lowercase();
             let alias = path.file_stem().and_then(|s| s.to_str()).unwrap_or("hero").to_string();
-            if ext == "blend" && eval_blender {
+            if animated {
+                use jolteon_cpu::blender_bridge::{load_film, Timeline};
+                let timeline = match frame_range {
+                    Some((first, last, step)) => Timeline::Frames(first, last, step),
+                    None => Timeline::Script(script_args),
+                };
+                match load_film(&mut session.scene, path, &alias, timeline) {
+                    Ok((objects, recorded)) => {
+                        session.vars.insert(alias, objects);
+                        if !res_set { (session.config.width, session.config.height) = recorded.resolution; }
+                        *film = Some(recorded);
+                    }
+                    Err(e) => { eprintln!("ERR [blender]: {e}"); return Err(ExitCode::from(1)); }
+                }
+            } else if ext == "blend" && eval_blender {
                 match jolteon_cpu::blender_bridge::load(&mut session.scene, path, &alias) {
                     Ok(objects) => { session.vars.insert(alias, objects); }
                     Err(e) => { eprintln!("ERR [eval-blender]: {e}"); return Err(ExitCode::from(1)); }
@@ -512,7 +585,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
     // Overlap GPU device + shader library initialization with scene loading & texture decoding,
     // moving `session.scene` with zero cloning across the channel.
     #[cfg(feature = "gpu")]
-    if backend != BackendPref::Cpu && turntable_bench == 0 && sheet_kind.is_none() && cameras_path.is_none() {
+    if backend != BackendPref::Cpu && turntable_bench == 0 && sheet_kind.is_none() && cameras_path.is_none() && !animated {
         let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
         let t_all = std::time::Instant::now();
         return std::thread::scope(|scope| {
@@ -537,7 +610,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
                 }
             });
             let t_load = std::time::Instant::now();
-            if let Err(code) = load_and_setup(&mut session) {
+            if let Err(code) = load_and_setup(&mut session, &mut film) {
                 drop(job);
                 return code;
             }
@@ -591,11 +664,38 @@ fn cmd_render(args: &[String]) -> ExitCode {
         });
     }
 
-    if let Err(code) = load_and_setup(&mut session) {
+    if let Err(code) = load_and_setup(&mut session, &mut film) {
         return code;
     }
     let b = session.scene.hero_bounds(cfg.include_collision_hulls, cfg.lod_level);
     let aspect = cfg.width as f32 / cfg.height.max(1) as f32;
+
+    if let Some(film) = film {
+        // A script may render many pictures on one timeline frame; number those from zero instead.
+        let mut numbers: Vec<usize> = (0..film.len()).map(|i| film.frame(i).0.max(0.0) as usize).collect();
+        if numbers.iter().collect::<std::collections::HashSet<_>>().len() < numbers.len() {
+            numbers = (0..film.len()).collect();
+        }
+        let frames: Vec<_> = (0..film.len()).map(|i| {
+            let (index, out) = (numbers[i], film.frame(i).1);
+            cameras::CameraFrame {
+                camera: session.scene.camera,
+                seed: None,
+                out_png: match &out_png {
+                    Some(template) => Some(cameras::format_frame_path(template, index, film.len())),
+                    None => out.map(String::from),
+                },
+                out_exr: out_exr.as_ref().map(|t| cameras::format_frame_path(t, index, film.len())),
+            }
+        }).collect();
+        if frames.iter().all(|f| f.out_png.is_none() && f.out_exr.is_none()) {
+            eprintln!("ERR: no output path: pass --out frame_%05d.png");
+            return ExitCode::from(2);
+        }
+        let shutter = motion_blur.unwrap_or(film.shutter);
+        let steps = if shutter > 0.0 { motion_steps.unwrap_or(cfg.spp.min(32)).min(cfg.spp).max(1) } else { 1 };
+        return render_camera_sequence(&mut session, &frames, Some((film, shutter, steps)), backend, None, None);
+    }
 
     if let Some(ref cam_file) = cameras_path {
         let frames = match cameras::load_camera_frames(Path::new(cam_file), &session.scene.camera, aspect) {
@@ -605,6 +705,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
         return render_camera_sequence(
             &mut session,
             &frames,
+            None,
             backend,
             out_png.as_deref(),
             out_exr.as_deref(),
@@ -671,7 +772,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
                     }
                     return ExitCode::SUCCESS;
                 }
-                Err(e) if backend == BackendPref::Gpu => {
+                Err(e) if backend == BackendPref::Gpu || film.is_some() => {
                     eprintln!("ERR [gpu]: {e}");
                     return ExitCode::from(1);
                 }
@@ -946,9 +1047,11 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
 }
 
 /// Render a multi-camera trajectory against a single resident scene upload (GPU) or BVH/IBL build (CPU).
+/// `film` is a recorded animation with its shutter time and motion steps; it needs the GPU.
 fn render_camera_sequence(
     session: &mut Session,
     frames: &[cameras::CameraFrame],
+    mut film: Option<(jolteon_cpu::film::Film, f32, u32)>,
     backend: BackendPref,
     out_png_tpl: Option<&str>,
     out_exr_tpl: Option<&str>,
@@ -995,18 +1098,19 @@ fn render_camera_sequence(
             Ok(ctx) => {
                 ctx.warm_pipelines(&session.config);
                 let t_up = std::time::Instant::now();
-                let baked_env = BakedEnv::build(&session.scene.env);
-                let gpu_scene = match jolteon_gpu::GpuUploadedScene::upload_scene(
-                    &ctx,
-                    &session.scene,
-                    &baked_env,
-                    session.config.include_collision_hulls,
-                    session.config.lod_level,
-                ) {
+                let mut baked_env = BakedEnv::build(&session.scene.env);
+                let lod = session.config.lod_level;
+                let uploaded = if film.is_some() {
+                    jolteon_gpu::GpuUploadedScene::upload_animated(&ctx, &session.scene, &baked_env, lod)
+                } else {
+                    let hulls = session.config.include_collision_hulls;
+                    jolteon_gpu::GpuUploadedScene::upload_scene(&ctx, &session.scene, &baked_env, hulls, lod)
+                };
+                let mut gpu_scene = match uploaded {
                     Ok(s) => s,
-                    Err(e) if backend == BackendPref::Auto => {
+                    Err(e) if backend == BackendPref::Auto && film.is_none() => {
                         eprintln!("WARN [gpu]: {e}; falling back to Tier 1 CPU");
-                        return render_camera_sequence(session, frames, BackendPref::Cpu, out_png_tpl, out_exr_tpl);
+                        return render_camera_sequence(session, frames, None, BackendPref::Cpu, out_png_tpl, out_exr_tpl);
                     }
                     Err(e) => {
                         eprintln!("ERR [gpu]: {e}");
@@ -1083,7 +1187,9 @@ fn render_camera_sequence(
                     });
 
                     for (idx, frame) in frames.iter().enumerate() {
-                        session.scene.camera = frame.camera;
+                        if film.is_none() {
+                            session.scene.camera = frame.camera;
+                        }
                         session.config.seed = frame.seed.unwrap_or(base_seed);
                         let png_path = frame
                             .out_png
@@ -1101,6 +1207,25 @@ fn render_camera_sequence(
                             jolteon_gpu::GpuReadbackMode::RgbaOnly
                         };
                         let t_f = std::time::Instant::now();
+                        if let Some((film, shutter, steps)) = &mut film {
+                            if film.begin(&mut session.scene, idx) {
+                                baked_env = BakedEnv::build(&session.scene.env);
+                            }
+                            let (seed, spp) = (session.config.seed, session.config.spp);
+                            for step in 0..*steps {
+                                let moment = ((step as f32 + 0.5) / *steps as f32 - 0.5) * *shutter;
+                                film.pose(&mut session.scene, idx, moment);
+                                gpu_scene.update_animated(&ctx, &session.scene, &baked_env, lod)?;
+                                if *steps > 1 {
+                                    let mut cfg = session.config;
+                                    // Spread the samples evenly; the count is at least one per moment.
+                                    cfg.spp = spp * (step + 1) / *steps - spp * step / *steps;
+                                    cfg.seed = seed.wrapping_add(step.wrapping_mul(0x9E37_79B1));
+                                    jolteon_gpu::trace_shutter_moment(&ctx, &gpu_scene, &session.scene, &cfg, &mut scratch)?;
+                                }
+                            }
+                            film.pose(&mut session.scene, idx, 0.0);
+                        }
                         let out = jolteon_gpu::render_uploaded_scene_gpu_with_scratch(
                             &ctx,
                             &gpu_scene,
@@ -1163,7 +1288,7 @@ fn render_camera_sequence(
         }
     }
     #[cfg(not(feature = "gpu"))]
-    if backend == BackendPref::Gpu {
+    if backend == BackendPref::Gpu || film.take().is_some() {
         eprintln!("ERR [gpu]: GPU backend not enabled in this binary. Rebuild with `--features gpu`.");
         return ExitCode::from(2);
     }

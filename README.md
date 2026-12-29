@@ -147,6 +147,15 @@ For camera defocus use `camera(lens=60, fstop=1.4, focus=4)`. Lens length is in 
 
 Open a saved scene directly with `jolteon render scene.blend --mode pt --out scene.png`, or use `import("scene.blend")` in a .jolt file. With Blender installed, Jolteon evaluates the current scene in a background process, imports material slots and textures, and reads the active camera’s lens, aperture and focus target. Set `BLENDER_BIN` to select the executable. The background process leaves the source file untouched. Self-contained scenes reuse a cached GLB. Scenes referencing external assets are evaluated again on import.
 
+Animations render over one geometry upload:
+
+```bash
+jolteon render shot.blend --frames 1..240 --mode pt --spp 32 --motion-blur 0.5 --out out/%05d.png
+jolteon render shot.py --mode pt --spp 32 --out out/%05d.png -- [script arguments]
+```
+
+The second form runs an unmodified Blender Python script and records its `bpy.ops.render.render` calls. Cameras, object transforms, visibility, lights, shader values and the world can change between frames. A mesh that changes shape stops the import with an error. Both forms need Blender and the GPU backend. Compositor nodes are ignored.
+
 - The importer translates Principled, Diffuse, Glass, Glossy, Transparent and Emission surfaces. Standalone Glossy and Ashikhmin Velvet retain their tint and angular response in path tracing. Shader groups retain their input bindings. Mix Shader and Add Shader reduce to one layered PBR surface, so complex combinations can differ from Cycles.
 - Blender bakes spatial color, roughness, metallic, emission, alpha and bump inputs on evaluated meshes using temporary UVs. Bakes use up to 512 × 512 pixels per input. Collection instances share baked prototype geometry. Linked scalar displacement contributes to the tangent-space normal map. General ray-dependent textures and scattering volumes require a compatible surface.
 - Rectangular panels with transparent fronts and emissive backs can light interiors. Blender evaluates their emission shader over an 8 × 8 directional grid for sampling on CPU and Metal. The render CLI imports supported scene view transforms and exposure, with overrides through `--tone` and `--ev`.

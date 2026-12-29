@@ -387,6 +387,8 @@ pub struct Oidn3MetalPipelines {
     pyr_l0_temporal: MetalComputePipeline,
     pyr_down: MetalComputePipeline,
     output_filter: MetalComputePipeline,
+    pub pad_border: MetalComputePipeline,
+    pub crop_border: MetalComputePipeline,
 }
 
 impl Oidn3MetalPipelines {
@@ -410,6 +412,8 @@ impl Oidn3MetalPipelines {
             pyr_l0_temporal: p("oidn3_pyramid_l0_temporal")?,
             pyr_down: p("oidn3_pyramid_downsample")?,
             output_filter: p("oidn3_output_filter")?,
+            pad_border: p("oidn3_pad_border")?,
+            crop_border: p("oidn3_crop_border")?,
             _lib: lib,
         })
     }
@@ -1321,6 +1325,7 @@ pub fn execute_spatial_pixel_out_with_ws<'a>(
     pixel_out_buf: &'a MetalBuffer,
     exposure: Option<f32>,
     preamble: &[MetalDispatch<'a>],
+    epilogue: &[MetalDispatch<'a>],
 ) -> Result<(), String> {
     execute_spatial_with_workspace_chained(
         queue,
@@ -1335,7 +1340,7 @@ pub fn execute_spatial_pixel_out_with_ws<'a>(
         4,
         exposure,
         preamble,
-        &[],
+        epilogue,
     )
 }
 

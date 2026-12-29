@@ -1,11 +1,17 @@
 //! Evaluate a saved Blender scene in a separate background process and import its GLB.
+use crate::film::Film;
 use crate::loaders::load_glb_file;
 use jolteon_ir::{fnv1a_64, Scene};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const EXPORTER: &str = include_str!("blender_export.py");
+const EXPORTER: &str = concat!(
+    include_str!("blender_shader.py"),
+    "\n",
+    include_str!("blender_export.py")
+);
+const RECORDER: &str = include_str!("blender_film.py");
 static JOB_ID: AtomicU64 = AtomicU64::new(0);
 
 fn binary() -> Option<PathBuf> {
@@ -31,11 +37,89 @@ pub fn available() -> bool {
     binary().is_some()
 }
 
-struct Job(PathBuf);
+pub(crate) struct Job(PathBuf);
 impl Drop for Job {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+impl Job {
+    fn create(cache: &Path) -> Result<Self, String> {
+        let temp = cache.join(format!(
+            ".job-{}-{}",
+            std::process::id(),
+            JOB_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&temp).map_err(|e| format!("create Blender export job: {e}"))?;
+        temp.canonicalize().map(Self).map_err(|e| e.to_string())
+    }
+}
+
+fn run_blender(command: &mut Command, output: &Path) -> Result<(), String> {
+    let run = command
+        .output()
+        .map_err(|e| format!("start Blender ({:?}): {e}", command.get_program()))?;
+    if run.status.success() && output.is_file() {
+        return Ok(());
+    }
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    if let Some(reason) = log.lines().rev().find(|line| {
+        line.split_once(": ")
+            .is_some_and(|(kind, _)| kind != "Error" && kind.ends_with("Error"))
+    }) {
+        return Err(format!("Blender scene export failed: {reason}"));
+    }
+    let lines: Vec<_> = log.lines().rev().take(18).collect();
+    Err(format!(
+        "Blender scene export failed:\n{}",
+        lines.into_iter().rev().collect::<Vec<_>>().join("\n")
+    ))
+}
+
+/// What to play while recording an animation.
+pub enum Timeline<'a> {
+    /// A Python script that builds a scene and renders it, with the arguments after `--`.
+    /// Its render calls are recorded instead of executed.
+    Script(&'a [String]),
+    /// First frame, last frame and step of a saved scene.
+    Frames(i32, i32, i32),
+}
+
+/// Record every frame of an animation and load its geometry. Scripts can depend on anything,
+/// so unlike `load` nothing is cached between runs.
+pub fn load_film(scene: &mut Scene, path: &Path, alias: &str, timeline: Timeline) -> Result<(Vec<usize>, Film), String> {
+    let executable = binary().ok_or("install Blender or set BLENDER_BIN to its executable")?;
+    let path = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !path.is_file() {
+        return Err(format!("{}: no such file", path.display()));
+    }
+    let cache = PathBuf::from(".jolteon_cache");
+    std::fs::create_dir_all(&cache).map_err(|e| format!("create Blender cache: {e}"))?;
+    let job = Job::create(&cache)?;
+    let recorder = job.0.join("record.py");
+    std::fs::write(&recorder, [EXPORTER, RECORDER].join("\n")).map_err(|e| format!("write Blender recorder: {e}"))?;
+    let mut command = Command::new(&executable);
+    command.args(["--background", "--factory-startup"]).env("JOLTEON_FILM_JOB", &job.0);
+    if let Timeline::Frames(first, last, step) = timeline {
+        command.arg("--disable-autoexec").arg(&path).env("JOLTEON_FILM_FRAMES", format!("{first},{last},{step}"));
+    }
+    command.args(["--python-exit-code", "1", "--python"]).arg(&recorder);
+    if let Timeline::Script(args) = timeline {
+        command.env("JOLTEON_FILM_SCRIPT", &path).arg("--").args(args);
+    }
+    let frames = job.0.join("frames.json");
+    run_blender(&mut command, &frames)?;
+    let objects = load_glb_file(scene, &job.0.join("scene.glb"), alias)?;
+    let mut film = Film::load(&frames, scene, &objects)?;
+    film._files = Some(job);
+    film.begin(scene, 0);
+    film.pose(scene, 0, 0.0);
+    Ok((objects, film))
 }
 
 use std::time::UNIX_EPOCH;
@@ -118,47 +202,21 @@ pub fn load(scene: &mut Scene, path: &Path, alias: &str) -> Result<Vec<usize>, S
         return load_glb_file(scene, &cached, alias);
     }
 
-    let temp = cache.join(format!(
-        ".job-{}-{}",
-        std::process::id(),
-        JOB_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir(&temp).map_err(|e| format!("create Blender export job: {e}"))?;
-    let job = Job(temp);
-    let output = job
-        .0
-        .canonicalize()
-        .map_err(|e| e.to_string())?
-        .join("scene.glb");
-    let script = output.with_file_name("export.py");
-    std::fs::write(&script, EXPORTER).map_err(|e| format!("write Blender exporter: {e}"))?;
-    let run = Command::new(&executable)
-        .args(["--background", "--factory-startup", "--disable-autoexec"])
-        .arg(path)
-        .args(["--python-exit-code", "1", "--python"])
-        .arg(&script)
-        .arg("--")
-        .arg(&output)
-        .output()
-        .map_err(|e| format!("start Blender ({}): {e}", executable.display()))?;
-    if !run.status.success() || !output.is_file() {
-        let log = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&run.stdout),
-            String::from_utf8_lossy(&run.stderr)
-        );
-        if let Some(reason) = log.lines().rev().find(|line| {
-            line.split_once(": ")
-                .is_some_and(|(kind, _)| kind != "Error" && kind.ends_with("Error"))
-        }) {
-            return Err(format!("Blender scene export failed: {reason}"));
-        }
-        let lines: Vec<_> = log.lines().rev().take(18).collect();
-        return Err(format!(
-            "Blender scene export failed:\n{}",
-            lines.into_iter().rev().collect::<Vec<_>>().join("\n")
-        ));
-    }
+    let job = Job::create(&cache)?;
+    let output = job.0.join("scene.glb");
+    let script = job.0.join("export.py");
+    std::fs::write(&script, EXPORTER.to_owned() + "\nexport(Path(sys.argv[sys.argv.index(\"--\") + 1]))\n")
+        .map_err(|e| format!("write Blender exporter: {e}"))?;
+    run_blender(
+        Command::new(&executable)
+            .args(["--background", "--factory-startup", "--disable-autoexec"])
+            .arg(path)
+            .args(["--python-exit-code", "1", "--python"])
+            .arg(&script)
+            .arg("--")
+            .arg(&output),
+        &output,
+    )?;
     let objects = load_glb_file(scene, &output, alias)?;
     // Publish any packed/transcoded world HDRI sidecar next to the cached GLB and include it
     // in the dependency manifest so missing or modified sidecars invalidate the cache cleanly.
@@ -199,4 +257,44 @@ pub fn load(scene: &mut Scene, path: &Path, alias: &str) -> Result<Vec<usize>, S
         }
     }
     Ok(objects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jolteon_ir::shader::{ShaderHit, ShaderSurface};
+    use jolteon_ir::{Vec2, Vec3};
+
+    #[test]
+    #[ignore = "needs Blender"]
+    fn material_keeps_its_state_after_the_object_is_hidden() {
+        let dir = std::env::temp_dir().join(format!("jolteon-hidden-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("shot.py");
+        // The lamp glows at 1 in its only visible frame. The script then changes it while it is hidden.
+        std::fs::write(&script, r#"
+import bpy
+lamp, mat = bpy.data.objects["Cube"], bpy.data.materials.new("lamp")
+mat.use_nodes = True
+pins = mat.node_tree.nodes["Principled BSDF"].inputs
+pins["Emission Color"].default_value = (1, 1, 1, 1)
+lamp.data.materials.clear()
+lamp.data.materials.append(mat)
+for strength, hidden in ((1, False), (5, True)):
+    pins["Emission Strength"].default_value, lamp.hide_render = strength, hidden
+    bpy.ops.render.render()
+"#).unwrap();
+        let mut scene = Scene::default();
+        let film = load_film(&mut scene, &script, "shot", Timeline::Script(&[]));
+        std::fs::remove_dir_all(&dir).unwrap();
+        film.unwrap();
+        let lamp = scene.materials.iter().find(|m| m.name.ends_with("lamp")).unwrap();
+        let (one, glow) = (Vec3::splat(1.0), lamp.pbr.emission_luminance);
+        let mut surface = ShaderSurface {
+            base: one, rough: 0.5, metallic: 0.0, emission: Vec3::from_array(lamp.pbr.emission_color) * glow,
+            trans_color: one, ior: 1.5, dispersion: 0.0, coat: 0.0, normal: one, weight: 1.0,
+        };
+        surface.shade(&lamp.svm, &ShaderHit::new(Vec3::splat(0.0), Vec2::new(0.0, 0.0)));
+        assert_eq!(surface.emission, Vec3::splat(1.0));
+    }
 }

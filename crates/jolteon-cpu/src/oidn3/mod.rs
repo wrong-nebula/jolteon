@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::path::{Path, PathBuf};
 
 /// Upstream OIDN 3 weights commit pinned in `RenderKit/oidn` (`oidn3` branch).
-pub const OIDN3_WEIGHTS_COMMIT: &str = "8dbb37d";
+pub const OIDN3_WEIGHTS_COMMIT: &str = "8dbb37d77409ddc85afe581898600b2d6e175358";
 
 /// Environment variable overriding the spatial `.tza` weights file or directory.
 pub const ENV_OIDN3_WEIGHTS: &str = "JOLTEON_OIDN3_WEIGHTS";
